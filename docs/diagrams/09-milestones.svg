@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="660" viewBox="0 0 1200 660">
+  <title>quorumfs — milestones</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .mn{font-size:20px;font-weight:800}
+    .bb{font-size:13px;font-weight:600}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .ex{font-size:11px;font-weight:700;fill:#57606a}
+    .flag{font-size:12px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .core{fill:#3b5bdb}.kv{fill:#0f8a6a}.vol{fill:#d9730d}.all{fill:#57606a}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker>
+  </defs>
+  <rect width="1200" height="660" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Milestones</text>
+  <text x="40" y="74" class="sub">Each phase ends in a test that proves it. Each mode is complete before work on the next layer begins.</text>
+
+  <!-- legend -->
+  <rect x="770" y="30" width="14" height="14" rx="3" fill="#e8eefc" stroke="#3b5bdb"/><text x="792" y="42" class="s">clustering layer</text>
+  <rect x="920" y="30" width="14" height="14" rx="3" fill="#e3f5ef" stroke="#0f8a6a"/><text x="942" y="42" class="s">key-value layer</text>
+  <rect x="770" y="54" width="14" height="14" rx="3" fill="#fdf0e1" stroke="#d9730d"/><text x="792" y="66" class="s">file system layer</text>
+  <rect x="920" y="54" width="14" height="14" rx="3" fill="#f6f8fa" stroke="#57606a"/><text x="942" y="66" class="s">every mode</text>
+
+  <!-- connectors -->
+  <g stroke="#57606a" stroke-width="1.5" fill="none">
+    <line x1="250" y1="218" x2="266" y2="218" marker-end="url(#ah)"/>
+    <line x1="478" y1="218" x2="494" y2="218" marker-end="url(#ah)"/>
+    <line x1="706" y1="218" x2="722" y2="218" marker-end="url(#ah)"/>
+    <line x1="934" y1="218" x2="950" y2="218" marker-end="url(#ah)"/>
+    <path d="M 1056 306 L 1056 372 L 144 372 L 144 418" marker-end="url(#ah)"/>
+    <line x1="250" y1="508" x2="266" y2="508" marker-end="url(#ah)"/>
+    <line x1="478" y1="508" x2="494" y2="508" marker-end="url(#ah)"/>
+    <line x1="706" y1="508" x2="722" y2="508" marker-end="url(#ah)"/>
+    <line x1="934" y1="508" x2="950" y2="508" marker-end="url(#ah)"/>
+  </g>
+
+  <!-- ===== row 1 ===== -->
+  <g transform="translate(40,130)">
+    <rect width="208" height="176" rx="12" fill="#f8faff" stroke="#3b5bdb" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn core">M0</text><text x="16" y="56" class="bb">Workspace skeleton</text>
+    <text x="16" y="80" class="s">crate stubs, feature flags</text>
+    <text x="16" y="98" class="s">CI in three feature sets</text>
+    <text x="16" y="116" class="s">pin foca and openraft</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">CI green, empty workspace</text>
+  </g>
+  <g transform="translate(268,130)">
+    <rect width="208" height="176" rx="12" fill="#f8faff" stroke="#3b5bdb" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn core">M1</text><text x="16" y="56" class="bb">Testkit and membership</text>
+    <text x="16" y="80" class="s">sim network, clocks, history</text>
+    <text x="16" y="98" class="s">Foca runtime, NodeId</text>
+    <text x="16" y="116" class="s">gossip HMAC, discovery</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">5 nodes converge</text>
+  </g>
+  <g transform="translate(496,130)">
+    <rect width="208" height="176" rx="12" fill="#f8faff" stroke="#3b5bdb" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn core">M2</text><text x="16" y="56" class="bb">Control group</text>
+    <text x="16" y="80" class="s">MemLogStore, QUIC Raft</text>
+    <text x="16" y="98" class="s">bootstrap, Raft IDs</text>
+    <text x="16" y="116" class="s">mode checks, node leases</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">3 voters repair themselves</text>
+  </g>
+  <g transform="translate(724,130)">
+    <rect width="208" height="176" rx="12" fill="#f8faff" stroke="#3b5bdb" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn core">M3</text><text x="16" y="56" class="bb">Leases and fencing</text>
+    <text x="16" y="80" class="s">lead(), CAS grants</text>
+    <text x="16" y="98" class="s">epoch-prefixed tokens</text>
+    <text x="16" y="116" class="s">health(), leader-job example</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">tokens strictly increase</text>
+  </g>
+  <rect x="724" y="316" width="208" height="28" rx="14" fill="#3b5bdb"/>
+  <text x="828" y="335" class="flag">✓ Clustering mode complete</text>
+  <g transform="translate(952,130)">
+    <rect width="208" height="176" rx="12" fill="#f6fbf9" stroke="#0f8a6a" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn kv">M4</text><text x="16" y="56" class="bb">One replicated namespace</text>
+    <text x="16" y="80" class="s">Command, NamespaceTree</text>
+    <text x="16" y="98" class="s">Store extension, placement</text>
+    <text x="16" y="116" class="s">basic Kv API, forwarding</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">no lost or duplicated writes</text>
+  </g>
+
+  <!-- ===== row 2 ===== -->
+  <g transform="translate(40,420)">
+    <rect width="208" height="176" rx="12" fill="#f6fbf9" stroke="#0f8a6a" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn kv">M5</text><text x="16" y="56" class="bb">Repair, leave, recovery</text>
+    <text x="16" y="80" class="s">grace → learner → promote</text>
+    <text x="16" y="98" class="s">leave() with shrink option</text>
+    <text x="16" y="116" class="s">force_recover() + fencing</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">1,000 kill rounds, 0 lost</text>
+  </g>
+  <g transform="translate(268,420)">
+    <rect width="208" height="176" rx="12" fill="#f6fbf9" stroke="#0f8a6a" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn kv">M6</text><text x="16" y="56" class="bb">Key-value store complete</text>
+    <text x="16" y="80" class="s">put_if, txn, fenced writes</text>
+    <text x="16" y="98" class="s">watches, read modes</text>
+    <text x="16" y="116" class="s">quotas, config-store example</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">linearizable under faults</text>
+  </g>
+  <rect x="268" y="606" width="208" height="28" rx="14" fill="#0f8a6a"/>
+  <text x="372" y="625" class="flag">✓ KV mode complete</text>
+  <g transform="translate(496,420)">
+    <rect width="208" height="176" rx="12" fill="#fffaf3" stroke="#d9730d" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn vol">M7</text><text x="16" y="56" class="bb">File system</text>
+    <text x="16" y="80" class="s">Volume namespaces</text>
+    <text x="16" y="98" class="s">path rules checked in apply</text>
+    <text x="16" y="116" class="s">the full file API</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">proptest matches BTreeMap</text>
+  </g>
+  <rect x="496" y="606" width="208" height="28" rx="14" fill="#d9730d"/>
+  <text x="600" y="625" class="flag">✓ KV + volumes mode complete</text>
+  <g transform="translate(724,420)">
+    <rect width="208" height="176" rx="12" fill="#f6f8fa" stroke="#57606a" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn all">M8</text><text x="16" y="56" class="bb">Durability and upgrades</text>
+    <text x="16" y="80" class="s">snapshot sink, restore</text>
+    <text x="16" y="98" class="s">active_proto, N ↔ N+1</text>
+    <text x="16" y="116" class="s">mutual TLS on QUIC</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">full restart restores</text>
+  </g>
+  <g transform="translate(952,420)">
+    <rect width="208" height="176" rx="12" fill="#f6f8fa" stroke="#57606a" stroke-width="1.5"/>
+    <text x="16" y="32" class="mn all">M9</text><text x="16" y="56" class="bb">Hardening and 0.1.0</text>
+    <text x="16" y="80" class="s">metrics, election stability</text>
+    <text x="16" y="98" class="s">rustdoc, examples, README</text>
+    <text x="16" y="116" class="s">chaos suite in every mode</text>
+    <line x1="16" y1="134" x2="192" y2="134" stroke="#d0d7de"/>
+    <text x="16" y="156" class="ex">EXIT</text><text x="50" y="156" class="xs">publish 0.1.0</text>
+  </g>
+</svg>

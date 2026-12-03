@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700">
+  <title>quorumfs — recovering a namespace after majority loss</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:16px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .n{font-size:13px;font-weight:700;text-anchor:middle}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .badge{font-size:12px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .L{font-size:9px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .red{fill:#a40e26}.ok{fill:#0b5d47}
+    .voter{fill:#e3f5ef;stroke:#0f8a6a;stroke-width:2}
+    .dead{fill:#fdecec;stroke:#d1242f;stroke-width:2}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker>
+    <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d1242f"/></marker>
+  </defs>
+  <rect width="1200" height="700" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Recovering a namespace after majority loss</text>
+  <text x="40" y="74" class="sub"><tspan class="m">cluster.force_recover(name)</tspan> is an explicit operator call. The control leader runs it, and it needs a control-group quorum.</text>
+
+  <!-- step cards -->
+  <g fill="#ffffff" stroke="#d0d7de" stroke-width="1.3">
+    <rect x="40" y="100" width="208" height="220" rx="12"/>
+    <rect x="268" y="100" width="208" height="220" rx="12"/>
+    <rect x="496" y="100" width="208" height="220" rx="12"/>
+    <rect x="724" y="100" width="208" height="220" rx="12"/>
+    <rect x="952" y="100" width="208" height="220" rx="12" stroke="#0f8a6a"/>
+  </g>
+  <g stroke="#57606a" stroke-width="1.5">
+    <line x1="250" y1="210" x2="266" y2="210" marker-end="url(#ah)"/>
+    <line x1="478" y1="210" x2="494" y2="210" marker-end="url(#ah)"/>
+    <line x1="706" y1="210" x2="722" y2="210" marker-end="url(#ah)"/>
+    <line x1="934" y1="210" x2="950" y2="210" marker-end="url(#ah)"/>
+  </g>
+
+  <g transform="translate(40,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">1</text>
+    <text x="40" y="35" class="bb">Classify voters</text>
+    <text x="16" y="66" class="s"><tspan class="red" font-weight="600">lost</tspan>: node lease expired</text>
+    <text x="16" y="85" class="s"><tspan class="ok" font-weight="600">alive</tspan>: still holds one</text>
+    <text x="16" y="118" class="s">alive voters a majority?</text>
+    <text x="16" y="137" class="s">→ refuse (below)</text>
+    <text x="16" y="166" class="s">otherwise → continue</text>
+  </g>
+  <g transform="translate(268,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">2</text>
+    <text x="40" y="35" class="bb">Fence the old group</text>
+    <text x="16" y="66" class="s">commit <tspan class="m">FenceNamespace</tspan>:</text>
+    <text x="16" y="85" class="s">epoch + 1, evict the lost</text>
+    <text x="16" y="104" class="s">processes</text>
+    <text x="16" y="133" class="s">their node leases never</text>
+    <text x="16" y="152" class="s">renew; they must restart</text>
+    <text x="16" y="171" class="s">to rejoin</text>
+  </g>
+  <g transform="translate(496,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">3</text>
+    <text x="40" y="35" class="bb">Wait out the leases</text>
+    <text x="16" y="66" class="m">node_lease_ttl ×</text>
+    <text x="16" y="85" class="m">(1 + max_clock_drift)</text>
+    <text x="16" y="118" class="s">a lost voter that is still</text>
+    <text x="16" y="137" class="s">running has stopped acking</text>
+    <text x="16" y="156" class="s">writes and Linearizable</text>
+    <text x="16" y="175" class="s">reads</text>
+  </g>
+  <g transform="translate(724,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">4</text>
+    <text x="40" y="35" class="bb">Restart from a survivor</text>
+    <text x="16" y="66" class="s">pick the highest last log id</text>
+    <text x="16" y="85" class="s">(uncommitted entries count)</text>
+    <text x="16" y="118" class="s">fresh group: new Raft IDs,</text>
+    <text x="16" y="137" class="s">new epoch, seeded with</text>
+    <text x="16" y="156" class="m">install_full_snapshot()</text>
+  </g>
+  <g transform="translate(952,100)">
+    <circle cx="22" cy="30" r="11" fill="#0f8a6a"/><text x="22" y="34" class="badge">5</text>
+    <text x="40" y="35" class="bb">Repair and report</text>
+    <text x="16" y="66" class="s">normal repair restores</text>
+    <text x="16" y="85" class="s">the replica count</text>
+    <text x="16" y="118" class="s">the result names the old</text>
+    <text x="16" y="137" class="s">group's last commit index</text>
+    <text x="16" y="156" class="s">and the survivor's, so the</text>
+    <text x="16" y="175" class="s">caller knows which writes</text>
+    <text x="16" y="194" class="s">may be gone</text>
+  </g>
+
+  <!-- refusal branch -->
+  <path d="M 144 320 L 144 350" stroke="#d1242f" stroke-width="1.6" fill="none" marker-end="url(#ahr)"/>
+  <rect x="40" y="352" width="440" height="70" rx="10" fill="#fdecec" stroke="#d1242f" stroke-width="1.3"/>
+  <text x="58" y="377" class="bb red">Refused: the group isn't lost</text>
+  <text x="58" y="398" class="s">The alive voters form a majority, so the caller is only on</text>
+  <text x="58" y="414" class="s">the minority side of a partition.</text>
+
+  <rect x="500" y="352" width="660" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="518" y="377" class="bb">Caveat (timing assumptions)</text>
+  <text x="518" y="398" class="s">A lost voter that pauses between its lease check and sending an ack can still acknowledge</text>
+  <text x="518" y="414" class="s">a write that the new group doesn't have.</text>
+
+  <!-- before / after -->
+  <rect x="40" y="450" width="520" height="226" rx="14" fill="#fffafa" stroke="#e7b3b8"/>
+  <text x="60" y="478" class="h red">Before · epoch 3 · stalled</text>
+  <circle cx="160" cy="548" r="30" class="voter"/><text x="160" y="553" class="n">n1</text>
+  <circle cx="300" cy="548" r="30" class="dead"/><text x="300" y="553" class="n red">n4</text>
+  <path d="M282 530 L318 566 M318 530 L282 566" stroke="#d1242f" stroke-width="2" stroke-linecap="round" opacity=".55"/>
+  <circle cx="440" cy="548" r="30" class="dead"/><text x="440" y="553" class="n red">n5</text>
+  <path d="M422 530 L458 566 M458 530 L422 566" stroke="#d1242f" stroke-width="2" stroke-linecap="round" opacity=".55"/>
+  <text x="160" y="596" class="xs c">survivor · highest log id</text>
+  <text x="300" y="596" class="xs c">lease expired</text>
+  <text x="440" y="596" class="xs c">lease expired</text>
+  <text x="60" y="634" class="s">No commits and no membership changes; survivors serve</text>
+  <text x="60" y="652" class="s">Local reads only.</text>
+
+  <line x1="566" y1="548" x2="634" y2="548" stroke="#1f2328" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="600" y="536" class="xs c">recover</text>
+
+  <rect x="640" y="450" width="520" height="226" rx="14" fill="#f6fbf9" stroke="#9fd4c2"/>
+  <text x="660" y="478" class="h ok">After · epoch 4 · writable</text>
+  <circle cx="760" cy="548" r="30" class="voter"/><text x="760" y="553" class="n">n1</text>
+  <circle cx="782" cy="526" r="9" fill="#1f2328"/><text x="782" y="529" class="L">L</text>
+  <circle cx="900" cy="548" r="30" class="voter"/><text x="900" y="553" class="n">n7</text>
+  <circle cx="1040" cy="548" r="30" class="voter"/><text x="1040" y="553" class="n">n8</text>
+  <text x="760" y="596" class="xs c">new Raft ID · seeded from n1</text>
+  <text x="900" y="596" class="xs c">added by repair</text>
+  <text x="1040" y="596" class="xs c">added by repair</text>
+  <text x="660" y="634" class="s"><tspan class="m">GroupRouter</tspan> drops epoch-3 traffic; survivors shut down</text>
+  <text x="660" y="652" class="s">their old Raft instances.</text>
+</svg>

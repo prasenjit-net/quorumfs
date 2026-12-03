@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="990" viewBox="0 0 1200 990">
+  <title>quorumfs — write path</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:15px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .b{font-size:13px}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .mx{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:11.5px}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .badge{font-size:12px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .red{fill:#a40e26}
+    .halo{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/>
+    </marker>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0f8a6a"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="990" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Write path (store modes)</text>
+  <text x="40" y="74" class="sub"><tspan class="m">kv.put</tspan> or <tspan class="m">vol.write</tspan> called on any node. KV namespaces and volumes take exactly the same path.</text>
+
+  <!-- lifeline heads -->
+  <rect x="50" y="100" width="220" height="56" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="160" y="124" class="bb c">Any node</text><text x="160" y="143" class="xs c">app + Kv / Volume handle</text>
+  <rect x="410" y="100" width="220" height="56" rx="10" fill="#e3f5ef" stroke="#0f8a6a" stroke-width="1.5"/>
+  <text x="520" y="124" class="bb c">Namespace leader</text><text x="520" y="143" class="xs c">Raft leader of this namespace</text>
+  <rect x="710" y="100" width="220" height="56" rx="10" fill="#f6fbf9" stroke="#0f8a6a"/>
+  <text x="820" y="124" class="bb c">Replica (follower)</text><text x="820" y="143" class="xs c">zone b</text>
+  <rect x="940" y="100" width="220" height="56" rx="10" fill="#f6fbf9" stroke="#0f8a6a"/>
+  <text x="1050" y="124" class="bb c">Replica (follower)</text><text x="1050" y="143" class="xs c">zone c</text>
+
+  <!-- lifelines -->
+  <g stroke="#aeb6bf" stroke-width="1.2" stroke-dasharray="5 5">
+    <line x1="160" y1="156" x2="160" y2="790"/>
+    <line x1="520" y1="156" x2="520" y2="790"/>
+    <line x1="820" y1="156" x2="820" y2="790"/>
+    <line x1="1050" y1="156" x2="1050" y2="790"/>
+  </g>
+
+  <!-- step 1 -->
+  <rect x="40" y="176" width="290" height="66" rx="10" fill="#ffffff" stroke="#1f2328" stroke-width="1.2"/>
+  <circle cx="60" cy="196" r="11" fill="#1f2328"/><text x="60" y="200" class="badge">1</text>
+  <text x="80" y="201" class="bb">kv.put(…) builds a Command</text>
+  <text x="58" y="227" class="mx">{ client, seq, acked, fence, op }</text>
+
+  <!-- step 2 -->
+  <circle cx="186" cy="268" r="11" fill="#1f2328"/><text x="186" y="272" class="badge">2</text>
+  <text x="345" y="272" class="b c halo">forward if this node isn't the leader</text>
+  <line x1="160" y1="284" x2="518" y2="284" stroke="#1f2328" stroke-width="1.6" marker-end="url(#ah)"/>
+  <text x="340" y="302" class="xs c halo">a retry resends the same seq until the deadline</text>
+
+  <!-- step 3 -->
+  <rect x="380" y="322" width="280" height="118" rx="10" fill="#ffffff" stroke="#0f8a6a" stroke-width="1.5"/>
+  <circle cx="400" cy="342" r="11" fill="#1f2328"/><text x="400" y="346" class="badge">3</text>
+  <text x="420" y="347" class="bb">Leader checks, then appends</text>
+  <text x="398" y="372" class="s">✓ holds a valid node lease</text>
+  <text x="398" y="392" class="s">✓ ≥ min_alive voters acked recently</text>
+  <text x="398" y="412" class="s">✓ data ≤ max_write_bytes</text>
+  <text x="398" y="430" class="xs">otherwise NotEnoughReplicas / TooLarge</text>
+
+  <!-- replication -->
+  <text x="672" y="462" class="s c halo">AppendEntries over QUIC</text>
+  <line x1="520" y1="472" x2="818" y2="472" stroke="#1f2328" stroke-width="1.6" marker-end="url(#ah)"/>
+  <line x1="520" y1="494" x2="1048" y2="494" stroke="#1f2328" stroke-width="1.6" marker-end="url(#ah)"/>
+  <line x1="820" y1="524" x2="522" y2="524" stroke="#0f8a6a" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#ahg)"/>
+  <text x="672" y="518" class="xs c halo">ack</text>
+  <line x1="1050" y1="546" x2="522" y2="546" stroke="#0f8a6a" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#ahg)"/>
+  <text x="935" y="540" class="xs c halo">ack</text>
+
+  <!-- step 4 -->
+  <circle cx="420" cy="578" r="11" fill="#1f2328"/><text x="420" y="582" class="badge">4</text>
+  <text x="440" y="583" class="bb halo">A majority acked, so the entry commits. Every replica applies it.</text>
+  <rect x="440" y="600" width="160" height="38" rx="8" fill="#e3f5ef" stroke="#0f8a6a"/>
+  <text x="520" y="624" class="mx c">NamespaceTree.apply</text>
+  <rect x="740" y="600" width="160" height="38" rx="8" fill="#e3f5ef" stroke="#0f8a6a"/>
+  <text x="820" y="624" class="mx c">NamespaceTree.apply</text>
+  <rect x="970" y="600" width="160" height="38" rx="8" fill="#e3f5ef" stroke="#0f8a6a"/>
+  <text x="1050" y="624" class="mx c">NamespaceTree.apply</text>
+  <text x="820" y="658" class="xs c halo">→ notify watchers</text>
+  <text x="1050" y="658" class="xs c halo">→ notify watchers</text>
+  <text x="520" y="658" class="xs c halo">→ notify watchers</text>
+
+  <!-- step 5 -->
+  <circle cx="490" cy="684" r="11" fill="#1f2328"/><text x="490" y="688" class="badge">5</text>
+  <text x="335" y="688" class="b c halo">re-check node lease, return result</text>
+  <line x1="520" y1="702" x2="162" y2="702" stroke="#1f2328" stroke-width="1.6" stroke-dasharray="7 4" marker-end="url(#ah)"/>
+  <text x="340" y="722" class="m c halo">Ok(Version)</text>
+
+  <!-- timeout -->
+  <rect x="40" y="740" width="290" height="50" rx="10" fill="#fdecec" stroke="#d1242f" stroke-width="1.2"/>
+  <text x="56" y="761" class="bb red">No result by the deadline → Timeout</text>
+  <text x="56" y="779" class="xs">the outcome is unknown: it may have applied</text>
+
+  <!-- apply pipeline -->
+  <rect x="40" y="816" width="1120" height="152" rx="14" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="60" y="842" class="h">Inside apply — deterministic and identical on every replica</text>
+  <text x="1140" y="842" class="xs e">no clocks, no randomness, no node-local config</text>
+
+  <g transform="translate(60,858)">
+    <rect x="0" y="0" width="196" height="92" rx="10" fill="#ffffff" stroke="#8c959f"/>
+    <text x="14" y="26" class="bb">1 · Session table</text>
+    <text x="14" y="50" class="s">seq already applied?</text>
+    <text x="14" y="70" class="s">→ return stored result</text>
+  </g>
+  <line x1="256" y1="904" x2="274" y2="904" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <g transform="translate(276,858)">
+    <rect x="0" y="0" width="196" height="92" rx="10" fill="#ffffff" stroke="#8c959f"/>
+    <text x="14" y="26" class="bb">2 · Fence table</text>
+    <text x="14" y="50" class="s">token below highest seen?</text>
+    <text x="14" y="70" class="s">→ Fenced, nothing changes</text>
+  </g>
+  <line x1="472" y1="904" x2="490" y2="904" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <g transform="translate(492,858)">
+    <rect x="0" y="0" width="196" height="92" rx="10" fill="#ffffff" stroke="#8c959f"/>
+    <text x="14" y="26" class="bb">3 · Comparisons</text>
+    <text x="14" y="50" class="s">put_if / txn when(…)</text>
+    <text x="14" y="70" class="s">→ mismatch or otherwise</text>
+  </g>
+  <line x1="688" y1="904" x2="706" y2="904" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <g transform="translate(708,858)">
+    <rect x="0" y="0" width="196" height="92" rx="10" fill="#ffffff" stroke="#8c959f"/>
+    <text x="14" y="26" class="bb">4 · Quota and rules</text>
+    <text x="14" y="50" class="s">max_bytes, key/path rules</text>
+    <text x="14" y="70" class="s">→ QuotaExceeded, Invalid*</text>
+  </g>
+  <line x1="904" y1="904" x2="922" y2="904" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <g transform="translate(924,858)">
+    <rect x="0" y="0" width="196" height="92" rx="10" fill="#e3f5ef" stroke="#0f8a6a" stroke-width="1.5"/>
+    <text x="14" y="26" class="bb">5 · Apply the op</text>
+    <text x="14" y="50" class="s">update im::OrdMap</text>
+    <text x="14" y="70" class="s">version = log index</text>
+  </g>
+</svg>

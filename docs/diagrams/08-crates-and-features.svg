@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="810" viewBox="0 0 1200 810">
+  <title>quorumfs — crates and feature flags</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:15px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .crate{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:14px;font-weight:700}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .pill{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:11px;fill:#424a53}
+    .band{font-size:11px;font-weight:700;letter-spacing:.06em}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .core{fill:#1e3a8a}.kv{fill:#0b5d47}.vol{fill:#8a4a08}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/></marker>
+  </defs>
+  <rect width="1200" height="810" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Crates and feature flags</text>
+  <text x="40" y="74" class="sub">Dependencies point down only: quorumfs-volume → quorumfs-store → quorumfs-control. Nothing depends on a crate above it.</text>
+
+  <!-- bands -->
+  <rect x="40" y="196" width="1120" height="96" rx="12" fill="#fdf0e1" opacity=".55"/>
+  <text x="56" y="218" class="band vol">FEATURE volumes</text>
+  <text x="56" y="236" class="xs">default · implies kv</text>
+  <rect x="40" y="300" width="1120" height="96" rx="12" fill="#e3f5ef" opacity=".6"/>
+  <text x="56" y="322" class="band kv">FEATURE kv</text>
+  <text x="56" y="340" class="xs">KV and KV + volumes modes</text>
+  <rect x="40" y="404" width="1120" height="316" rx="12" fill="#e8eefc" opacity=".5"/>
+  <text x="56" y="426" class="band core">EVERY MODE (CORE)</text>
+  <text x="56" y="444" class="xs">clustering builds stop here</text>
+
+  <!-- facade -->
+  <rect x="420" y="104" width="360" height="66" rx="12" fill="#1f2328"/>
+  <text x="600" y="132" class="crate c" style="fill:#ffffff">quorumfs</text>
+  <text x="600" y="153" class="xs c" style="fill:#d0d7de">public facade: Cluster, Lease · Kv · Volume · errors</text>
+
+  <!-- crates -->
+  <rect x="440" y="216" width="320" height="56" rx="10" fill="#ffffff" stroke="#d9730d" stroke-width="1.8"/>
+  <text x="600" y="240" class="crate c vol">quorumfs-volume</text>
+  <text x="600" y="259" class="xs c">file API: path rules, FileContent, FsEvent</text>
+
+  <rect x="440" y="320" width="320" height="56" rx="10" fill="#ffffff" stroke="#0f8a6a" stroke-width="1.8"/>
+  <text x="600" y="344" class="crate c kv">quorumfs-store</text>
+  <text x="600" y="363" class="xs c">Store extension, NamespaceTree, repair, Kv API</text>
+
+  <rect x="440" y="424" width="320" height="56" rx="10" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.8"/>
+  <text x="600" y="448" class="crate c core">quorumfs-control</text>
+  <text x="600" y="467" class="xs c">ControlState&lt;E&gt;, Raft IDs, node leases, leases</text>
+
+  <rect x="300" y="540" width="280" height="56" rx="10" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.8"/>
+  <text x="440" y="564" class="crate c core">quorumfs-raft</text>
+  <text x="440" y="583" class="xs c">MemLogStore, RaftNetworkV2, GroupRouter</text>
+
+  <rect x="640" y="540" width="280" height="56" rx="10" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.8"/>
+  <text x="780" y="564" class="crate c core">quorumfs-membership</text>
+  <text x="780" y="583" class="xs c">Foca runtime, NodeId, gossip auth, discovery</text>
+
+  <rect x="300" y="644" width="280" height="56" rx="10" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.8"/>
+  <text x="440" y="668" class="crate c core">quorumfs-transport</text>
+  <text x="440" y="687" class="xs c">QUIC pool, framing, handshake, routing</text>
+
+  <!-- edges -->
+  <g stroke="#1f2328" stroke-width="1.6" fill="none">
+    <line x1="600" y1="170" x2="600" y2="214" marker-end="url(#ah)"/>
+    <path d="M 780 128 L 830 128 L 830 348 L 762 348" marker-end="url(#ah)"/>
+    <path d="M 780 152 L 860 152 L 860 452 L 762 452" marker-end="url(#ah)"/>
+    <line x1="600" y1="272" x2="600" y2="318" marker-end="url(#ah)"/>
+    <line x1="600" y1="376" x2="600" y2="422" marker-end="url(#ah)"/>
+    <path d="M 520 480 L 520 510 L 460 510 L 460 538" marker-end="url(#ah)"/>
+    <path d="M 680 480 L 680 510 L 760 510 L 760 538" marker-end="url(#ah)"/>
+    <path d="M 440 362 L 330 362 L 330 538" marker-end="url(#ah)"/>
+    <line x1="440" y1="596" x2="440" y2="642" marker-end="url(#ah)"/>
+  </g>
+  <text x="608" y="196" class="xs">if volumes</text>
+  <text x="822" y="250" class="xs e">if kv</text>
+  <text x="868" y="300" class="xs">always</text>
+
+  <!-- external crates -->
+  <g>
+    <rect x="370" y="324" width="52" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="396" y="339" class="pill c">im</text><line x1="422" y1="335" x2="440" y2="335" stroke="#8c959f" stroke-dasharray="3 3"/>
+    <rect x="168" y="557" width="116" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="226" y="572" class="pill c">openraft 0.10</text>
+    <line x1="284" y1="568" x2="300" y2="568" stroke="#8c959f" stroke-dasharray="3 3"/>
+    <rect x="168" y="661" width="116" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="226" y="676" class="pill c">quinn + rustls</text>
+    <line x1="284" y1="672" x2="300" y2="672" stroke="#8c959f" stroke-dasharray="3 3"/>
+    <rect x="640" y="612" width="64" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="672" y="627" class="pill c">foca 2</text>
+    <rect x="712" y="612" width="132" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="778" y="627" class="pill c">hickory-resolver</text>
+    <rect x="640" y="642" width="96" height="22" rx="11" fill="#ffffff" stroke="#8c959f" stroke-dasharray="4 3"/><text x="688" y="657" class="pill c">kube · k8s</text>
+    <rect x="744" y="642" width="116" height="22" rx="11" fill="#ffffff" stroke="#8c959f" stroke-dasharray="4 3"/><text x="802" y="657" class="pill c">mdns-sd · mdns</text>
+    <text x="640" y="690" class="xs">dashed: behind an optional feature</text>
+  </g>
+
+  <!-- testkit -->
+  <rect x="950" y="430" width="190" height="170" rx="12" fill="#ffffff" stroke="#57606a" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <text x="966" y="456" class="crate" style="font-size:13px">quorumfs-testkit</text>
+  <text x="966" y="474" class="xs">dev-only</text>
+  <text x="966" y="500" class="s">simulated cluster and</text>
+  <text x="966" y="518" class="s">network, clocks with</text>
+  <text x="966" y="536" class="s">drift and pauses, fault</text>
+  <text x="966" y="554" class="s">injection, history</text>
+  <text x="966" y="572" class="s">checkers</text>
+
+  <!-- footer -->
+  <rect x="40" y="736" width="1120" height="56" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="58" y="759" class="s"><tspan class="bb">Every mode:</tspan> tokio · serde + postcard · bytes · tracing · metrics · thiserror.   <tspan class="bb">Other features:</tspan> <tspan class="m">k8s</tspan>, <tspan class="m">mdns</tspan>, <tspan class="m">dev-insecure</tspan> (self-signed TLS).</text>
+  <text x="58" y="780" class="s"><tspan class="bb">CI checks:</tspan> the clustering build has no quorumfs-store, quorumfs-volume or im; the KV build has no quorumfs-volume.</text>
+</svg>

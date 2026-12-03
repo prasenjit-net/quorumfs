@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="730" viewBox="0 0 1200 730">
+  <title>quorumfs — replacing a lost replica</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:16px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .b{font-size:13px}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .n{font-size:11.5px;font-weight:700;text-anchor:middle}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .badge{font-size:12px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .L{font-size:9px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .red{fill:#a40e26}.ok{fill:#0b5d47}.amb{fill:#8a4a08}
+    .voter{fill:#e3f5ef;stroke:#0f8a6a;stroke-width:2}
+    .spare{fill:#ffffff;stroke:#aeb6bf;stroke-width:1.5;stroke-dasharray:4 3}
+    .dead{fill:#fdecec;stroke:#d1242f;stroke-width:2}
+    .resv{fill:#fff8e6;stroke:#d9730d;stroke-width:2;stroke-dasharray:5 3}
+    .learn{fill:#f6fbf9;stroke:#0f8a6a;stroke-width:2;stroke-dasharray:5 3}
+    .gone{fill:#f6f8fa;stroke:#d0d7de;stroke-width:1.5}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f8a6a"/></marker>
+    <g id="lead"><circle r="8" fill="#1f2328"/><text y="3" class="L">L</text></g>
+    <g id="zones">
+      <text x="36" y="44" class="xs c">zone a</text><text x="80" y="44" class="xs c">zone b</text>
+      <text x="124" y="44" class="xs c">zone c</text><text x="168" y="44" class="xs c">zone c</text>
+    </g>
+  </defs>
+  <rect width="1200" height="730" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Replacing a lost replica</text>
+  <text x="40" y="74" class="sub">Namespace <tspan class="m">config</tspan>, 3 replicas across zones. The control leader coordinates; the namespace leader changes membership.</text>
+
+  <!-- card frames -->
+  <g fill="#ffffff" stroke="#d0d7de" stroke-width="1.3">
+    <rect x="40" y="100" width="208" height="340" rx="12"/>
+    <rect x="268" y="100" width="208" height="340" rx="12"/>
+    <rect x="496" y="100" width="208" height="340" rx="12"/>
+    <rect x="724" y="100" width="208" height="340" rx="12"/>
+    <rect x="952" y="100" width="208" height="340" rx="12" stroke="#0f8a6a"/>
+  </g>
+  <g>
+    <line x1="250" y1="210" x2="266" y2="210" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+    <line x1="478" y1="210" x2="494" y2="210" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+    <line x1="706" y1="210" x2="722" y2="210" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+    <line x1="934" y1="210" x2="950" y2="210" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  </g>
+
+  <!-- ===== card 1: healthy ===== -->
+  <g transform="translate(40,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">1</text>
+    <text x="40" y="35" class="bb">Healthy</text>
+    <g transform="translate(0,110)">
+      <circle cx="36" cy="0" r="18" class="voter"/><text x="36" y="4" class="n">n1</text><use href="#lead" x="50" y="-14"/>
+      <circle cx="80" cy="0" r="18" class="voter"/><text x="80" y="4" class="n">n4</text>
+      <circle cx="124" cy="0" r="18" class="voter"/><text x="124" y="4" class="n">n5</text>
+      <circle cx="168" cy="0" r="18" class="spare"/><text x="168" y="4" class="n" fill="#8c959f" style="fill:#8c959f">n6</text>
+      <use href="#zones"/>
+    </g>
+    <text x="16" y="200" class="s">3 of 3 voters live</text>
+    <text x="16" y="219" class="s">writes need a majority (2)</text>
+    <text x="16" y="238" class="s">n6 is a spare node in zone c,</text>
+    <text x="16" y="257" class="s">not in this group</text>
+  </g>
+
+  <!-- ===== card 2: replica lost ===== -->
+  <g transform="translate(268,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">2</text>
+    <text x="40" y="35" class="bb">Replica lost</text>
+    <g transform="translate(0,110)">
+      <circle cx="36" cy="0" r="18" class="voter"/><text x="36" y="4" class="n">n1</text><use href="#lead" x="50" y="-14"/>
+      <circle cx="80" cy="0" r="18" class="voter"/><text x="80" y="4" class="n">n4</text>
+      <circle cx="124" cy="0" r="18" class="dead"/>
+      <path d="M116 -8 L132 8 M132 -8 L116 8" stroke="#d1242f" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="168" cy="0" r="18" class="spare"/><text x="168" y="4" class="n" fill="#8c959f" style="fill:#8c959f">n6</text>
+      <use href="#zones"/>
+    </g>
+    <text x="16" y="200" class="s">Foca reports MemberDown(n5)</text>
+    <text x="16" y="219" class="s">→ wait replace_after (30 s)</text>
+    <text x="16" y="244" class="s">restart, new incarnation:</text>
+    <text x="16" y="263" class="s">→ no grace, repair now</text>
+    <text x="16" y="292" class="s amb">NamespaceDegraded raised</text>
+    <text x="16" y="311" class="s ok">writes continue on 2 of 3</text>
+  </g>
+
+  <!-- ===== card 3: pick and reserve ===== -->
+  <g transform="translate(496,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">3</text>
+    <text x="40" y="35" class="bb">Pick and reserve</text>
+    <g transform="translate(0,110)">
+      <circle cx="36" cy="0" r="18" class="voter"/><text x="36" y="4" class="n">n1</text><use href="#lead" x="50" y="-14"/>
+      <circle cx="80" cy="0" r="18" class="voter"/><text x="80" y="4" class="n">n4</text>
+      <circle cx="124" cy="0" r="18" class="dead"/>
+      <path d="M116 -8 L132 8 M132 -8 L116 8" stroke="#d1242f" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="168" cy="0" r="18" class="resv"/><text x="168" y="4" class="n amb">n6</text>
+      <use href="#zones"/>
+    </g>
+    <text x="16" y="200" class="s">control leader picks n6:</text>
+    <text x="16" y="219" class="s">not a voter, fits spread_by</text>
+    <text x="16" y="238" class="s">and unreserved memory</text>
+    <text x="16" y="263" class="s">commits <tspan class="m">Reserve</tspan>, so two</text>
+    <text x="16" y="282" class="s">placements can't both take</text>
+    <text x="16" y="301" class="s">the last free space</text>
+  </g>
+
+  <!-- ===== card 4: add learner ===== -->
+  <g transform="translate(724,100)">
+    <circle cx="22" cy="30" r="11" fill="#1f2328"/><text x="22" y="34" class="badge">4</text>
+    <text x="40" y="35" class="bb">Add a learner</text>
+    <text x="102" y="64" class="xs c ok">snapshot, then log tail</text>
+    <path d="M 40 90 Q 104 50 164 88" fill="none" stroke="#0f8a6a" stroke-width="1.8" marker-end="url(#ahg)"/>
+    <g transform="translate(0,110)">
+      <circle cx="36" cy="0" r="18" class="voter"/><text x="36" y="4" class="n">n1</text><use href="#lead" x="50" y="-14"/>
+      <circle cx="80" cy="0" r="18" class="voter"/><text x="80" y="4" class="n">n4</text>
+      <circle cx="124" cy="0" r="18" class="dead"/>
+      <path d="M116 -8 L132 8 M132 -8 L116 8" stroke="#d1242f" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="168" cy="0" r="18" class="learn"/><text x="168" y="4" class="n ok">n6</text>
+      <use href="#zones"/>
+    </g>
+    <text x="16" y="200" class="s">namespace leader calls</text>
+    <text x="16" y="219" class="m">add_learner(…, blocking)</text>
+    <text x="16" y="244" class="s">snapshot streams first,</text>
+    <text x="16" y="263" class="s">then the log tail</text>
+    <text x="16" y="288" class="s">n6 catches up but</text>
+    <text x="16" y="307" class="s">doesn't vote yet</text>
+  </g>
+
+  <!-- ===== card 5: promote and remove ===== -->
+  <g transform="translate(952,100)">
+    <circle cx="22" cy="30" r="11" fill="#0f8a6a"/><text x="22" y="34" class="badge">5</text>
+    <text x="40" y="35" class="bb">Promote and remove</text>
+    <g transform="translate(0,110)">
+      <circle cx="36" cy="0" r="18" class="voter"/><text x="36" y="4" class="n">n1</text><use href="#lead" x="50" y="-14"/>
+      <circle cx="80" cy="0" r="18" class="voter"/><text x="80" y="4" class="n">n4</text>
+      <circle cx="124" cy="0" r="18" class="gone"/><text x="124" y="4" class="n" fill="#c4cad1" style="fill:#c4cad1">n5</text>
+      <circle cx="168" cy="0" r="18" class="voter"/><text x="168" y="4" class="n">n6</text>
+      <use href="#zones"/>
+    </g>
+    <text x="16" y="200" class="s">one change_membership:</text>
+    <text x="16" y="219" class="s">+n6 −n5 (joint consensus)</text>
+    <text x="16" y="244" class="s">control commits <tspan class="m">SetVoters</tspan></text>
+    <text x="16" y="263" class="s">and <tspan class="m">Release</tspan>; n5 is told to</text>
+    <text x="16" y="282" class="s">drop the group if running</text>
+    <text x="16" y="311" class="s ok">NamespaceDegraded clears</text>
+  </g>
+
+  <!-- key -->
+  <g transform="translate(40,458)">
+    <circle cx="9" cy="0" r="8" class="voter"/><text x="24" y="4" class="xs">voter</text>
+    <circle cx="80" cy="0" r="8" class="spare"/><text x="95" y="4" class="xs">not in group</text>
+    <circle cx="186" cy="0" r="8" class="dead"/><text x="201" y="4" class="xs">lost</text>
+    <circle cx="250" cy="0" r="8" class="resv"/><text x="265" y="4" class="xs">reserved target</text>
+    <circle cx="372" cy="0" r="8" class="learn"/><text x="387" y="4" class="xs">learner (no vote)</text>
+    <use href="#lead" x="500" y="0"/><text x="514" y="4" class="xs">namespace leader</text>
+  </g>
+
+  <!-- ===== repair window timeline ===== -->
+  <text x="40" y="506" class="h">The repair window</text>
+  <g>
+    <rect x="40" y="532" width="210" height="34" rx="6" fill="#e3f5ef" stroke="#0f8a6a"/>
+    <text x="145" y="554" class="s c ok">3 of 3</text>
+    <rect x="250" y="532" width="360" height="34" fill="#fff8e6" stroke="#d9730d"/>
+    <text x="430" y="554" class="s c amb">grace: replace_after (30 s)</text>
+    <rect x="610" y="532" width="320" height="34" fill="#fdf0e1" stroke="#d9730d"/>
+    <text x="770" y="554" class="s c amb">snapshot stream + catch-up</text>
+    <rect x="930" y="532" width="230" height="34" rx="6" fill="#e3f5ef" stroke="#0f8a6a"/>
+    <text x="1045" y="554" class="s c ok">3 of 3 again</text>
+    <g stroke="#1f2328" stroke-width="1.5">
+      <line x1="250" y1="522" x2="250" y2="572"/><line x1="610" y1="522" x2="610" y2="572"/><line x1="930" y1="522" x2="930" y2="572"/>
+    </g>
+    <text x="256" y="526" class="xs">n5 lost</text>
+    <text x="616" y="526" class="xs">repair starts</text>
+    <text x="936" y="526" class="xs">n6 promoted</text>
+    <path d="M 250 576 L 250 584 L 930 584 L 930 576" fill="none" stroke="#d1242f" stroke-width="1.4"/>
+    <text x="590" y="604" class="s c red">one replica short: a second failure here loses the majority and the group stalls (see force_recover)</text>
+  </g>
+
+  <!-- notes -->
+  <rect x="40" y="626" width="550" height="84" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="58" y="652" class="bb">False suspicion</text>
+  <text x="58" y="674" class="s">n5 renews before replace_after (Foca Rename, same incarnation):</text>
+  <text x="58" y="693" class="s">timers are cancelled and nothing is replaced.</text>
+  <rect x="610" y="626" width="550" height="84" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="628" y="652" class="bb">Leader change mid-repair</text>
+  <text x="628" y="674" class="s">Repair restarts at the add-learner step from the group's actual Raft</text>
+  <text x="628" y="693" class="s">membership. Reservations for targets that never joined are released.</text>
+</svg>

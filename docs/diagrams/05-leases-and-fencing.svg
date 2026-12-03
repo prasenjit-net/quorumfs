@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800">
+  <title>quorumfs — leases and fencing tokens</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:16px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .b{font-size:13px}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .mb{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px;font-weight:700}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .w{fill:#ffffff}.core{fill:#1e3a8a}.ok{fill:#0b5d47}.red{fill:#a40e26}
+    .halo{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/></marker>
+    <marker id="ahb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3b5bdb"/></marker>
+    <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d1242f"/></marker>
+    <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="#f1f3f5"/><line x1="0" y1="0" x2="0" y2="8" stroke="#c4cad1" stroke-width="3"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="800" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Leases and fencing tokens</text>
+  <text x="40" y="74" class="sub">Tokens only go up, across grants, control-leader changes and control-group recovery, so a stale holder can always be detected.</text>
+
+  <!-- ===== Part A: token layout ===== -->
+  <text x="40" y="116" class="h">A · Token layout (u64)</text>
+  <text x="84" y="140" class="xs">bit 63</text>
+  <text x="336" y="140" class="xs e">48</text>
+  <text x="344" y="140" class="xs">47</text>
+  <text x="1116" y="140" class="xs e">0</text>
+  <rect x="80" y="146" width="260" height="50" rx="8" fill="#3b5bdb"/>
+  <text x="210" y="176" class="bb c w">cluster_epoch · 16 bits</text>
+  <rect x="340" y="146" width="780" height="50" rx="8" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.5"/>
+  <text x="730" y="176" class="bb c core">log index of the GrantLease entry · 48 bits</text>
+  <text x="80" y="224" class="m">FencingToken = (cluster_epoch &lt;&lt; 48) | index</text>
+  <text x="1120" y="224" class="s e">Raft node IDs use the same layout, with the index of an AllocateId entry.</text>
+  <text x="80" y="248" class="s"><tspan class="m">force_recover_control</tspan> bumps <tspan class="m">cluster_epoch</tspan>, so every token issued after recovery sorts above every token issued before it.</text>
+
+  <!-- ===== Part B: timeline ===== -->
+  <text x="40" y="296" class="h">B · A paused holder is fenced out</text>
+  <text x="1160" y="296" class="xs e">tokens written as epoch:index</text>
+
+  <!-- lanes -->
+  <rect x="40" y="315" width="1120" height="70" rx="8" fill="#fafbfc"/>
+  <rect x="40" y="415" width="1120" height="70" rx="8" fill="#fafbfc"/>
+  <rect x="40" y="515" width="1120" height="70" rx="8" fill="#fafbfc"/>
+  <rect x="40" y="615" width="1120" height="70" rx="8" fill="#fafbfc"/>
+  <text x="56" y="346" class="bb">Node A</text><text x="56" y="364" class="xs">first holder</text>
+  <text x="56" y="446" class="bb">Control leader</text><text x="56" y="464" class="xs">lease table, expiry in RAM</text>
+  <text x="56" y="546" class="bb">Node B</text><text x="56" y="564" class="xs">next holder</text>
+  <text x="56" y="646" class="bb">Fenced store</text><text x="56" y="664" class="xs">namespace or external system</text>
+  <line x1="220" y1="315" x2="220" y2="685" stroke="#d0d7de"/>
+
+  <!-- A holds lease -->
+  <rect x="270" y="338" width="160" height="24" rx="6" fill="#e8eefc" stroke="#3b5bdb"/>
+  <text x="350" y="355" class="xs c core">holds lease 1:17</text>
+  <!-- A paused -->
+  <rect x="430" y="330" width="500" height="40" rx="6" fill="url(#hatch)" stroke="#aeb6bf"/>
+  <text x="790" y="355" class="bb c halo">process paused (GC, SIGSTOP, VM stall)</text>
+  <line x1="610" y1="322" x2="610" y2="378" stroke="#d1242f" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="604" y="355" class="xs e halo">own validity ends →</text>
+  <text x="616" y="381" class="xs">ttl − lease_margin after last renewal, but A can't notice</text>
+  <!-- A wakes -->
+  <rect x="940" y="338" width="210" height="24" rx="6" fill="#fdecec" stroke="#d1242f"/>
+  <text x="1045" y="355" class="xs c red">wakes · renewal fails → lost()</text>
+
+  <!-- grant to A -->
+  <line x1="270" y1="438" x2="270" y2="364" stroke="#3b5bdb" stroke-width="1.8" marker-end="url(#ahb)"/>
+  <text x="278" y="404" class="m halo">lead() → 1:17</text>
+
+  <!-- control lane: no renewal bracket -->
+  <circle cx="270" cy="450" r="5" fill="#3b5bdb"/>
+  <path d="M 425 430 L 425 438 L 665 438 L 665 430" fill="none" stroke="#57606a" stroke-width="1.3"/>
+  <text x="545" y="462" class="s c">no renewal for a full TTL</text>
+  <circle cx="670" cy="450" r="5" fill="#3b5bdb"/>
+
+  <!-- grant to B -->
+  <line x1="670" y1="456" x2="670" y2="538" stroke="#3b5bdb" stroke-width="1.8" marker-end="url(#ahb)"/>
+  <text x="678" y="504" class="m halo">GrantLease, CAS expected 1:17 → 1:23</text>
+  <rect x="670" y="540" width="480" height="24" rx="6" fill="#e8eefc" stroke="#3b5bdb"/>
+  <text x="1140" y="557" class="xs e core">holds lease 1:23</text>
+
+  <!-- store lane strips -->
+  <rect x="330" y="636" width="440" height="32" rx="6" fill="#e3f5ef" stroke="#0f8a6a"/>
+  <text x="344" y="657" class="m">highest = 1:17</text>
+  <rect x="770" y="636" width="380" height="32" rx="6" fill="#e3f5ef" stroke="#0f8a6a"/>
+  <text x="784" y="657" class="m">highest = 1:23</text>
+
+  <!-- A writes 1:17 -->
+  <line x1="330" y1="364" x2="330" y2="634" stroke="#1f2328" stroke-width="1.6" marker-end="url(#ah)"/>
+  <text x="338" y="610" class="m ok halo">write(1:17) ✓</text>
+  <!-- B writes 1:23 -->
+  <line x1="770" y1="566" x2="770" y2="634" stroke="#1f2328" stroke-width="1.6" marker-end="url(#ah)"/>
+  <text x="778" y="610" class="m ok halo">write(1:23) ✓</text>
+  <!-- A writes stale -->
+  <line x1="950" y1="364" x2="950" y2="634" stroke="#d1242f" stroke-width="1.8" marker-end="url(#ahr)"/>
+  <text x="958" y="610" class="mb red halo">write(1:17) ✗ Fenced</text>
+  <text x="1140" y="657" class="s e red">1:17 &lt; 1:23 → rejected</text>
+
+  <!-- time axis -->
+  <line x1="230" y1="712" x2="1150" y2="712" stroke="#8c959f" stroke-width="1.3" marker-end="url(#ah)"/>
+  <text x="1150" y="730" class="xs e">time</text>
+
+  <!-- caption -->
+  <rect x="40" y="742" width="1120" height="40" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="58" y="767" class="s">Within the timing assumptions, A stops before B is granted (<tspan class="m">lease_margin</tspan>). If a pause breaks those assumptions, the token check still rejects A's write.</text>
+</svg>

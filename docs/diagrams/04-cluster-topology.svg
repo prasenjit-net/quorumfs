@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="820" viewBox="0 0 1200 820">
+  <title>quorumfs — cluster topology example</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:15px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .b{font-size:13px}
+    .s{font-size:12.5px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .core{fill:#1e3a8a}.kv{fill:#0b5d47}.vol{fill:#8a4a08}
+    .zone{font-size:12px;font-weight:600;fill:#57606a;letter-spacing:.06em}
+    .ld{font-size:11.5px;font-weight:700}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d9730d"/>
+    </marker>
+    <!-- chip templates -->
+    <g id="ctrl"><rect width="288" height="30" rx="7" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.3"/></g>
+    <g id="kvc"><rect width="288" height="30" rx="7" fill="#e3f5ef" stroke="#0f8a6a" stroke-width="1.3"/></g>
+    <g id="volc"><rect width="288" height="30" rx="7" fill="#fdf0e1" stroke="#d9730d" stroke-width="1.3"/></g>
+    <g id="card"><rect width="320" height="170" rx="12" fill="#ffffff" stroke="#c4cad1" stroke-width="1.3"/></g>
+  </defs>
+  <rect width="1200" height="820" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Cluster topology — a 6-node KV + volumes example</text>
+  <text x="40" y="74" class="sub">The control group and each namespace are separate Raft groups. Replicas are spread across zones (<tspan class="m">spread_by = "zone"</tspan>).</text>
+
+  <!-- zones -->
+  <rect x="40" y="96" width="360" height="438" rx="16" fill="#fafbfc" stroke="#aeb6bf" stroke-dasharray="6 5"/>
+  <text x="60" y="122" class="zone">ZONE US-WEST-2A</text>
+  <rect x="420" y="96" width="360" height="438" rx="16" fill="#fafbfc" stroke="#aeb6bf" stroke-dasharray="6 5"/>
+  <text x="440" y="122" class="zone">ZONE US-WEST-2B</text>
+  <rect x="800" y="96" width="360" height="438" rx="16" fill="#fafbfc" stroke="#aeb6bf" stroke-dasharray="6 5"/>
+  <text x="820" y="122" class="zone">ZONE US-WEST-2C</text>
+
+  <!-- node 1 -->
+  <g transform="translate(60,138)">
+    <use href="#card"/>
+    <text x="16" y="28" class="h">node 1</text>
+    <use href="#ctrl" x="16" y="44"/><text x="30" y="64" class="s core">Control group voter</text><text x="290" y="64" class="ld e core">★ leader</text>
+    <use href="#kvc" x="16" y="82"/><text x="30" y="102" class="s kv">config · KV replica</text><text x="290" y="102" class="ld e kv">★ leader</text>
+  </g>
+  <!-- node 2 -->
+  <g transform="translate(60,344)">
+    <use href="#card"/>
+    <text x="16" y="28" class="h">node 2</text>
+    <use href="#volc" x="16" y="44"/><text x="30" y="64" class="s vol">sessions · volume replica</text>
+    <use href="#kvc" x="16" y="82"/><text x="30" y="102" class="s kv">jobs · KV replica</text><text x="290" y="102" class="ld e kv">★ leader</text>
+  </g>
+  <!-- node 3 -->
+  <g transform="translate(440,138)">
+    <use href="#card"/>
+    <text x="16" y="28" class="h">node 3</text>
+    <use href="#ctrl" x="16" y="44"/><text x="30" y="64" class="s core">Control group voter</text>
+    <use href="#volc" x="16" y="82"/><text x="30" y="102" class="s vol">sessions · volume replica</text><text x="290" y="102" class="ld e vol">★ leader</text>
+  </g>
+  <!-- node 4 -->
+  <g transform="translate(440,344)">
+    <use href="#card"/>
+    <text x="16" y="28" class="h">node 4</text>
+    <use href="#kvc" x="16" y="44"/><text x="30" y="64" class="s kv">config · KV replica</text>
+    <use href="#kvc" x="16" y="82"/><text x="30" y="102" class="s kv">jobs · KV replica</text>
+  </g>
+  <!-- node 5 -->
+  <g transform="translate(820,138)">
+    <use href="#card"/>
+    <text x="16" y="28" class="h">node 5</text>
+    <use href="#ctrl" x="16" y="44"/><text x="30" y="64" class="s core">Control group voter</text>
+    <use href="#kvc" x="16" y="82"/><text x="30" y="102" class="s kv">config · KV replica</text>
+  </g>
+  <!-- node 6 -->
+  <g transform="translate(820,344)">
+    <use href="#card"/>
+    <text x="16" y="28" class="h">node 6</text>
+    <use href="#volc" x="16" y="44"/><text x="30" y="64" class="s vol">sessions · volume replica</text>
+    <use href="#kvc" x="16" y="82"/><text x="30" y="102" class="s kv">jobs · KV replica</text>
+  </g>
+
+  <!-- membership footers inside cards -->
+  <g class="xs">
+    <text x="76" y="290">Foca member · QUIC peer · node lease</text>
+    <text x="76" y="496">Foca member · QUIC peer · node lease</text>
+    <text x="456" y="290">Foca member · QUIC peer · node lease</text>
+    <text x="456" y="496">Foca member · QUIC peer · node lease</text>
+    <text x="836" y="290">Foca member · QUIC peer · node lease</text>
+    <text x="836" y="496">Foca member · QUIC peer · node lease</text>
+  </g>
+
+  <!-- forwarding example: node 1 -> node 3 -->
+  <path d="M 380 235 L 438 235" fill="none" stroke="#d9730d" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ah)"/>
+  <text x="76" y="270" class="xs" fill="#8a4a08" style="fill:#8a4a08">vol.write here → sessions leader on node 3</text>
+
+  <!-- legend + facts -->
+  <rect x="40" y="556" width="1120" height="240" rx="14" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="60" y="584" class="h">Key</text>
+  <rect x="60" y="600" width="18" height="18" rx="4" fill="#e8eefc" stroke="#3b5bdb"/><text x="88" y="614" class="s">Control group voter (3, one per zone)</text>
+  <rect x="60" y="630" width="18" height="18" rx="4" fill="#e3f5ef" stroke="#0f8a6a"/><text x="88" y="644" class="s">KV namespace replica</text>
+  <rect x="60" y="660" width="18" height="18" rx="4" fill="#fdf0e1" stroke="#d9730d"/><text x="88" y="674" class="s">Volume replica</text>
+  <text x="60" y="704" class="ld">★</text><text x="88" y="704" class="s">Raft leader of that group</text>
+  <line x1="60" y1="728" x2="80" y2="728" stroke="#d9730d" stroke-width="2" stroke-dasharray="6 4"/><text x="88" y="732" class="s">request forwarded to a leader</text>
+
+  <line x1="400" y1="576" x2="400" y2="776" stroke="#d0d7de"/>
+  <text x="424" y="584" class="h">How the pieces relate</text>
+  <text x="424" y="612" class="s">• <tspan class="bb">Control group:</tspan> 3 voters across zones. Its leader places replicas, reserves memory and repairs lost ones.</text>
+  <text x="424" y="638" class="s">• <tspan class="bb">Namespaces:</tspan> config, jobs (KV) and sessions (volume) are each their own Raft group with 3 replicas.</text>
+  <text x="424" y="664" class="s">• <tspan class="bb">Any node, any namespace:</tspan> a node without a replica forwards writes and Linearizable reads to the</text>
+  <text x="436" y="682" class="s">leader, sends Local reads to the nearest replica, and subscribes watches to a replica's stream.</text>
+  <text x="424" y="708" class="s">• <tspan class="bb">Memory:</tspan> each replica reserves max_bytes + max_log_bytes from its node's budget (shared by KV and volumes).</text>
+  <text x="424" y="734" class="s">• <tspan class="bb">Network:</tspan> Foca gossips over UDP between all nodes; QUIC carries Raft, one connection per node pair.</text>
+  <text x="424" y="760" class="s">• <tspan class="bb">Truth:</tspan> gossip is a hint. Raft membership says who holds data; node leases decide fencing.</text>
+</svg>
