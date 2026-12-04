@@ -150,3 +150,53 @@ async fn other_clusters_and_keys_stay_apart() {
     }
     assert!(a.members().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_node_leads_with_rising_fencing_tokens() {
+    let ca = TestCa::new();
+    let node = builder(&ca).bootstrap().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !node.health().await.is_ready() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .is_ok(),
+        "never ready: {:?}",
+        node.health().await
+    );
+    let health = node.health().await;
+    assert!(health.node_lease && health.control_leader && health.control_voter);
+
+    // Reserved, empty and overlong names are refused before anything is sent.
+    for name in [
+        "quorumfs/anything",
+        "",
+        &"x".repeat(quorumfs::MAX_LEASE_NAME + 1),
+    ] {
+        let refused = node.lead(name).await;
+        assert!(
+            matches!(refused, Err(Error::Config(_))),
+            "{name:?}: {refused:?}"
+        );
+    }
+
+    let first = node.lead("job").await.unwrap();
+    assert_eq!(first.name(), "job");
+    assert!(first.is_held());
+    let token = first.fencing_token();
+    first.release().await.unwrap();
+
+    let second = node.lead_with("job", Duration::from_secs(5)).await.unwrap();
+    assert!(second.fencing_token() > token);
+    assert!(second.is_held());
+    // Dropping a `lost()` future mid-wait must not keep the lease alive.
+    let waited = tokio::time::timeout(Duration::from_millis(200), second.lost()).await;
+    assert!(waited.is_err(), "the lease was lost early");
+
+    node.leave_with(LeaveOptions { shrink: true })
+        .await
+        .unwrap();
+    assert!(!second.is_held(), "leaving ends the node's leases");
+}

@@ -64,7 +64,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: ci/check-deps.sh
+      # M3 exit: the leader-job example runs on the core alone (default features).
+      - run: cargo run -p quorumfs --example leader-job --locked
+        timeout-minutes: 10
 
   docs:
     name: rustdoc

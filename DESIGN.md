@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 3, 2026 · @PP · Revision 8 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 9 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -173,7 +173,7 @@ lease.lost().await;                                // resolves if leadership is 
 lease.release().await?;
 
 let mut members = cluster.events();                // NodeUp, NodeDown, Isolated, ...
-let health = cluster.health().await;               // joined, node lease held
+let health = cluster.health().await;               // node lease held, control role
 cluster.leave().await?;                            // hand off duties, then exit
 cluster.leave_with(LeaveOptions { shrink: true }).await?; // or run a copy short if no node can take over
 ```
@@ -442,6 +442,7 @@ Every node holds a node lease from the control group, renewed every `node_lease_
 - **Validity:** a node treats its lease as valid until `ttl − lease_margin` after it sent the last renewal that succeeded.
 - **Renewals are RPCs to the control leader, not log writes.** Control RPCs (ID allocation, renewals, `leave()`) use their own transport service; any member answers a request it can't serve with the leader's address. The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable(ReadPolicy::ReadIndex)` per batch. Then it acknowledges them and records the receive time in volatile memory.
 - **Leader changes:** a new control leader treats every lease as renewed at the moment it became leader, so it never judges a lease expired before its holder would.
+- **Lapses are final:** a renewal sent after the node lease ran out starts a new node-lease epoch. Leases taken under the old epoch stay lost even though the node lease is valid again.
 - **Eviction:** an evicted process's lease is never renewed again, and it must restart to rejoin.
 
 What depends on the node lease:
@@ -458,11 +459,17 @@ App-level leaders are leases in the control group, and each grant carries a fenc
 - **`lead(name)`, or `lead_with(name, ttl)`** (default TTL 10 s): the control leader checks its volatile table. If the lease is free, or its holder hasn't renewed for a full TTL by the leader's monotonic clock, the leader proposes `GrantLease { name, holder, ttl, expected: Option<FencingToken> }`.
   - Apply grants only if the current token equals `expected` (compare-and-set), so neither racing grants nor a deposed leader's proposal can grant twice.
   - The token is `(cluster_epoch << 48) | index`, where `index` is the log index of the grant.
-- **Renewal:** every `ttl / 3`, by RPC, batched and leader-confirmed like node leases.
-- **When the holder treats the lease as lost:** at `ttl − lease_margin` after sending its last successful renewal, or when it loses its node lease.
+  - Every `lead` returns a new grant with a new token. A process that leads a name it already holds loses its old handle before the request is sent, and the leader replaces the grant at once.
+  - The leader records when it proposes each grant, and a lease expires no earlier than a full TTL after that. This covers the moment between the grant applying and its holder's first renewal being recorded.
+  - Before proposing a takeover, the leader revokes the expired token: it never renews that token again, even while the new grant is still committing.
+  - The TTL must be longer than `lease_margin`.
+- **Names:** 1 to 256 bytes. Names starting with `quorumfs/` are reserved for quorumfs itself.
+- **Renewal:** every `ttl / 3`, by RPC, batched and leader-confirmed like node leases. After confirming, the leader checks that the token is still current and not revoked.
+- **When the holder treats the lease as lost:** at `ttl − lease_margin` after sending its last successful renewal, or when it loses its node lease. Loss is final: the handle never counts as held again, and the holder calls `lead` for a new grant.
 - **New control leader:** waits a full TTL from its election before granting any lease that wasn't released.
 - **`lease.lost()`** resolves on a failed renewal past the margin, loss of the node lease, `leave()`, or removal of this node.
-- **`lease.release()`** frees it immediately with a `ReleaseLease { name, token }` write.
+- **`lease.release()`** frees it immediately with a `ReleaseLease { name, token }` write. `leave()` releases the node's leases the same way.
+- **Health:** `cluster.health()` reports whether the node has joined, holds its node lease, and leads or votes in the control group. `Health::is_ready()` is the node lease alone, so a lone bootstrap node is ready too.
 
 **Using the token.**
 
@@ -981,8 +988,8 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M3 — Leases and fencing (core complete)**
 
-- [ ] `lead()`, compare-and-set grants, batched leader-confirmed renewal, `lost()`, `release()`, epoch-prefixed tokens, reserved `quorumfs/` names.
-- [ ] `health()`; the `leader-job` example.
+- [x] `lead()`, compare-and-set grants, batched leader-confirmed renewal, `lost()`, `release()`, epoch-prefixed tokens, reserved `quorumfs/` names.
+- [x] `health()`; the `leader-job` example.
 
 * Exit:
   - Under partitions and control-leader changes, tokens strictly increase and no two grants share a token.
@@ -1189,6 +1196,16 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 9: M3 leases and fencing**
+
+- **Grants:** every `lead` is a new compare-and-set grant with a new token, including from the current holder, whose old handle is lost first. The leader revokes an expired token before proposing its takeover, and counts a lease's TTL from no earlier than its last proposed grant.
+- **Holder safety:** leases end with the node lease, and a renewal sent after the node lease lapsed starts a new node-lease epoch, so a lapse ends the node's leases for good.
+- **API:** `FencingToken` is a newtype over `u64`. `Health` has `joined`, `node_lease`, `control_leader` and `control_voter`, and `is_ready()` is the node lease alone. Lease names are 1 to 256 bytes, and the `quorumfs/` prefix is reserved.
+- **Snapshots:** the control snapshot's core section gained the lease table.
+- **Clocks:** control timing uses the injected `Clock`, so the simulation applies drift and pauses to leases. A paused simulated host now loses messages it sends as well as messages sent to it.
+- **Metadata:** gossip broadcasts of node metadata are best-effort, and a small cluster could miss an update for good. Each node now also pushes its metadata to three peers in turn every `meta_pull_interval`.
+- **Leaving:** the last control voter may leave with `shrink: true`, which ends the control group.
 
 **Revision 8: M2 control group**
 

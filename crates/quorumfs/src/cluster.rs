@@ -5,12 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quorumfs_control::{Control, ControlSettings};
+
+use crate::lease::{AbortOnDrop, Lease};
 use quorumfs_membership::{
     Discovery, Member, Membership, MembershipConfig, NodeId, NodeMeta, Profile, ProtoRange,
 };
 use quorumfs_raft::GroupRouter;
 use quorumfs_transport::{
-    DatagramSocket, Handshake, QuicTransport, SystemClock, TlsConfig, Transport, UdpDatagrams,
+    Clock, DatagramSocket, Handshake, QuicTransport, SystemClock, TlsConfig, Transport,
+    UdpDatagrams,
 };
 use tokio::task::AbortHandle;
 
@@ -252,15 +255,15 @@ impl ClusterBuilder {
                 meta.tags = tags;
                 let mut config = MembershipConfig::new(cluster_id, gossip_key, gossip_addr, meta);
                 config.discovery = discovery;
-                let membership = Arc::new(
-                    Membership::start(socket, Arc::new(SystemClock::new()), config).await?,
-                );
+                let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+                let membership = Arc::new(Membership::start(socket, clock.clone(), config).await?);
 
                 let router = GroupRouter::new();
                 let raft_server = router.serve(&transport)?.abort_handle();
                 let control = Control::start(
                     membership.clone(),
                     transport.clone(),
+                    clock,
                     &router,
                     control_settings,
                     Vec::new(),
@@ -283,6 +286,49 @@ impl ClusterBuilder {
                 host,
             }),
         })
+    }
+}
+
+/// The lease TTL of [`Cluster::lead`].
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(10);
+
+/// The longest lease name, in bytes.
+pub const MAX_LEASE_NAME: usize = 256;
+
+fn check_lease_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.len() > MAX_LEASE_NAME {
+        return Err(Error::Config(format!(
+            "a lease name must be 1 to {MAX_LEASE_NAME} bytes"
+        )));
+    }
+    if name.starts_with("quorumfs/") {
+        return Err(Error::Config(format!(
+            "lease name `{name}`: names starting with `quorumfs/` are reserved"
+        )));
+    }
+    Ok(())
+}
+
+/// A node's health, from [`Cluster::health`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Health {
+    /// Some peer knows this node. A lone bootstrap node has no peers yet.
+    pub joined: bool,
+    /// This node holds a valid node lease.
+    pub node_lease: bool,
+    /// This node leads the control group.
+    pub control_leader: bool,
+    /// This node is a control voter.
+    pub control_voter: bool,
+}
+
+impl Health {
+    /// Holding a node lease: ready for traffic, and able to take over duties. Only a
+    /// control leader grants node leases, so this also means the node is in a working
+    /// cluster, even a cluster of one.
+    pub fn is_ready(&self) -> bool {
+        self.node_lease
     }
 }
 
@@ -361,6 +407,49 @@ impl Cluster {
     /// Whether this node leads the control group.
     pub fn is_control_leader(&self) -> bool {
         self.inner.inner.control.status().is_leader
+    }
+
+    /// This node's health. Use [`Health::is_ready`] as a readiness probe: a ready node
+    /// holds a node lease, so it can take over duties from a node that leaves.
+    pub async fn health(&self) -> Health {
+        let inner = &self.inner.inner;
+        let status = inner.control.status();
+        Health {
+            joined: inner.membership.is_joined(),
+            node_lease: inner.control.node_lease_valid(),
+            control_leader: status.is_leader,
+            control_voter: status.voters.contains(&inner.control.id()),
+        }
+    }
+
+    /// Lead `name` with the default TTL of 10 s: wait until this process holds the lease,
+    /// then return it. See [`lead_with`](Self::lead_with).
+    pub async fn lead(&self, name: &str) -> Result<Lease, Error> {
+        self.lead_with(name, DEFAULT_LEASE_TTL).await
+    }
+
+    /// Lead `name`: wait until this process holds the lease, then return it.
+    ///
+    /// Leases are app-level leaders. The control leader grants a lease once it is free, or
+    /// once its holder hasn't renewed it for a full `ttl`; each grant carries a
+    /// [`FencingToken`](crate::FencingToken) higher than every earlier one. The holder
+    /// renews it every `ttl / 3` and treats it as lost `lease_margin` before the leader
+    /// would grant it to someone else. Names starting with `quorumfs/` are reserved.
+    pub async fn lead_with(&self, name: &str, ttl: Duration) -> Result<Lease, Error> {
+        check_lease_name(name)?;
+        let inner = self.inner.inner.clone();
+        let owned = name.to_owned();
+        // Aborted if this future is dropped: no lease is taken that nobody holds.
+        let mut task = AbortOnDrop(
+            self.inner
+                .host
+                .handle
+                .spawn(async move { inner.control.lead(&owned, ttl).await }),
+        );
+        let lease = (&mut task.0)
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        Ok(Lease::new(lease, self.inner.host.clone()))
     }
 
     /// Leave the cluster. If this node is a control voter, another node takes its place

@@ -24,6 +24,8 @@ const PROFILE_REJECT_EVERY: Duration = Duration::from_secs(1);
 
 /// How many events a slow subscriber may fall behind before it misses some.
 const EVENT_BUFFER: usize = 1024;
+/// How many peers each metadata push reaches.
+const META_PUSH_FANOUT: usize = 3;
 
 /// Settings for one node's membership.
 #[derive(Clone, Debug)]
@@ -45,7 +47,9 @@ pub struct MembershipConfig {
     pub announce_interval: Duration,
     /// How long to wait for seeds to report the highest incarnation they have seen.
     pub seen_query_timeout: Duration,
-    /// How often to ask live peers for metadata we don't have yet.
+    /// How often to ask live peers for metadata we don't have yet, and to push this node's
+    /// metadata to a few peers in turn. Gossip broadcasts of metadata are best-effort; the
+    /// push makes every live peer see the latest version within `⌈n / 3⌉` intervals.
     pub meta_pull_interval: Duration,
     /// Foca's settings for a given cluster size; re-applied as the cluster grows or shrinks.
     pub foca_config: fn(NonZeroU32) -> foca::Config,
@@ -269,6 +273,7 @@ impl Membership {
             cluster_size: 1,
             joined: false,
             rejected: HashMap::new(),
+            push_cursor: 0,
             config,
         };
         node.broadcast_meta()?;
@@ -442,6 +447,8 @@ struct Node<S> {
     joined: bool,
     /// When each peer was last sent a `ProfileReject`.
     rejected: HashMap<SocketAddr, Instant>,
+    /// Where the next metadata push starts, in address order.
+    push_cursor: usize,
 }
 
 impl<S: DatagramSocket> Node<S> {
@@ -495,7 +502,10 @@ impl<S: DatagramSocket> Node<S> {
                     };
                     next_announce = Instant::now() + self.clock.to_runtime(every);
                 }
-                _ = meta_pull.tick() => self.pull_missing_meta().await,
+                _ = meta_pull.tick() => {
+                    self.pull_missing_meta().await;
+                    self.push_meta().await;
+                }
             }
             self.flush().await;
         }
@@ -745,6 +755,26 @@ impl<S: DatagramSocket> Node<S> {
             {
                 tracing::debug!(%seed, error = %e, "announce");
             }
+        }
+    }
+
+    /// Send this node's metadata to the next few members, round-robin.
+    async fn push_meta(&mut self) {
+        let mut peers: Vec<SocketAddr> = {
+            let view = self.shared.view();
+            view.members.values().map(|id| id.addr).collect()
+        };
+        if peers.is_empty() {
+            return;
+        }
+        peers.sort();
+        let own = self.own_meta().encode();
+        let start = self.push_cursor % peers.len();
+        let count = META_PUSH_FANOUT.min(peers.len());
+        self.push_cursor = start + count;
+        for i in 0..count {
+            let to = peers[(start + i) % peers.len()];
+            self.send(to, Kind::MetaReply, &own).await;
         }
     }
 

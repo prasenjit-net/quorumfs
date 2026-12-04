@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,18 +9,23 @@ use quorumfs_membership::{Membership, MembershipError, ProcessId, Profile};
 use quorumfs_raft::{
     ApplyError, Group, GroupError, GroupId, GroupRouter, GroupSettings, GroupStatus, RaftNodeId,
 };
-use quorumfs_transport::{Incoming, Transport, TransportError};
+use quorumfs_transport::{Clock, Incoming, Transport, TransportError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::extension::ControlExtension;
+use crate::lease::{Lease, LeaseShared};
 use crate::rpc::{CONTROL_SERVICE, Request, Response};
 use crate::state::bootstrap_id;
 use crate::{ControlEntry, ControlReply, ControlState, Rejection};
 
 /// How long to wait before asking the control group again after a failed request.
-const RETRY: Duration = Duration::from_millis(200);
+pub(crate) const RETRY: Duration = Duration::from_millis(200);
+/// The longest wait between attempts to take a lease someone else holds.
+const LEAD_POLL: Duration = Duration::from_secs(1);
+/// The shortest wait between those attempts.
+const LEAD_POLL_MIN: Duration = Duration::from_millis(10);
 /// The longest wait for a learner to catch up before giving up on it this round.
 const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest one round of voter repair may take.
@@ -126,13 +131,38 @@ impl From<MembershipError> for ControlError {
     }
 }
 
+/// This node's own node lease, in its local clock's time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NodeLease {
+    /// Held until then; `None` before the first renewal and after leaving.
+    pub(crate) until: Option<Duration>,
+    /// Counts lapses: a lease granted under one epoch ends when the epoch changes, even if
+    /// the node lease is renewed again later.
+    pub(crate) epoch: u64,
+}
+
+/// What a renewal batch renews.
+enum Renew {
+    Node(ProcessId),
+    Lease { name: String, token: u64 },
+}
+
 /// The leader's volatile state: rebuilt from scratch whenever this node becomes leader.
+/// Times are the leader's local clock.
 #[derive(Default)]
 struct LeaderState {
     /// When this node became leader; `None` while it isn't.
-    since: Option<Instant>,
+    since: Option<Duration>,
     /// When each process's node lease was last renewed through this leader.
-    renewed: HashMap<ProcessId, Instant>,
+    renewed: HashMap<ProcessId, Duration>,
+    /// When each lease was last renewed through this leader, under which token.
+    lease_renewed: HashMap<String, (u64, Duration)>,
+    /// When this leader last proposed a grant of each lease. A grant's holder counts from
+    /// before the proposal, so the lease expires no earlier than `ttl` after it: this
+    /// covers the gap between the grant applying and its renewal time being recorded.
+    proposed: HashMap<String, Duration>,
+    /// Lease tokens this leader judged expired: never renewed again.
+    revoked: HashSet<(String, u64)>,
     /// Processes that released their node lease.
     released: HashSet<ProcessId>,
     /// When each voter was first seen unreachable.
@@ -143,20 +173,23 @@ struct LeaderState {
     failed: HashMap<RaftNodeId, Instant>,
 }
 
-type Renewal = (ProcessId, oneshot::Sender<Response>);
+type Renewal = (Renew, oneshot::Sender<Response>);
 
-struct Inner<T> {
-    settings: ControlSettings,
+pub(crate) struct Inner<T> {
+    pub(crate) settings: ControlSettings,
     membership: Arc<Membership>,
     transport: T,
-    process: ProcessId,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) process: ProcessId,
     data_addr: SocketAddr,
     group: Group<ControlState>,
     leader_hint: Mutex<Option<SocketAddr>>,
     leader: Mutex<LeaderState>,
-    /// Until when this node's own node lease is valid.
-    lease: watch::Sender<Option<Instant>>,
+    /// This node's own node lease.
+    pub(crate) lease: watch::Sender<NodeLease>,
     renewals: mpsc::Sender<Renewal>,
+    /// Leases this process holds, to end them on leave or shutdown.
+    held: Mutex<Vec<Weak<LeaseShared>>>,
 }
 
 /// This node's part in the control group: its replica, the RPCs it answers when leader,
@@ -177,6 +210,11 @@ impl<T: Transport> std::fmt::Debug for Control<T> {
             .field("process", &self.inner.process)
             .finish_non_exhaustive()
     }
+}
+
+/// Time left from `now` until `deadline`; zero once past it.
+fn left_until(deadline: Duration, now: Duration) -> Duration {
+    deadline.saturating_sub(now)
 }
 
 /// Peers that have a Raft id: `(raft id, data address)`, by id.
@@ -284,6 +322,7 @@ impl<T: Transport> Control<T> {
     pub async fn start(
         membership: Arc<Membership>,
         transport: T,
+        clock: Arc<dyn Clock>,
         router: &GroupRouter,
         settings: ControlSettings,
         extensions: Vec<Box<dyn ControlExtension>>,
@@ -352,12 +391,14 @@ impl<T: Transport> Control<T> {
             settings,
             membership,
             transport,
+            clock,
             process,
             group,
             leader_hint: hint,
             leader: Mutex::new(LeaderState::default()),
-            lease: watch::channel(None).0,
+            lease: watch::channel(NodeLease::default()).0,
             renewals: renew_tx,
+            held: Mutex::new(Vec::new()),
         });
         let incoming = match inner.transport.serve(CONTROL_SERVICE) {
             Ok(incoming) => incoming,
@@ -431,15 +472,89 @@ impl<T: Transport> Control<T> {
 
     /// Whether this node's node lease is valid now.
     pub fn node_lease_valid(&self) -> bool {
-        self.inner
-            .lease
-            .borrow()
-            .is_some_and(|until| Instant::now() < until)
+        self.inner.node_lease_valid()
     }
 
-    /// Watch until when this node's node lease is valid.
-    pub fn node_lease(&self) -> watch::Receiver<Option<Instant>> {
-        self.inner.lease.subscribe()
+    /// Take lease `name` for this process, waiting as long as another process holds it.
+    ///
+    /// The control leader grants it once it is free, or once its holder hasn't renewed it
+    /// for a full TTL by the leader's clock. Every grant has a new token. If this process
+    /// already holds `name`, that handle is lost at once and a new grant replaces it.
+    pub async fn lead(&self, name: &str, ttl: Duration) -> Result<Lease<T>, ControlError> {
+        let inner = &self.inner;
+        if ttl <= inner.settings.lease_margin {
+            return Err(ControlError::Config(format!(
+                "a lease TTL of {ttl:?} leaves nothing after the {:?} margin",
+                inner.settings.lease_margin
+            )));
+        }
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let request = Request::Lead {
+            process: inner.process,
+            name: name.to_owned(),
+            ttl_ms,
+        };
+        loop {
+            self.check_running()?;
+            inner.clock.until_running().await;
+            // No handle may believe in a token this request is about to replace.
+            inner.end_lease(name);
+            // A lease never outlives the node lease, so take one only while holding that.
+            let node = *inner.lease.borrow();
+            if !inner.node_lease_valid() {
+                tokio::time::sleep(RETRY).await;
+                continue;
+            }
+            let sent = inner.clock.now();
+            match inner.request(&request).await {
+                Ok(Response::Granted(token)) => {
+                    let until = sent + ttl.saturating_sub(inner.settings.lease_margin);
+                    if inner.lease.borrow().epoch != node.epoch || inner.clock.now() >= until {
+                        // Too late to count on it; ask again for a new grant.
+                        continue;
+                    }
+                    let shared = Arc::new(LeaseShared {
+                        name: name.to_owned(),
+                        token,
+                        ttl,
+                        node_epoch: node.epoch,
+                        until: watch::channel(Some(until)).0,
+                    });
+                    let renew =
+                        tokio::spawn(crate::lease::renew(inner.clone(), shared.clone(), sent))
+                            .abort_handle();
+                    let mut held = inner.held.lock().expect("held lock");
+                    held.retain(|l| l.strong_count() > 0);
+                    held.push(Arc::downgrade(&shared));
+                    drop(held);
+                    if self.stopped.load(Ordering::Acquire) {
+                        shared.lose();
+                    }
+                    tracing::info!(lease = name, token, "lease granted");
+                    return Ok(Lease {
+                        shared,
+                        inner: inner.clone(),
+                        renew,
+                    });
+                }
+                Ok(Response::Taken { retry_after_ms }) => {
+                    let wait =
+                        Duration::from_millis(retry_after_ms).clamp(LEAD_POLL_MIN, LEAD_POLL);
+                    tokio::time::sleep(inner.clock.to_runtime(wait)).await;
+                }
+                Ok(Response::Rejected(reason)) => return Err(ControlError::Rejected(reason)),
+                other => {
+                    tracing::debug!(lease = name, ?other, "asking for a lease");
+                    tokio::time::sleep(RETRY).await;
+                }
+            }
+        }
+    }
+
+    /// The leases this process holds, by name and token, as this replica last saw them.
+    /// Only voters' replicas are kept up to date.
+    pub fn lease_record(&self, name: &str) -> Option<crate::LeaseRecord> {
+        self.inner.group.read(|s| s.lease(name).cloned())
     }
 
     /// On the leader, whether `process`'s node lease has expired; `None` elsewhere.
@@ -490,6 +605,18 @@ impl<T: Transport> Control<T> {
                 _ => tokio::time::sleep(RETRY).await,
             }
         }
+        // Leases end before the node lease does, as their holder would see it.
+        let leases = inner.end_leases();
+        for (name, token) in leases {
+            let release = Request::Release {
+                process: inner.process,
+                name,
+                token,
+            };
+            if let Err(e) = inner.request(&release).await {
+                tracing::debug!(error = %e, "releasing a lease");
+            }
+        }
         // Stop offering this node as a control member before its replica stops.
         if let Err(e) = inner
             .membership
@@ -504,7 +631,10 @@ impl<T: Transport> Control<T> {
         if let Err(e) = inner.request(&release).await {
             tracing::debug!(error = %e, "releasing the node lease");
         }
-        inner.lease.send_replace(None);
+        inner.lease.send_modify(|l| {
+            l.until = None;
+            l.epoch += 1;
+        });
         self.shutdown().await;
         Ok(())
     }
@@ -512,6 +642,7 @@ impl<T: Transport> Control<T> {
     /// Stop this node's control duties and its replica.
     pub async fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.inner.end_leases();
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
@@ -521,6 +652,7 @@ impl<T: Transport> Control<T> {
     /// Stop at once, as a crash would: no hand-off, no goodbye.
     pub fn abort(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.inner.end_leases();
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
@@ -534,6 +666,39 @@ impl<T: Transport> Inner<T> {
         self.leader.lock().expect("leader state lock")
     }
 
+    fn node_lease_valid(&self) -> bool {
+        self.lease
+            .borrow()
+            .until
+            .is_some_and(|until| self.clock.now() < until)
+    }
+
+    /// Mark every lease this process holds as lost; return their names and tokens.
+    fn end_leases(&self) -> Vec<(String, u64)> {
+        let held = std::mem::take(&mut *self.held.lock().expect("held lock"));
+        held.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|l| l.until.borrow().is_some())
+            .map(|l| {
+                l.lose();
+                (l.name.clone(), l.token)
+            })
+            .collect()
+    }
+
+    /// End this process's handles on lease `name`.
+    fn end_lease(&self, name: &str) {
+        let mut held = self.held.lock().expect("held lock");
+        held.retain(|l| match l.upgrade() {
+            Some(l) if l.name == name => {
+                l.lose();
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
+    }
+
     fn leader_addr(status: &GroupStatus) -> Option<SocketAddr> {
         status.leader.and_then(|l| status.addrs.get(&l).copied())
     }
@@ -544,7 +709,7 @@ impl<T: Transport> Inner<T> {
     }
 
     /// Ask the leader: this node itself if it leads, else over the transport.
-    async fn request(&self, request: &Request) -> Result<Response, ControlError> {
+    pub(crate) async fn request(&self, request: &Request) -> Result<Response, ControlError> {
         let status = self.group.status();
         if status.is_leader {
             return Ok(self.handle(request.clone()).await);
@@ -562,9 +727,21 @@ impl<T: Transport> Inner<T> {
 
     fn lease_expired(&self, process: &ProcessId) -> Option<bool> {
         let state = self.leader_state();
-        let since = state.since?;
+        state.since?;
+        Some(
+            self.node_lease_left(&state, process, self.clock.now())
+                .is_zero(),
+        )
+    }
+
+    /// On the leader: how long until `process`'s node lease expires by this leader's
+    /// clock; zero once it has.
+    fn node_lease_left(&self, state: &LeaderState, process: &ProcessId, now: Duration) -> Duration {
+        let Some(since) = state.since else {
+            return Duration::ZERO;
+        };
         if state.released.contains(process) {
-            return Some(true);
+            return Duration::ZERO;
         }
         let last = state
             .renewed
@@ -572,7 +749,39 @@ impl<T: Transport> Inner<T> {
             .copied()
             .unwrap_or(since)
             .max(since);
-        Some(Instant::now().duration_since(last) > self.settings.node_lease_ttl)
+        left_until(last + self.settings.node_lease_ttl, now)
+    }
+
+    /// On the leader: how long until lease `name`, held under `record`, expires by this
+    /// leader's clock; zero once it has. It expires with its holder's node lease, too.
+    fn lease_left(
+        &self,
+        state: &LeaderState,
+        name: &str,
+        record: &crate::LeaseRecord,
+        now: Duration,
+    ) -> Duration {
+        let Some(since) = state.since else {
+            return Duration::ZERO;
+        };
+        let last = state
+            .lease_renewed
+            .get(name)
+            .filter(|(token, _)| *token == record.token)
+            .map_or(since, |(_, at)| *at)
+            .max(since)
+            .max(state.proposed.get(name).copied().unwrap_or_default());
+        let own = left_until(last + Duration::from_millis(record.ttl_ms), now);
+        own.min(self.node_lease_left(state, &record.holder, now))
+    }
+
+    /// Confirm leadership in the next renewal batch, then record `renew`.
+    async fn confirm(&self, renew: Renew) -> Response {
+        let (tx, rx) = oneshot::channel();
+        if self.renewals.send((renew, tx)).await.is_err() {
+            return Response::Retry("shutting down".into());
+        }
+        rx.await.unwrap_or(Response::Retry("shutting down".into()))
     }
 
     /// Answer control RPCs.
@@ -580,6 +789,7 @@ impl<T: Transport> Inner<T> {
         while let Some(request) = incoming.recv().await {
             let inner = self.clone();
             tokio::spawn(async move {
+                inner.clock.until_running().await;
                 let response = match postcard::from_bytes::<Request>(&request.body) {
                     Ok(req) => inner.handle(req).await,
                     Err(_) => Response::Rejected("undecodable control request".into()),
@@ -616,11 +826,46 @@ impl<T: Transport> Inner<T> {
                 if !known {
                     return Response::Rejected(format!("{process} has no Raft id"));
                 }
-                let (tx, rx) = oneshot::channel();
-                if self.renewals.send((process, tx)).await.is_err() {
-                    return Response::Retry("shutting down".into());
+                self.confirm(Renew::Node(process)).await
+            }
+            Request::Lead {
+                process,
+                name,
+                ttl_ms,
+            } => self.handle_lead(process, name, ttl_ms).await,
+            Request::RenewNamed {
+                process,
+                name,
+                token,
+            } => {
+                let current = self.group.read(|s| s.lease(&name).cloned());
+                match current {
+                    Some(r) if r.token == token && r.holder == process => {
+                        self.confirm(Renew::Lease { name, token }).await
+                    }
+                    _ => Response::Rejected(format!("lease {name} was lost")),
                 }
-                rx.await.unwrap_or(Response::Retry("shutting down".into()))
+            }
+            Request::Release {
+                process: _,
+                name,
+                token,
+            } => {
+                let entry = ControlEntry::ReleaseLease {
+                    name: name.clone(),
+                    token,
+                };
+                match self.write(&entry).await {
+                    Ok(ControlReply::Done | ControlReply::Rejected(_)) => {
+                        self.leader_state().lease_renewed.remove(&name);
+                        Response::Released
+                    }
+                    Ok(other) => Response::Rejected(format!("unexpected reply {other:?}")),
+                    Err(ControlError::Group(GroupError::NotLeader { addr, .. })) => {
+                        Response::NotLeader { leader: addr }
+                    }
+                    Err(e) => Response::Retry(e.to_string()),
+                }
             }
             Request::Leave { process, shrink } => {
                 let Some(id) = self.group.read(|s| s.raft_id(&process)) else {
@@ -629,6 +874,10 @@ impl<T: Transport> Inner<T> {
                 let mut state = self.leader_state();
                 if !status.voters.contains(&id) && !status.learners.contains(&id) {
                     state.leaving.remove(&id);
+                    return Response::Left;
+                }
+                // The last voter, allowed to shrink: the control group ends with it.
+                if shrink && status.learners.is_empty() && status.voters == BTreeSet::from([id]) {
                     return Response::Left;
                 }
                 state.leaving.insert(id, shrink);
@@ -643,23 +892,99 @@ impl<T: Transport> Inner<T> {
         }
     }
 
+    /// Grant lease `name` to `process`, with a new token, if it is free, expired, or held
+    /// by `process` itself.
+    async fn handle_lead(&self, process: ProcessId, name: String, ttl_ms: u64) -> Response {
+        let (known, record) = self
+            .group
+            .read(|s| (s.raft_id(&process).is_some(), s.lease(&name).cloned()));
+        if !known {
+            return Response::Rejected(format!("{process} has no Raft id"));
+        }
+        let expected = {
+            let mut state = self.leader_state();
+            let now = self.clock.now();
+            let expected = match record {
+                None => None,
+                Some(r) => {
+                    // The holder asking again (a retry, or a new `lead` after losing it) has
+                    // ended its handles on the old token, so it may be replaced at once.
+                    if r.holder != process {
+                        let left = self.lease_left(&state, &name, &r, now);
+                        if !left.is_zero() {
+                            // Rounded up: zero would mean "now", and it isn't free yet.
+                            let ms = left.as_micros().div_ceil(1000);
+                            let retry_after_ms = u64::try_from(ms).unwrap_or(u64::MAX);
+                            return Response::Taken { retry_after_ms };
+                        }
+                    }
+                    // From here on, no renewal of the old token is accepted: its holder's own
+                    // view of the lease has ended, and must not be extended while the new grant
+                    // commits.
+                    state.revoked.insert((name.clone(), r.token));
+                    Some(r.token)
+                }
+            };
+            state.proposed.insert(name.clone(), now);
+            expected
+        };
+        let entry = ControlEntry::GrantLease {
+            name: name.clone(),
+            holder: process,
+            ttl_ms,
+            expected,
+        };
+        match self.write(&entry).await {
+            Ok(ControlReply::Lease(token)) => {
+                let now = self.clock.now();
+                self.leader_state().lease_renewed.insert(name, (token, now));
+                Response::Granted(token)
+            }
+            Ok(ControlReply::Rejected(Rejection::LeaseChanged)) => {
+                Response::Retry("the lease changed hands".into())
+            }
+            Ok(ControlReply::Rejected(r)) => Response::Rejected(r.to_string()),
+            Ok(other) => Response::Rejected(format!("unexpected reply {other:?}")),
+            Err(ControlError::Group(GroupError::NotLeader { addr, .. })) => {
+                Response::NotLeader { leader: addr }
+            }
+            Err(e) => Response::Retry(e.to_string()),
+        }
+    }
+
     /// Confirm leadership once per batch of renewals, then acknowledge them.
     async fn confirm_renewals(self: Arc<Self>, mut renewals: mpsc::Receiver<Renewal>) {
         while let Some(first) = renewals.recv().await {
+            self.clock.until_running().await;
             let mut batch = vec![first];
             while let Ok(next) = renewals.try_recv() {
                 batch.push(next);
             }
+            // Also applies everything committed before: a lease grant committed under an
+            // earlier leader is visible below.
             let confirmed = self.group.ensure_leader().await;
-            let now = Instant::now();
+            let now = self.clock.now();
             let mut state = self.leader_state();
-            for (process, reply) in batch {
+            for (renew, reply) in batch {
                 let response = match &confirmed {
-                    Ok(()) => {
-                        state.renewed.insert(process, now);
-                        state.released.remove(&process);
-                        Response::Renewed
-                    }
+                    Ok(()) => match renew {
+                        Renew::Node(process) => {
+                            state.renewed.insert(process, now);
+                            state.released.remove(&process);
+                            Response::Renewed
+                        }
+                        Renew::Lease { name, token } => {
+                            let current = self.group.read(|s| s.lease(&name).map(|l| l.token));
+                            if current == Some(token)
+                                && !state.revoked.contains(&(name.clone(), token))
+                            {
+                                state.lease_renewed.insert(name, (token, now));
+                                Response::Renewed
+                            } else {
+                                Response::Rejected(format!("lease {name} was lost"))
+                            }
+                        }
+                    },
                     Err(GroupError::NotLeader { addr, .. }) => {
                         Response::NotLeader { leader: *addr }
                     }
@@ -682,7 +1007,7 @@ impl<T: Transport> Inner<T> {
                 if is_leader {
                     // Every lease counts as renewed now: never judge one expired before its
                     // holder would.
-                    state.since = Some(Instant::now());
+                    state.since = Some(self.clock.now());
                     tracing::info!(id = self.group.id(), "became control leader");
                 }
                 was_leader = is_leader;
@@ -696,16 +1021,29 @@ impl<T: Transport> Inner<T> {
     /// Keep this node's node lease renewed.
     async fn renew_loop(self: Arc<Self>) {
         let ttl = self.settings.node_lease_ttl;
+        let held_for = ttl.saturating_sub(self.settings.lease_margin);
         let request = Request::RenewLease {
             process: self.process,
         };
         loop {
-            let sent = Instant::now();
+            self.clock.until_running().await;
+            let sent = self.clock.now();
             match self.request(&request).await {
                 Ok(Response::Renewed) => {
-                    self.lease
-                        .send_replace(Some(sent + ttl.saturating_sub(self.settings.lease_margin)));
-                    tokio::time::sleep_until(sent + ttl / 3).await;
+                    self.lease.send_modify(|lease| {
+                        // A renewal sent after the lease ran out starts a new epoch: leases
+                        // taken under the old one stay lost.
+                        if lease.until.is_some_and(|until| sent >= until) {
+                            lease.epoch += 1;
+                        }
+                        lease.until = Some(
+                            lease
+                                .until
+                                .map_or(sent + held_for, |u| u.max(sent + held_for)),
+                        );
+                    });
+                    let wait = (sent + ttl / 3).saturating_sub(self.clock.now());
+                    tokio::time::sleep(self.clock.to_runtime(wait)).await;
                 }
                 other => {
                     tracing::debug!(?other, "node lease renewal failed");

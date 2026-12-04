@@ -299,6 +299,7 @@ async fn stranger(
     Control::start(
         Arc::new(membership),
         transport,
+        Arc::new(SimClock::new()),
         &router,
         settings,
         Vec::new(),

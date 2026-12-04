@@ -67,7 +67,7 @@ pub struct SimNode {
     pub clock: Arc<SimClock>,
     membership: Option<Arc<Membership>>,
     collector: Option<AbortHandle>,
-    control: Option<Control<SimTransport>>,
+    control: Option<Arc<Control<SimTransport>>>,
     raft_server: Option<AbortHandle>,
     starts: u64,
 }
@@ -184,10 +184,12 @@ impl SimCluster {
                 bootstrap,
                 ..template.clone()
             };
-            let control = Control::start(membership, transport, &router, settings, Vec::new())
-                .await
-                .expect("control starts");
-            node.control = Some(control);
+            let clock: Arc<dyn quorumfs_transport::Clock> = node.clock.clone();
+            let control =
+                Control::start(membership, transport, clock, &router, settings, Vec::new())
+                    .await
+                    .expect("control starts");
+            node.control = Some(Arc::new(control));
         }
     }
 
@@ -214,6 +216,17 @@ impl SimCluster {
     /// Host `i`'s control duties. Panics if it was killed or runs no control group.
     pub fn control(&self, i: usize) -> &Control<SimTransport> {
         self.nodes[i].control.as_ref().expect("node runs control")
+    }
+
+    /// A shared handle on host `i`'s control duties, for tasks that outlive a borrow of the
+    /// cluster. Panics if it was killed or runs no control group.
+    pub fn control_handle(&self, i: usize) -> Arc<Control<SimTransport>> {
+        self.nodes[i].control.clone().expect("node runs control")
+    }
+
+    /// Whether host `i`'s process is paused.
+    pub fn is_paused(&self, i: usize) -> bool {
+        self.nodes[i].clock.is_paused()
     }
 
     /// Whether host `i` has a running process.

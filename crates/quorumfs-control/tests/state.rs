@@ -119,7 +119,7 @@ fn init_with_another_profile_is_fatal() {
 fn core_entries_have_a_fixed_encoding() {
     // Golden bytes: changing any of these breaks every existing log. Add variants instead.
     let p = process(2, 7);
-    let cases: [(ControlEntry, &[u8]); 5] = [
+    let cases: [(ControlEntry, &[u8]); 8] = [
         (
             init(Profile::CORE),
             &[0, 1, b'c', 0, 1, 0, 10, 0, 0, 1, 0x8a, 0x3e, 100],
@@ -140,11 +140,98 @@ fn core_entries_have_a_fixed_encoding() {
             },
             &[4, 9, 2, 0xaa, 0xbb],
         ),
+        (
+            ControlEntry::GrantLease {
+                name: "j".into(),
+                holder: p,
+                ttl_ms: 100,
+                expected: None,
+            },
+            &[5, 1, b'j', 0, 10, 0, 0, 2, 0x8a, 0x3e, 7, 100, 0],
+        ),
+        (
+            ControlEntry::GrantLease {
+                name: "j".into(),
+                holder: p,
+                ttl_ms: 100,
+                expected: Some(5),
+            },
+            &[5, 1, b'j', 0, 10, 0, 0, 2, 0x8a, 0x3e, 7, 100, 1, 5],
+        ),
+        (
+            ControlEntry::ReleaseLease {
+                name: "j".into(),
+                token: 5,
+            },
+            &[6, 1, b'j', 5],
+        ),
     ];
     for (entry, bytes) in cases {
         assert_eq!(entry.encode(), bytes, "{entry:?}");
         assert_eq!(ControlEntry::decode(bytes).unwrap(), entry);
     }
+}
+
+#[test]
+fn lease_grants_are_compare_and_set_with_rising_tokens() {
+    let mut s = core();
+    let grant = |host, expected| ControlEntry::GrantLease {
+        name: "job".into(),
+        holder: process(host, 1),
+        ttl_ms: 2000,
+        expected,
+    };
+    let release = |token| ControlEntry::ReleaseLease {
+        name: "job".into(),
+        token,
+    };
+    let alloc = |host| ControlEntry::AllocateId {
+        process: process(host, 1),
+    };
+    let base = 1u64 << 48;
+    let replies = apply(
+        &mut s,
+        1,
+        &[
+            init(Profile::CORE),
+            alloc(2),
+            alloc(3),
+            grant(9, None),            // 4: no Raft id
+            grant(2, Some(base | 99)), // 5: it is free, not at that token
+            grant(2, None),            // 6: granted
+            grant(3, None),            // 7: no longer free
+            grant(3, Some(base | 6)),  // 8: taken over
+            release(base | 6),         // 9: an old token
+            release(base | 8),         // 10: freed
+            grant(2, None),            // 11: free again
+        ],
+    );
+    assert_eq!(
+        replies,
+        [
+            ControlReply::Done,
+            ControlReply::Id(base | 2),
+            ControlReply::Id(base | 3),
+            ControlReply::Rejected(Rejection::UnknownProcess),
+            ControlReply::Rejected(Rejection::LeaseChanged),
+            ControlReply::Lease(base | 6),
+            ControlReply::Rejected(Rejection::LeaseChanged),
+            ControlReply::Lease(base | 8),
+            ControlReply::Rejected(Rejection::LeaseChanged),
+            ControlReply::Done,
+            ControlReply::Lease(base | 11),
+        ]
+    );
+    let record = s.lease("job").cloned().unwrap();
+    assert_eq!(
+        (record.holder, record.token, record.ttl_ms),
+        (process(2, 1), base | 11, 2000)
+    );
+
+    // Leases survive a snapshot.
+    let mut restored = core();
+    restored.restore(&s.snapshot()).unwrap();
+    assert_eq!(restored.lease("job"), Some(&record));
 }
 
 /// A test extension: a counter that adds the entry's byte. Its id and snapshot format vary.

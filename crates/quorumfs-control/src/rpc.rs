@@ -24,6 +24,24 @@ pub(crate) enum Request {
     Leave { process: ProcessId, shrink: bool },
     /// End this process's node lease now.
     ReleaseLease { process: ProcessId },
+    /// Grant lease `name` to this process, with a new token, once no other process holds it.
+    Lead {
+        process: ProcessId,
+        name: String,
+        ttl_ms: u64,
+    },
+    /// Renew lease `name`, held by this process under `token`.
+    RenewNamed {
+        process: ProcessId,
+        name: String,
+        token: u64,
+    },
+    /// Release lease `name`, held by this process under `token`.
+    Release {
+        process: ProcessId,
+        name: String,
+        token: u64,
+    },
 }
 
 /// The control leader's answer. Variants are append-only.
@@ -41,6 +59,12 @@ pub(crate) enum Response {
     Rejected(String),
     /// Not done yet, or not possible right now: ask again.
     Retry(String),
+    /// The lease was granted under this token.
+    Granted(u64),
+    /// Another process holds the lease; ask again in about this long.
+    Taken {
+        retry_after_ms: u64,
+    },
 }
 
 impl Request {

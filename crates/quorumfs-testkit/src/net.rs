@@ -69,8 +69,8 @@ struct State {
     faults: Faults,
     datagrams: HashMap<SocketAddr, Datagrams>,
     endpoints: HashMap<SocketAddr, Endpoint>,
-    /// Hosts whose processes are paused: messages to them are lost, as if their socket
-    /// buffers overflowed.
+    /// Hosts whose processes are paused: they send nothing, and messages to them are lost,
+    /// as if their socket buffers overflowed.
     paused: HashSet<IpAddr>,
     /// Directed host pairs that can't talk.
     blocked: HashSet<(IpAddr, IpAddr)>,
@@ -218,7 +218,7 @@ impl SimNetwork {
     /// Decide the fate of one message: `None` if lost, else the delay of each copy.
     fn plan(&self, from: IpAddr, to: IpAddr) -> Option<Vec<Duration>> {
         let mut state = self.state();
-        if state.blocked.contains(&(from, to)) {
+        if state.blocked.contains(&(from, to)) || state.paused.contains(&from) {
             state.dropped += 1;
             return None;
         }

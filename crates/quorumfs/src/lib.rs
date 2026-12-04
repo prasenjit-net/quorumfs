@@ -15,9 +15,9 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! Status: milestone M2. Membership, the control group and node leases work; named
-//! leases and the extensions come in later milestones (see `DESIGN.md` in the
-//! repository).
+//! Status: milestone M3, the core is complete: membership, the control group, node
+//! leases, and leases with fencing tokens. The extensions come in later milestones (see
+//! `DESIGN.md` in the repository).
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -48,11 +48,15 @@
 mod cluster;
 mod error;
 mod event;
+mod lease;
 mod runtime;
 
-pub use cluster::{Cluster, ClusterBuilder, LeaveOptions};
+pub use cluster::{
+    Cluster, ClusterBuilder, DEFAULT_LEASE_TTL, Health, LeaveOptions, MAX_LEASE_NAME,
+};
 pub use error::Error;
 pub use event::{ClusterEvent, Events};
+pub use lease::{FencingToken, Lease};
 pub use quorumfs_membership::{Discovery, Member, NodeId, NodeMeta, ProcessId, Profile};
 pub use quorumfs_transport::TlsConfig;
 pub use runtime::Runtime;

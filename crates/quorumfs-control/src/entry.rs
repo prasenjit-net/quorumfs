@@ -54,6 +54,25 @@ pub enum ControlEntry {
         /// The extension's own encoding.
         payload: Vec<u8>,
     },
+    /// Grant lease `name` to `holder`, if its current token is still `expected`
+    /// (compare-and-set). The new token is `(cluster_epoch << 48) | index`.
+    GrantLease {
+        /// The lease name.
+        name: String,
+        /// The process that gets it.
+        holder: ProcessId,
+        /// Its time to live, in milliseconds.
+        ttl_ms: u64,
+        /// The token the proposer saw: `None` if the lease was free.
+        expected: Option<u64>,
+    },
+    /// Free lease `name`, if `token` is still its current token.
+    ReleaseLease {
+        /// The lease name.
+        name: String,
+        /// The token being released.
+        token: u64,
+    },
 }
 
 impl ControlEntry {
@@ -80,6 +99,8 @@ pub enum ControlReply {
     Rejected(Rejection),
     /// An extension's reply, in its own encoding.
     Ext(Vec<u8>),
+    /// A lease was granted with this fencing token.
+    Lease(u64),
 }
 
 impl ControlReply {
@@ -113,4 +134,10 @@ pub enum Rejection {
     /// `SetProto` to a version not above the active one.
     #[error("the protocol version is already at least that")]
     StaleProto,
+    /// A lease's token is no longer the one the entry expected.
+    #[error("the lease changed hands")]
+    LeaseChanged,
+    /// The entry names a process with no Raft id.
+    #[error("unknown process")]
+    UnknownProcess,
 }

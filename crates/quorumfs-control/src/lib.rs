@@ -11,11 +11,13 @@
 mod control;
 mod entry;
 mod extension;
+mod lease;
 mod rpc;
 mod state;
 
 pub use control::{Control, ControlError, ControlSettings};
 pub use entry::{ControlEntry, ControlReply, ExtId, Rejection};
 pub use extension::{ApplyContext, ControlExtension};
+pub use lease::Lease;
 pub use rpc::CONTROL_SERVICE;
-pub use state::{ClusterInfo, ControlState, CoreState, INITIAL_PROTO, bootstrap_id};
+pub use state::{ClusterInfo, ControlState, CoreState, INITIAL_PROTO, LeaseRecord, bootstrap_id};

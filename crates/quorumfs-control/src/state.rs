@@ -38,6 +38,18 @@ pub struct ClusterInfo {
     pub cluster_epoch: u64,
 }
 
+/// A granted lease. Expiry isn't replicated: the control leader tracks renewals in volatile
+/// memory, so apply stays deterministic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRecord {
+    /// The process holding it.
+    pub holder: ProcessId,
+    /// Its fencing token.
+    pub token: u64,
+    /// Its time to live, in milliseconds.
+    pub ttl_ms: u64,
+}
+
 /// The core's replicated state. Its encoding is its snapshot section, and doesn't depend on
 /// which extensions are registered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +63,8 @@ pub struct CoreState {
     pub evicted: BTreeSet<ProcessId>,
     /// The active wire protocol version.
     pub active_proto: u16,
+    /// Granted leases, by name.
+    pub leases: BTreeMap<String, LeaseRecord>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -128,6 +142,11 @@ impl ControlState {
             .ids
             .iter()
             .find_map(|(p, i)| (*i == id).then_some(*p))
+    }
+
+    /// Lease `name`, if granted.
+    pub fn lease(&self, name: &str) -> Option<&LeaseRecord> {
+        self.core.leases.get(name)
     }
 
     /// The state of the extension registered as `id`, if it is a `T`.
@@ -218,6 +237,37 @@ impl ControlState {
                     )));
                 };
                 ControlReply::Ext(ext.apply(&ctx, &payload)?)
+            }
+            ControlEntry::GrantLease {
+                name,
+                holder,
+                ttl_ms,
+                expected,
+            } => {
+                if !self.core.ids.contains_key(&holder) {
+                    return Ok(Rejected(Rejection::UnknownProcess));
+                }
+                let current = self.core.leases.get(&name).map(|l| l.token);
+                if current != expected {
+                    return Ok(Rejected(Rejection::LeaseChanged));
+                }
+                let token = ctx.unique_id();
+                self.core.leases.insert(
+                    name,
+                    LeaseRecord {
+                        holder,
+                        token,
+                        ttl_ms,
+                    },
+                );
+                ControlReply::Lease(token)
+            }
+            ControlEntry::ReleaseLease { name, token } => {
+                if self.core.leases.get(&name).map(|l| l.token) != Some(token) {
+                    return Ok(Rejected(Rejection::LeaseChanged));
+                }
+                self.core.leases.remove(&name);
+                Done
             }
         })
     }
