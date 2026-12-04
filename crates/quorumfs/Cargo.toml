@@ -9,13 +9,14 @@ repository.workspace = true
 [dependencies]
 quorumfs-control.workspace = true
 quorumfs-membership.workspace = true
+quorumfs-raft.workspace = true
 quorumfs-transport.workspace = true
 quorumfs-store = { workspace = true, optional = true }
 quorumfs-kv = { workspace = true, optional = true }
 quorumfs-volume = { workspace = true, optional = true }
 quorumfs-cache = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 # Unpublished; cargo strips version-less dev-dependencies when publishing.

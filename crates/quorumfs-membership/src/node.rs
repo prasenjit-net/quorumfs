@@ -16,8 +16,11 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::time::DelayQueue;
 
 use crate::meta::{MetaBroadcast, MetaHandler, MetaTable};
-use crate::wire::{Envelope, Kind, MIN_KEY_BYTES, Opener, Sealer, SeenQuery, SeenReply};
-use crate::{Discovery, MAX_META_BYTES, Member, MembershipEvent, NodeId, NodeMeta};
+use crate::wire::{Envelope, Kind, MIN_KEY_BYTES, Opener, Reject, Sealer, SeenQuery, SeenReply};
+use crate::{Discovery, MAX_META_BYTES, Member, MembershipEvent, NodeId, NodeMeta, Profile};
+
+/// At most one `ProfileReject` per peer address in this long.
+const PROFILE_REJECT_EVERY: Duration = Duration::from_secs(1);
 
 /// How many events a slow subscriber may fall behind before it misses some.
 const EVENT_BUFFER: usize = 1024;
@@ -103,6 +106,15 @@ pub enum MembershipError {
     /// The node metadata doesn't fit in a gossip datagram.
     #[error("node metadata is {0} bytes; the limit is {MAX_META_BYTES}")]
     MetaTooLarge(usize),
+    /// The peers belong to a cluster with another profile. `theirs` is `None` if their
+    /// profile names an extension this version doesn't know.
+    #[error("the cluster runs profile {}, this node runs {ours}", theirs.map_or("unknown".to_owned(), |p| p.to_string()))]
+    ProfileMismatch {
+        /// This node's profile.
+        ours: Profile,
+        /// The cluster's profile.
+        theirs: Option<Profile>,
+    },
     /// The membership task has stopped, after `leave()` or `abort()`.
     #[error("membership has shut down")]
     Shutdown,
@@ -115,11 +127,15 @@ pub enum MembershipError {
 enum Phase {
     Starting,
     Joined,
+    /// Not joined, and a peer refused this node's profile.
+    Mismatch(Option<Profile>),
     Stopped,
 }
 
+type MetaEdit = Box<dyn FnOnce(&mut NodeMeta) + Send>;
+
 enum Command {
-    UpdateMeta(NodeMeta, oneshot::Sender<Result<(), MembershipError>>),
+    UpdateMeta(MetaEdit, oneshot::Sender<Result<(), MembershipError>>),
     Leave(oneshot::Sender<()>),
 }
 
@@ -131,6 +147,8 @@ struct View {
 
 struct Shared {
     view: Mutex<View>,
+    /// This node's own metadata, as last published.
+    local_meta: Mutex<NodeMeta>,
     meta: Arc<Mutex<MetaTable>>,
     events: broadcast::Sender<MembershipEvent>,
     phase: watch::Sender<Phase>,
@@ -155,6 +173,7 @@ impl Shared {
 pub struct Membership {
     commands: mpsc::Sender<Command>,
     shared: Arc<Shared>,
+    profile: Profile,
     task: AbortHandle,
 }
 
@@ -227,11 +246,13 @@ impl Membership {
                 local: local.clone(),
                 members: BTreeMap::new(),
             }),
+            local_meta: Mutex::new(config.meta.clone()),
             meta: meta_table,
             events: broadcast::channel(EVENT_BUFFER).0,
             phase,
         });
         let (commands, command_rx) = mpsc::channel(16);
+        let profile = config.meta.profile;
         let mut node = Node {
             socket,
             clock,
@@ -247,6 +268,7 @@ impl Membership {
             meta_version: 1,
             cluster_size: 1,
             joined: false,
+            rejected: HashMap::new(),
             config,
         };
         node.broadcast_meta()?;
@@ -254,6 +276,7 @@ impl Membership {
         Ok(Self {
             commands,
             shared,
+            profile,
             task,
         })
     }
@@ -288,23 +311,46 @@ impl Membership {
         *self.shared.phase.borrow() == Phase::Joined
     }
 
-    /// Wait until this node has joined. Fails if the task stops first.
+    /// Wait until this node has joined. Fails if the task stops first, or if a peer
+    /// refuses this node's profile first.
     pub async fn joined(&self) -> Result<(), MembershipError> {
         let mut phase = self.shared.phase.subscribe();
         match phase.wait_for(|p| *p != Phase::Starting).await.as_deref() {
             Ok(Phase::Joined) => Ok(()),
+            Ok(Phase::Mismatch(theirs)) => Err(MembershipError::ProfileMismatch {
+                ours: self.profile,
+                theirs: *theirs,
+            }),
             _ => Err(MembershipError::Shutdown),
         }
     }
 
     /// Publish new metadata for this node.
     pub async fn update_meta(&self, meta: NodeMeta) -> Result<(), MembershipError> {
+        self.update_meta_with(move |m| *m = meta).await
+    }
+
+    /// Change this node's metadata in place and publish it. Edits from different callers
+    /// apply one after another, so none overwrites another's fields.
+    pub async fn update_meta_with(
+        &self,
+        edit: impl FnOnce(&mut NodeMeta) + Send + 'static,
+    ) -> Result<(), MembershipError> {
         let (tx, rx) = oneshot::channel();
         self.commands
-            .send(Command::UpdateMeta(meta, tx))
+            .send(Command::UpdateMeta(Box::new(edit), tx))
             .await
             .map_err(|_| MembershipError::Shutdown)?;
         rx.await.map_err(|_| MembershipError::Shutdown)?
+    }
+
+    /// This node's own metadata, as last published.
+    pub fn local_meta(&self) -> NodeMeta {
+        self.shared
+            .local_meta
+            .lock()
+            .expect("local meta lock")
+            .clone()
     }
 
     /// Tell a few peers this node is leaving, then stop.
@@ -394,6 +440,8 @@ struct Node<S> {
     meta_version: u64,
     cluster_size: u32,
     joined: bool,
+    /// When each peer was last sent a `ProfileReject`.
+    rejected: HashMap<SocketAddr, Instant>,
 }
 
 impl<S: DatagramSocket> Node<S> {
@@ -419,7 +467,9 @@ impl<S: DatagramSocket> Node<S> {
                     }
                 }
                 command = self.commands.recv() => match command {
-                    Some(Command::UpdateMeta(meta, reply)) => {
+                    Some(Command::UpdateMeta(edit, reply)) => {
+                        let mut meta = self.meta.clone();
+                        edit(&mut meta);
                         let _ = reply.send(self.update_meta(meta));
                     }
                     Some(Command::Leave(reply)) => {
@@ -461,6 +511,10 @@ impl<S: DatagramSocket> Node<S> {
     async fn on_datagram(&mut self, from: SocketAddr, data: bytes::Bytes) {
         let opened = match self.opener.open(&data, self.clock.wall_ms()) {
             Ok(opened) => opened,
+            Err(Reject::OtherProfile) => {
+                self.reject_profile(from).await;
+                return;
+            }
             Err(reason) => {
                 tracing::debug!(%from, ?reason, "dropped gossip datagram");
                 return;
@@ -494,7 +548,35 @@ impl<S: DatagramSocket> Node<S> {
                     self.shared.meta.lock().expect("meta table lock").offer(b);
                 }
             }
+            Kind::ProfileReject => {
+                let theirs = Profile::from_bits(opened.profile);
+                tracing::warn!(%from, ?theirs, "a peer refused this node's profile");
+                // Once joined, this node's cluster is settled: a stray peer can't undo it.
+                if !self.joined {
+                    self.shared.phase.send_replace(Phase::Mismatch(theirs));
+                }
+            }
         }
+    }
+
+    /// Tell a peer of another profile that this node won't talk to it, at most once per
+    /// [`PROFILE_REJECT_EVERY`].
+    async fn reject_profile(&mut self, to: SocketAddr) {
+        let now = Instant::now();
+        if self
+            .rejected
+            .get(&to)
+            .is_some_and(|at| now.duration_since(*at) < PROFILE_REJECT_EVERY)
+        {
+            return;
+        }
+        if self.rejected.len() >= 1024 {
+            self.rejected
+                .retain(|_, at| now.duration_since(*at) < PROFILE_REJECT_EVERY);
+        }
+        self.rejected.insert(to, now);
+        tracing::debug!(%to, "refusing gossip from another profile");
+        self.send(to, Kind::ProfileReject, &[]).await;
     }
 
     /// Send what Foca produced, schedule its timers and handle its notifications, until
@@ -562,6 +644,7 @@ impl<S: DatagramSocket> Node<S> {
             OwnedNotification::Active => {
                 if !self.joined {
                     self.joined = true;
+                    // Joined after all, perhaps after a stray peer's refusal.
                     self.shared.phase.send_replace(Phase::Joined);
                     let local = self.shared.view().local.clone();
                     self.shared.emit(MembershipEvent::Joined(local));
@@ -643,7 +726,9 @@ impl<S: DatagramSocket> Node<S> {
         self.broadcast_meta().inspect_err(|_| {
             self.meta = previous;
             self.meta_version -= 1;
-        })
+        })?;
+        *self.shared.local_meta.lock().expect("local meta lock") = self.meta.clone();
+        Ok(())
     }
 
     async fn announce_to_seeds(&mut self) {

@@ -22,7 +22,7 @@ quorumfs-cache = { path = "crates/quorumfs-cache", version = "0.1.0" }
 # Pinned exactly (M0): the design depends on their trait and method names.
 foca = { version = "=2.0.0", default-features = false, features = ["std", "tracing", "postcard-codec"] }
 # Default features would pull in clap; keep only what quorumfs uses.
-openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
 
 # Runtime, networking and encoding.
 bytes = "1"
@@ -38,6 +38,8 @@ sha2 = "0.10"
 # Foca 2.0 takes a rand 0.10 generator.
 rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 thiserror = "2"
+# Stream helpers for openraft's apply stream; openraft already depends on it.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = "0.1"
 # Certificate generation: the dev-insecure feature and tests.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }

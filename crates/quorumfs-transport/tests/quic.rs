@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use quorumfs_transport::{QuicTransport, ServiceId, TlsConfig, Transport, TransportError};
+use quorumfs_transport::{
+    Handshake, QuicTransport, ServiceId, TlsConfig, Transport, TransportError,
+};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -207,4 +209,47 @@ async fn insecure_self_signed_nodes_talk() {
         .await
         .unwrap();
     assert!(reply.ends_with(b"|ko"));
+}
+
+fn handshake(profile: u8, proto_min: u16, proto_max: u16) -> Handshake {
+    Handshake {
+        cluster_id: "test".into(),
+        profile,
+        proto_min,
+        proto_max,
+    }
+}
+
+#[tokio::test]
+async fn peers_with_incompatible_handshakes_are_refused() {
+    let ca = Ca::new();
+    let tls = |h: Handshake| ca.node_tls("quorumfs").handshake(&h);
+    let core = node(&tls(handshake(0, 1, 1))).await;
+    let core_v2 = node(&tls(handshake(0, 1, 2))).await;
+    let cache = node(&tls(handshake(4, 1, 1))).await;
+    let future = node(&tls(handshake(0, 2, 2))).await;
+    for t in [&core, &core_v2, &cache, &future] {
+        serve_echo(t);
+    }
+    let ask = |from: &QuicTransport, to: &QuicTransport| {
+        let (from, to) = (from.clone(), to.local_addr());
+        async move {
+            from.request(to, ECHO, Bytes::from_static(b"x"), TIMEOUT)
+                .await
+        }
+    };
+
+    // Overlapping versions in one profile talk.
+    ask(&core, &core_v2).await.unwrap();
+    ask(&core_v2, &future).await.unwrap();
+    // Another profile, or no common version: refused, both ways.
+    for (a, b) in [
+        (&core, &cache),
+        (&cache, &core),
+        (&core, &future),
+        (&future, &core),
+    ] {
+        let err = ask(a, b).await.unwrap_err();
+        assert!(matches!(err, TransportError::Refused(_)), "{err}");
+    }
 }

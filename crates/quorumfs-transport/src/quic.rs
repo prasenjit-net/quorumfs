@@ -106,7 +106,7 @@ impl QuicTransport {
             .connect(to, &self.inner.server_name)
             .map_err(|e| TransportError::Unreachable(e.to_string()))?
             .await
-            .map_err(|e| TransportError::Unreachable(e.to_string()))?;
+            .map_err(connect_error)?;
         self.inner
             .connections
             .lock()
@@ -143,6 +143,24 @@ impl QuicTransport {
             status::OVERLOADED => Err(TransportError::Overloaded),
             other => Err(TransportError::Protocol(format!("unknown status {other}"))),
         }
+    }
+}
+
+/// TLS alert `no_application_protocol`: the peers share no ALPN id, so their
+/// [`Handshake`](crate::Handshake)s are incompatible.
+const NO_APPLICATION_PROTOCOL: u8 = 120;
+
+fn connect_error(e: quinn::ConnectionError) -> TransportError {
+    let refused = quinn::TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL);
+    let code = match &e {
+        quinn::ConnectionError::ConnectionClosed(close) => Some(close.error_code),
+        quinn::ConnectionError::TransportError(error) => Some(error.code),
+        _ => None,
+    };
+    if code == Some(refused) {
+        TransportError::Refused("no common cluster, profile and protocol version".into())
+    } else {
+        TransportError::Unreachable(e.to_string())
     }
 }
 

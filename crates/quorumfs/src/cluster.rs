@@ -2,13 +2,17 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use quorumfs_control::{Control, ControlSettings};
 use quorumfs_membership::{
-    Discovery, Member, Membership, MembershipConfig, NodeId, NodeMeta, Profile,
+    Discovery, Member, Membership, MembershipConfig, NodeId, NodeMeta, Profile, ProtoRange,
 };
+use quorumfs_raft::GroupRouter;
 use quorumfs_transport::{
-    DatagramSocket, QuicTransport, SystemClock, TlsConfig, Transport, UdpDatagrams,
+    DatagramSocket, Handshake, QuicTransport, SystemClock, TlsConfig, Transport, UdpDatagrams,
 };
+use tokio::task::AbortHandle;
 
 use crate::runtime::RuntimeHost;
 use crate::{Error, Events, Runtime};
@@ -26,6 +30,9 @@ pub struct ClusterBuilder {
     discovery: Discovery,
     tags: BTreeMap<String, String>,
     runtime: Runtime,
+    node_lease_ttl: Duration,
+    lease_margin: Duration,
+    leave_timeout: Duration,
 }
 
 impl fmt::Debug for ClusterBuilder {
@@ -38,6 +45,9 @@ impl fmt::Debug for ClusterBuilder {
             .field("discovery", &self.discovery)
             .field("tags", &self.tags)
             .field("runtime", &self.runtime)
+            .field("node_lease_ttl", &self.node_lease_ttl)
+            .field("lease_margin", &self.lease_margin)
+            .field("leave_timeout", &self.leave_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -80,6 +90,9 @@ impl ClusterBuilder {
             discovery: Discovery::None,
             tags: BTreeMap::new(),
             runtime: Runtime::default(),
+            node_lease_ttl: Duration::from_secs(10),
+            lease_margin: Duration::from_secs(2),
+            leave_timeout: Duration::from_secs(300),
         }
     }
 
@@ -145,9 +158,32 @@ impl ClusterBuilder {
         self
     }
 
-    /// Join an existing cluster through the seeds from [`ClusterBuilder::discovery`], and
-    /// wait until a peer knows this node. Seeds are retried every second, so this waits as
-    /// long as no seed answers: wrap it in a timeout if that matters.
+    /// Node lease length; the lease is renewed every third of it. Default 10 s.
+    pub fn node_lease_ttl(mut self, ttl: Duration) -> Self {
+        self.node_lease_ttl = ttl;
+        self
+    }
+
+    /// How long before the control leader would a node treat its lease as lost. At least
+    /// `2 × ttl × max clock drift` plus the longest pause to tolerate. Default 2 s.
+    pub fn lease_margin(mut self, margin: Duration) -> Self {
+        self.lease_margin = margin;
+        self
+    }
+
+    /// How long [`Cluster::leave`] waits for a node to take over this node's duties.
+    /// Default 5 min.
+    pub fn leave_timeout(mut self, timeout: Duration) -> Self {
+        self.leave_timeout = timeout;
+        self
+    }
+
+    /// Join an existing cluster through the seeds from [`ClusterBuilder::discovery`]. Waits
+    /// until a peer knows this node and the control group has given it a Raft id: as long
+    /// as no seed answers, or no cluster has bootstrapped yet. Wrap it in a timeout if that
+    /// matters.
+    ///
+    /// Fails with [`Error::ProfileMismatch`] if the seeds run another profile.
     pub async fn join(self) -> Result<Cluster, Error> {
         if self.discovery == Discovery::None {
             return Err(Error::Config(
@@ -155,20 +191,21 @@ impl ClusterBuilder {
                     .into(),
             ));
         }
-        let cluster = self.start().await?;
-        cluster.inner.membership.joined().await?;
-        Ok(cluster)
+        self.start(false).await
     }
 
-    /// Start the first node of a new cluster. It doesn't wait for peers; others join it.
+    /// Start the first node of a new cluster, which fixes the cluster's profile.
     ///
-    /// Call this on exactly one node. With discovery set, it also announces itself to the
+    /// Call this on exactly one node. It first listens to gossip for a few seconds: if it
+    /// finds a cluster with this profile, it joins it instead, so a restarted bootstrap node
+    /// rejoins its cluster. A cluster with another profile fails it with
+    /// [`Error::ProfileMismatch`]. With discovery set, it also announces itself to the
     /// seeds, so a list of every node's address works for all of them.
     pub async fn bootstrap(self) -> Result<Cluster, Error> {
-        self.start().await
+        self.start(true).await
     }
 
-    async fn start(self) -> Result<Cluster, Error> {
+    async fn start(self, bootstrap: bool) -> Result<Cluster, Error> {
         let missing = |what: &str| Error::Config(format!("{what} is required"));
         let cluster_id = self.cluster_id.ok_or_else(|| missing("cluster_id"))?;
         let gossip_key = self.gossip_key.ok_or_else(|| missing("gossip_key"))?;
@@ -181,10 +218,29 @@ impl ClusterBuilder {
         let data_advertise = parse_addr("data_advertise", &self.data_advertise)?;
         let discovery = self.discovery;
         let tags = self.tags;
+        if self.lease_margin >= self.node_lease_ttl {
+            return Err(Error::Config(
+                "lease_margin must be shorter than node_lease_ttl".into(),
+            ));
+        }
+        let profile = Profile::CORE;
+        let handshake = Handshake {
+            cluster_id: cluster_id.clone(),
+            profile: profile.bits(),
+            proto_min: ProtoRange::CURRENT.min,
+            proto_max: ProtoRange::CURRENT.max,
+        };
+        let tls = tls.handshake(&handshake);
+        let control_settings = ControlSettings {
+            bootstrap,
+            node_lease_ttl: self.node_lease_ttl,
+            lease_margin: self.lease_margin,
+            ..ControlSettings::new(cluster_id.clone())
+        };
 
         let host = Arc::new(RuntimeHost::new(&self.runtime)?);
         // Sockets belong to the runtime that drives them, so bind them on it.
-        let (membership, transport) = host
+        let inner = host
             .handle
             .spawn(async move {
                 let transport = QuicTransport::bind(data_bind, &tls).await?;
@@ -192,24 +248,51 @@ impl ClusterBuilder {
                 let socket = UdpDatagrams::bind(gossip_bind).await?;
                 let gossip_addr = advertised("gossip", gossip_advertise, socket.local_addr())?;
 
-                let mut meta = NodeMeta::new(data_addr, Profile::CORE);
+                let mut meta = NodeMeta::new(data_addr, profile);
                 meta.tags = tags;
                 let mut config = MembershipConfig::new(cluster_id, gossip_key, gossip_addr, meta);
                 config.discovery = discovery;
-                let membership =
-                    Membership::start(socket, Arc::new(SystemClock::new()), config).await?;
-                Ok::<_, Error>((membership, transport))
+                let membership = Arc::new(
+                    Membership::start(socket, Arc::new(SystemClock::new()), config).await?,
+                );
+
+                let router = GroupRouter::new();
+                let raft_server = router.serve(&transport)?.abort_handle();
+                let control = Control::start(
+                    membership.clone(),
+                    transport.clone(),
+                    &router,
+                    control_settings,
+                    Vec::new(),
+                )
+                .await
+                .inspect_err(|_| raft_server.abort())?;
+                Ok::<_, Error>(Inner {
+                    control,
+                    raft_server,
+                    membership,
+                    transport,
+                })
             })
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e)))??;
         Ok(Cluster {
-            inner: Arc::new(Inner {
-                membership,
-                transport,
-                _host: host,
+            inner: Arc::new(Node {
+                inner: Arc::new(inner),
+                leave_timeout: self.leave_timeout,
+                host,
             }),
         })
     }
+}
+
+/// How [`Cluster::leave_with`] hands off this node's duties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeaveOptions {
+    /// Leave even if no node can take over: the control group (and later, namespaces and
+    /// cache partitions) runs one copy short until a node returns, and one more failure
+    /// can stall it.
+    pub shrink: bool,
 }
 
 /// A running node: this app instance's handle to the cluster.
@@ -218,15 +301,30 @@ impl ClusterBuilder {
 /// leaving, which peers see as a crash; call [`Cluster::leave`] to go cleanly.
 #[derive(Clone, Debug)]
 pub struct Cluster {
+    inner: Arc<Node>,
+}
+
+#[derive(Debug)]
+struct Node {
+    // Field order is drop order: stop the tasks, then the runtime under them.
     inner: Arc<Inner>,
+    leave_timeout: Duration,
+    host: Arc<RuntimeHost>,
 }
 
 #[derive(Debug)]
 struct Inner {
-    // Field order is drop order: stop the tasks, then the runtime under them.
-    membership: Membership,
+    control: Control<QuicTransport>,
+    raft_server: AbortHandle,
+    membership: Arc<Membership>,
     transport: QuicTransport,
-    _host: Arc<RuntimeHost>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.control.abort();
+        self.raft_server.abort();
+    }
 }
 
 impl Cluster {
@@ -237,27 +335,59 @@ impl Cluster {
 
     /// This node's identity. Its address is the advertised gossip address.
     pub fn local_node(&self) -> NodeId {
-        self.inner.membership.local_id()
+        self.inner.inner.membership.local_id()
     }
 
     /// The advertised address of this node's QUIC transport.
     pub fn data_addr(&self) -> SocketAddr {
-        self.inner.transport.local_addr()
+        self.inner.inner.transport.local_addr()
     }
 
     /// The live peers this node knows of, with their metadata once received.
     pub fn members(&self) -> Vec<Member> {
-        self.inner.membership.members()
+        self.inner.inner.membership.members()
     }
 
     /// Subscribe to membership events from now on.
     pub fn events(&self) -> Events {
-        Events::new(self.inner.membership.subscribe())
+        Events::new(self.inner.inner.membership.subscribe())
     }
 
-    /// Leave the cluster: tell a few peers, then stop gossiping. Later releases also hand
-    /// off this node's duties first.
+    /// Whether this node holds a valid node lease from the control group.
+    pub fn has_node_lease(&self) -> bool {
+        self.inner.inner.control.node_lease_valid()
+    }
+
+    /// Whether this node leads the control group.
+    pub fn is_control_leader(&self) -> bool {
+        self.inner.inner.control.status().is_leader
+    }
+
+    /// Leave the cluster. If this node is a control voter, another node takes its place
+    /// first (a leader hands its leadership over before that); then the node lease ends,
+    /// and the node tells a few peers it is leaving and stops gossiping.
+    ///
+    /// Fails with [`Error::NoReplacementTarget`] if no node takes over within the
+    /// builder's `leave_timeout`; the node is still running then. See
+    /// [`leave_with`](Self::leave_with) to leave anyway.
     pub async fn leave(&self) -> Result<(), Error> {
-        Ok(self.inner.membership.leave().await?)
+        self.leave_with(LeaveOptions::default()).await
+    }
+
+    /// [`leave`](Self::leave), with options.
+    pub async fn leave_with(&self, options: LeaveOptions) -> Result<(), Error> {
+        let inner = self.inner.inner.clone();
+        let timeout = self.inner.leave_timeout;
+        // The control group's timers run on the node's own runtime.
+        self.inner
+            .host
+            .handle
+            .spawn(async move {
+                inner.control.leave(options.shrink, timeout).await?;
+                inner.membership.leave().await?;
+                Ok::<_, Error>(())
+            })
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?
     }
 }

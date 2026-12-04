@@ -250,3 +250,46 @@ async fn clock_drift_within_bounds_is_harmless() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_node_of_another_profile_is_refused() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use quorumfs_membership::{
+        Discovery, Extension, Membership, MembershipConfig, MembershipError, NodeMeta, Profile,
+    };
+    use quorumfs_testkit::{GOSSIP_PORT, SIM_GOSSIP_KEY, SimClock};
+
+    let cluster = five_nodes(21, Faults::default()).await;
+    let addr = SocketAddr::from(([10, 0, 0, 9], GOSSIP_PORT));
+    let profile = Profile::CORE.with(Extension::Cache);
+    let mut config = MembershipConfig::new(
+        "sim",
+        SIM_GOSSIP_KEY,
+        addr,
+        NodeMeta::new(SocketAddr::from(([10, 0, 0, 9], 7947)), profile),
+    );
+    config.discovery = Discovery::Static((0..5).map(|i| cluster.node(i).gossip).collect());
+    let stranger = Membership::start(
+        cluster.net.bind_datagrams(addr),
+        Arc::new(SimClock::new()),
+        config,
+    )
+    .await
+    .unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(30), stranger.joined())
+        .await
+        .expect("refused promptly")
+        .unwrap_err();
+    assert!(
+        matches!(err, MembershipError::ProfileMismatch { ours, theirs: Some(theirs) }
+            if ours == profile && theirs == Profile::CORE),
+        "{err}"
+    );
+    // Nobody in the cluster lists the stranger, even after a while.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(cluster.converged(&ALL));
+    assert!(stranger.members().is_empty());
+}

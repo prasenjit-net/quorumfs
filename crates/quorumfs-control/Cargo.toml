@@ -7,8 +7,19 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-quorumfs-raft.workspace = true
+bytes.workspace = true
+postcard.workspace = true
 quorumfs-membership.workspace = true
+quorumfs-raft.workspace = true
+quorumfs-transport.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

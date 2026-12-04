@@ -10,6 +10,7 @@
 
 mod clock;
 mod datagram;
+mod handshake;
 mod quic;
 mod router;
 mod tls;
@@ -23,6 +24,7 @@ use tokio::sync::mpsc;
 
 pub use clock::{Clock, SystemClock};
 pub use datagram::{DatagramSocket, MAX_DATAGRAM_BYTES, UdpDatagrams};
+pub use handshake::Handshake;
 pub use quic::QuicTransport;
 pub use router::{Incoming, ServiceRouter};
 pub use tls::{DEFAULT_SERVER_NAME, TlsConfig};
@@ -65,6 +67,10 @@ pub enum TransportError {
     /// The peer sent something that isn't a valid response.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The peer refused the connection: it belongs to another cluster or profile, or shares
+    /// no wire protocol version with this node. See [`Handshake`].
+    #[error("peer refused the connection: {0}")]
+    Refused(String),
     /// The TLS configuration is invalid.
     #[error("TLS configuration: {0}")]
     Tls(String),

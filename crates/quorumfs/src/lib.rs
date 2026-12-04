@@ -15,8 +15,9 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! Status: milestone M1. Membership works; the control group, leases and extensions
-//! come in later milestones (see `DESIGN.md` in the repository).
+//! Status: milestone M2. Membership, the control group and node leases work; named
+//! leases and the extensions come in later milestones (see `DESIGN.md` in the
+//! repository).
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -49,7 +50,7 @@ mod error;
 mod event;
 mod runtime;
 
-pub use cluster::{Cluster, ClusterBuilder};
+pub use cluster::{Cluster, ClusterBuilder, LeaveOptions};
 pub use error::Error;
 pub use event::{ClusterEvent, Events};
 pub use quorumfs_membership::{Discovery, Member, NodeId, NodeMeta, ProcessId, Profile};
@@ -59,7 +60,6 @@ pub use runtime::Runtime;
 // Dependencies this crate builds on; they gain real uses in later milestones.
 #[cfg(feature = "cache")]
 use quorumfs_cache as _;
-use quorumfs_control as _;
 #[cfg(feature = "kv")]
 use quorumfs_kv as _;
 #[cfg(any(feature = "kv", feature = "volumes"))]

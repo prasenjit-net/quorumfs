@@ -7,7 +7,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
-use crate::TransportError;
+use crate::{Handshake, TransportError};
 
 /// ALPN protocol id for quorumfs's QUIC connections.
 pub(crate) const ALPN: &[u8] = b"quorumfs/1";
@@ -98,6 +98,19 @@ impl TlsConfig {
             client: Arc::new(client),
             server_name: DEFAULT_SERVER_NAME.to_owned(),
         })
+    }
+
+    /// Talk only to peers with a compatible [`Handshake`]. Without one, any peer with a
+    /// valid certificate is accepted.
+    pub fn handshake(mut self, handshake: &Handshake) -> Self {
+        let ids = handshake.alpn_ids();
+        let mut server = (*self.server).clone();
+        server.alpn_protocols = ids.clone();
+        let mut client = (*self.client).clone();
+        client.alpn_protocols = ids;
+        self.server = Arc::new(server);
+        self.client = Arc::new(client);
+        self
     }
 
     /// Check peer certificates against `name` instead of [`DEFAULT_SERVER_NAME`].

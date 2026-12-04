@@ -40,6 +40,9 @@ pub(crate) enum Kind {
     MetaRequest,
     /// A node's `NodeMeta`, sent directly.
     MetaReply,
+    /// "Your profile isn't mine": the answer to gossip from another profile. Its header
+    /// carries the sender's profile, and it is the one kind accepted from another profile.
+    ProfileReject,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,6 +76,7 @@ pub(crate) enum Reject {
     Malformed,
     BadMac,
     OtherCluster,
+    /// Another profile's gossip: authentic, but not for this node.
     OtherProfile,
     Skewed,
     Replayed,
@@ -83,6 +87,8 @@ pub(crate) enum Reject {
 pub(crate) struct Opened {
     pub(crate) kind: Kind,
     pub(crate) sender: SocketAddr,
+    /// The sender's profile bits: this node's own, except on a [`Kind::ProfileReject`].
+    pub(crate) profile: u8,
     pub(crate) payload: Bytes,
 }
 
@@ -192,7 +198,7 @@ impl Opener {
         if header.cluster != self.envelope.cluster {
             return Err(Reject::OtherCluster);
         }
-        if header.profile != self.envelope.profile.bits() {
+        if header.profile != self.envelope.profile.bits() && header.kind != Kind::ProfileReject {
             return Err(Reject::OtherProfile);
         }
         if header.unix_ms.abs_diff(now_ms) > MAX_SKEW_MS {
@@ -203,6 +209,7 @@ impl Opener {
         Ok(Opened {
             kind: header.kind,
             sender: header.sender,
+            profile: header.profile,
             payload: datagram.slice(start..signed.len()),
         })
     }

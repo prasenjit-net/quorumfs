@@ -1,8 +1,21 @@
 //! The quorumfs control group: `ControlState`, the extension registry and the internal
-//! `ControlExtension` trait, Raft ID allocation, node leases and named leases.
+//! `ControlExtension` trait, Raft ID allocation, voter repair and node leases.
+//!
+//! - [`ControlState`]: the replicated state machine. Core entries and one `Ext` entry kind
+//!   that each extension encodes itself; snapshots with one section per extension.
+//! - [`Control`]: one node's part in the control group: bootstrap or join, its Raft id,
+//!   the RPCs and voter repair it runs as leader, and its node lease.
 //!
 //! Internal crate: use the `quorumfs` crate instead.
 
-// Dependencies this crate builds on; they gain real uses in later milestones.
-use quorumfs_membership as _;
-use quorumfs_raft as _;
+mod control;
+mod entry;
+mod extension;
+mod rpc;
+mod state;
+
+pub use control::{Control, ControlError, ControlSettings};
+pub use entry::{ControlEntry, ControlReply, ExtId, Rejection};
+pub use extension::{ApplyContext, ControlExtension};
+pub use rpc::CONTROL_SERVICE;
+pub use state::{ClusterInfo, ControlState, CoreState, INITIAL_PROTO, bootstrap_id};

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quorumfs_transport::{
-    DatagramSocket, Incoming, ServiceId, ServiceRouter, Transport, TransportError,
+    DatagramSocket, Handshake, Incoming, ServiceId, ServiceRouter, Transport, TransportError,
 };
 use tokio::sync::mpsc;
 
@@ -61,6 +61,7 @@ struct Datagrams {
 struct Endpoint {
     generation: u64,
     router: ServiceRouter,
+    handshake: Option<Handshake>,
 }
 
 struct State {
@@ -76,6 +77,8 @@ struct State {
     next_generation: u64,
     delivered: u64,
     dropped: u64,
+    /// Requests that reached a handler, per directed host pair.
+    handled: HashMap<(IpAddr, IpAddr), u64>,
 }
 
 /// The simulated network. Cheap to clone; clones share it.
@@ -101,6 +104,7 @@ impl SimNetwork {
                 next_generation: 0,
                 delivered: 0,
                 dropped: 0,
+                handled: HashMap::new(),
             })),
         }
     }
@@ -162,8 +166,32 @@ impl SimNetwork {
         }
     }
 
-    /// Bind a request/response endpoint at `addr`.
+    /// Requests that reached a handler so far, from either host to the other.
+    pub fn requests_between(&self, a: IpAddr, b: IpAddr) -> u64 {
+        let state = self.state();
+        let count = |pair| state.handled.get(&pair).copied().unwrap_or(0);
+        count((a, b)) + count((b, a))
+    }
+
+    /// Remove the request/response endpoint at `addr`, as a crashed process's port goes
+    /// silent: requests to it time out.
+    pub fn unbind_transport(&self, addr: SocketAddr) {
+        self.state().endpoints.remove(&addr);
+    }
+
+    /// Bind a request/response endpoint at `addr` that talks to any endpoint.
     pub fn bind_transport(&self, addr: SocketAddr) -> SimTransport {
+        self.bind_transport_with(addr, None)
+    }
+
+    /// Bind a request/response endpoint at `addr`. With a [`Handshake`], requests to and
+    /// from an endpoint whose handshake is incompatible are refused before any handler sees
+    /// them, as QUIC's TLS handshake refuses them.
+    pub fn bind_transport_with(
+        &self,
+        addr: SocketAddr,
+        handshake: Option<Handshake>,
+    ) -> SimTransport {
         let router = ServiceRouter::new();
         let mut state = self.state();
         state.next_generation += 1;
@@ -173,6 +201,7 @@ impl SimNetwork {
             Endpoint {
                 generation,
                 router: router.clone(),
+                handshake: handshake.clone(),
             },
         );
         SimTransport {
@@ -181,6 +210,7 @@ impl SimNetwork {
                 generation,
                 net: self.clone(),
                 router,
+                handshake,
             }),
         }
     }
@@ -244,8 +274,31 @@ impl SimNetwork {
         }
     }
 
-    fn router(&self, addr: SocketAddr) -> Option<ServiceRouter> {
-        self.state().endpoints.get(&addr).map(|e| e.router.clone())
+    fn endpoint(&self, addr: SocketAddr) -> Option<(ServiceRouter, Option<Handshake>)> {
+        self.state()
+            .endpoints
+            .get(&addr)
+            .map(|e| (e.router.clone(), e.handshake.clone()))
+    }
+
+    /// Hand a request to `to`'s handler, counting it.
+    fn dispatch(
+        &self,
+        router: &ServiceRouter,
+        from: SocketAddr,
+        to: SocketAddr,
+        service: ServiceId,
+        body: Bytes,
+    ) -> Result<tokio::sync::oneshot::Receiver<Bytes>, TransportError> {
+        let result = router.dispatch(from, service, body);
+        if result.is_ok() {
+            *self
+                .state()
+                .handled
+                .entry((from.ip(), to.ip()))
+                .or_default() += 1;
+        }
+        result
     }
 
     /// Wait out one leg of a request. Never returns if the message is lost: the requester's
@@ -306,6 +359,16 @@ struct TransportInner {
     generation: u64,
     net: SimNetwork,
     router: ServiceRouter,
+    handshake: Option<Handshake>,
+}
+
+impl TransportInner {
+    fn accepts(&self, peer: &Option<Handshake>) -> bool {
+        match (&self.handshake, peer) {
+            (Some(ours), Some(theirs)) => ours.compatible(theirs),
+            _ => true,
+        }
+    }
 }
 
 impl Drop for TransportInner {
@@ -347,9 +410,9 @@ impl SimTransport {
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
                 if net.arrives(from.ip(), to.ip())
-                    && let Some(router) = net.router(to)
+                    && let Some((router, _)) = net.endpoint(to)
                 {
-                    let _ = router.dispatch(from, service, body);
+                    let _ = net.dispatch(&router, from, to, service, body);
                 }
             });
         }
@@ -358,10 +421,16 @@ impl SimTransport {
             return pending().await;
         }
         // Nobody listening: the handshake never completes.
-        let Some(router) = net.router(to) else {
+        let Some((router, handshake)) = net.endpoint(to) else {
             return pending().await;
         };
-        let result = match router.dispatch(from, service, body) {
+        if !self.inner.accepts(&handshake) {
+            net.leg(to.ip(), from.ip()).await;
+            return Err(TransportError::Refused(
+                "no common cluster, profile and protocol version".into(),
+            ));
+        }
+        let result = match net.dispatch(&router, from, to, service, body) {
             Ok(reply) => reply.await.map_err(|_| TransportError::Dropped),
             Err(e) => Err(e),
         };
@@ -538,5 +607,41 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(handled.await.unwrap(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incompatible_handshakes_are_refused_before_any_handler() {
+        let net = SimNetwork::new(1);
+        let hs = |profile| {
+            Some(Handshake {
+                cluster_id: "c".into(),
+                profile,
+                proto_min: 1,
+                proto_max: 1,
+            })
+        };
+        let a = net.bind_transport_with(addr(1, 1), hs(0));
+        let b = net.bind_transport_with(addr(2, 1), hs(0));
+        let c = net.bind_transport_with(addr(3, 1), hs(4));
+        let svc = ServiceId(9);
+        for t in [&a, &b, &c] {
+            echo(t, svc).await;
+        }
+        let t = Duration::from_secs(1);
+        a.request(b.local_addr(), svc, Bytes::from_static(b"x"), t)
+            .await
+            .unwrap();
+        let err = a
+            .request(c.local_addr(), svc, Bytes::from_static(b"x"), t)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Refused(_)), "{err}");
+        let err = c
+            .request(a.local_addr(), svc, Bytes::from_static(b"x"), t)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Refused(_)), "{err}");
+        assert_eq!(net.requests_between(addr(1, 1).ip(), addr(2, 1).ip()), 1);
+        assert_eq!(net.requests_between(addr(1, 1).ip(), addr(3, 1).ip()), 0);
     }
 }

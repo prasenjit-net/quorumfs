@@ -42,6 +42,9 @@ pub struct NodeMeta {
     pub proto: ProtoRange,
     /// Per-extension sections, keyed by extension id.
     pub sections: BTreeMap<u16, Vec<u8>>,
+    /// This process's Raft node id, once the control group has allocated one. Peers find
+    /// control members by it.
+    pub raft_id: Option<u64>,
 }
 
 impl NodeMeta {
@@ -53,6 +56,7 @@ impl NodeMeta {
             profile,
             proto: ProtoRange::CURRENT,
             sections: BTreeMap::new(),
+            raft_id: None,
         }
     }
 

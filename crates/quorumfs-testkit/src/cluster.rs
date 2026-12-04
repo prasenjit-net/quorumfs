@@ -3,13 +3,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use quorumfs_control::{Control, ControlSettings};
 use quorumfs_membership::{
-    Discovery, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile,
+    Discovery, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile, ProtoRange,
 };
+use quorumfs_raft::GroupRouter;
+use quorumfs_transport::Handshake;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::AbortHandle;
 
-use crate::{Faults, History, SimClock, SimNetwork};
+use crate::{Faults, History, SimClock, SimNetwork, SimTransport};
 
 /// The gossip key every simulated node shares.
 pub const SIM_GOSSIP_KEY: &[u8] = b"quorumfs-testkit-gossip-key-0001";
@@ -31,6 +34,11 @@ pub struct ClusterOptions {
     pub profile: Profile,
     /// The cluster id.
     pub cluster_id: String,
+    /// Run the control group on every node with these settings. The cluster id comes from
+    /// [`cluster_id`](Self::cluster_id), and node [`bootstrap`](Self::bootstrap) bootstraps.
+    pub control: Option<ControlSettings>,
+    /// The node that bootstraps the control group.
+    pub bootstrap: usize,
 }
 
 impl Default for ClusterOptions {
@@ -41,6 +49,8 @@ impl Default for ClusterOptions {
             faults: Faults::default(),
             profile: Profile::CORE,
             cluster_id: "sim".into(),
+            control: None,
+            bootstrap: 0,
         }
     }
 }
@@ -55,8 +65,10 @@ pub struct SimNode {
     pub data: SocketAddr,
     /// The host's clock; it survives process restarts.
     pub clock: Arc<SimClock>,
-    membership: Option<Membership>,
+    membership: Option<Arc<Membership>>,
     collector: Option<AbortHandle>,
+    control: Option<Control<SimTransport>>,
+    raft_server: Option<AbortHandle>,
     starts: u64,
 }
 
@@ -95,6 +107,8 @@ impl SimCluster {
                     clock: Arc::new(SimClock::new()),
                     membership: None,
                     collector: None,
+                    control: None,
+                    raft_server: None,
                     starts: 0,
                 }
             })
@@ -106,12 +120,13 @@ impl SimCluster {
             history: History::new(),
         };
         for i in 0..cluster.nodes.len() {
-            cluster.start_node(i).await;
+            let bootstrap = i == cluster.options.bootstrap;
+            cluster.start_node(i, bootstrap).await;
         }
         cluster
     }
 
-    async fn start_node(&mut self, i: usize) {
+    async fn start_node(&mut self, i: usize, bootstrap: bool) {
         let seeds: Vec<SocketAddr> = self
             .nodes
             .iter()
@@ -151,7 +166,29 @@ impl SimCluster {
             })
             .abort_handle(),
         );
-        node.membership = Some(membership);
+        let membership = Arc::new(membership);
+        node.membership = Some(membership.clone());
+
+        if let Some(template) = &self.options.control {
+            let handshake = Handshake {
+                cluster_id: self.options.cluster_id.clone(),
+                profile: self.options.profile.bits(),
+                proto_min: ProtoRange::CURRENT.min,
+                proto_max: ProtoRange::CURRENT.max,
+            };
+            let transport = self.net.bind_transport_with(node.data, Some(handshake));
+            let router = GroupRouter::new();
+            node.raft_server = Some(router.serve(&transport).expect("serve Raft").abort_handle());
+            let settings = ControlSettings {
+                cluster_id: self.options.cluster_id.clone(),
+                bootstrap,
+                ..template.clone()
+            };
+            let control = Control::start(membership, transport, &router, settings, Vec::new())
+                .await
+                .expect("control starts");
+            node.control = Some(control);
+        }
     }
 
     /// Number of hosts.
@@ -172,6 +209,28 @@ impl SimCluster {
     /// The running membership on host `i`. Panics if it was killed.
     pub fn membership(&self, i: usize) -> &Membership {
         self.nodes[i].membership.as_ref().expect("node is running")
+    }
+
+    /// Host `i`'s control duties. Panics if it was killed or runs no control group.
+    pub fn control(&self, i: usize) -> &Control<SimTransport> {
+        self.nodes[i].control.as_ref().expect("node runs control")
+    }
+
+    /// Whether host `i` has a running process.
+    pub fn is_running(&self, i: usize) -> bool {
+        self.nodes[i].membership.is_some()
+    }
+
+    /// The hosts whose process believes it leads the control group.
+    pub fn control_leaders(&self) -> Vec<usize> {
+        (0..self.nodes.len())
+            .filter(|&i| {
+                self.nodes[i]
+                    .control
+                    .as_ref()
+                    .is_some_and(|c| c.status().is_leader)
+            })
+            .collect()
     }
 
     /// Host `i`'s current identity. Panics if it was killed.
@@ -197,6 +256,13 @@ impl SimCluster {
     /// Crash host `i`'s process: no leave, no goodbye.
     pub fn kill(&mut self, i: usize) {
         let node = &mut self.nodes[i];
+        if let Some(c) = node.control.take() {
+            c.abort();
+        }
+        if let Some(s) = node.raft_server.take() {
+            s.abort();
+        }
+        self.net.unbind_transport(node.data);
         if let Some(m) = node.membership.take() {
             m.abort();
         }
@@ -207,10 +273,15 @@ impl SimCluster {
 
     /// Start a new process on host `i` (killing the current one first, if any).
     pub async fn restart(&mut self, i: usize) {
+        self.restart_with(i, false).await;
+    }
+
+    /// Start a new process on host `i`, as a bootstrap node if `bootstrap`.
+    pub async fn restart_with(&mut self, i: usize, bootstrap: bool) {
         self.kill(i);
         self.nodes[i].clock.resume();
         self.net.resume(self.nodes[i].ip());
-        self.start_node(i).await;
+        self.start_node(i, bootstrap).await;
     }
 
     /// Stop host `i`'s process without killing it: its tasks freeze and messages to it are

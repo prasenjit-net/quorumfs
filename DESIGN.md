@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 3, 2026 · @PP · Revision 7 (see [Revision history](#revision-history))
+Dec 3, 2026 · @PP · Revision 8 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -83,8 +83,8 @@ The core always includes discovery, gossip, `cluster.events()`, the control grou
 **Enforcing one profile per cluster.**
 
 - The bootstrap node records the profile in the control group next to `cluster_id`.
-- Every node advertises its profile in `NodeMeta` and in the first frame on each QUIC connection.
-- Gossip from a node with a different profile is dropped, as for a different `cluster_id`, and QUIC connections between profiles are refused.
+- Every node advertises its profile in `NodeMeta` and in the TLS handshake of each QUIC connection, as part of its ALPN protocol ids.
+- Gossip from a node with a different profile is dropped, as for a different `cluster_id`, and QUIC connections between profiles are refused. The receiver answers such gossip with a `ProfileReject` datagram, at most once a second per peer, so the sender learns why it can't join.
 - `join()` returns `ProfileMismatch` when the seeds belong to a cluster with another profile. A `.bootstrap()` node that finds such a cluster also returns `ProfileMismatch` instead of joining it.
 - No Raft or cache traffic ever crosses profiles.
 
@@ -175,6 +175,7 @@ lease.release().await?;
 let mut members = cluster.events();                // NodeUp, NodeDown, Isolated, ...
 let health = cluster.health().await;               // joined, node lease held
 cluster.leave().await?;                            // hand off duties, then exit
+cluster.leave_with(LeaveOptions { shrink: true }).await?; // or run a copy short if no node can take over
 ```
 
 **Choosing extensions** (each behind its feature)
@@ -350,13 +351,15 @@ The core handles each notification first, then passes it to each extension in th
 
 The control group is one [openraft](https://docs.rs/openraft/latest/openraft/docs/getting_started/index.html) instance in every profile, and with the store, each namespace is another. Caches don't use Raft for their data. openraft gives election, log replication, membership changes and snapshot transfer. quorumfs pins openraft `=0.10.2`, which has `RaftNetworkV2` and the `leader_id_adv` / `leader_id_std` modules. Its default features are off, and only `serde` and `tokio-rt` are on, because the defaults pull in `clap`. openraft types stay inside `quorumfs-raft`, so an upgrade touches one crate. Trait and method names below were checked against 0.10.2 in M0.
 
-**Shared Raft plumbing** (`quorumfs-raft`, core): `MemLogStore`, the QUIC `RaftNetworkV2`, `GroupRouter`, snapshot streaming, and the node-ID rules. It is generic over the state machine; the control group and namespaces each supply their own.
+**Shared Raft plumbing** (`quorumfs-raft`, core): `MemLogStore`, the QUIC `RaftNetworkV2`, `GroupRouter`, snapshot transfer, and the node-ID rules. Every group shares one type config: commands and replies are opaque bytes that each state machine encodes itself. It is generic over the state machine; the control group and namespaces each supply their own.
 
 **Log store (`RaftLogStorage`).** `MemLogStore` is a `BTreeMap<u64, Entry>` plus the vote, all in memory. It implements `get_log_reader`, `get_log_state`, `append`, `truncate_after`, `purge` and `save_vote`; callbacks fire right after the in-memory write. It tracks unpurged log bytes and triggers a snapshot (`raft.trigger().snapshot()`) at half its group's log cap. At the cap, new writes wait, up to their deadline, until the purge frees space. The control group's cap is fixed at 16 MiB; a namespace's is `max_log_bytes`.
 
 **Network (`RaftNetworkV2`).** `append_entries`, `vote` and `full_snapshot` run over QUIC (quinn). Every message carries a `GroupId`: the control group, or a namespace id plus namespace epoch. One connection per peer pair serves all groups, and cache traffic too. A `GroupRouter` on the receiving side dispatches to the right `Raft` handle. It drops messages for any group, epoch or `RaftNodeId` that is not in this node's current assignment.
 
 **Snapshots.** A state machine builds a snapshot as an in-memory handle with no serialization, so snapshotting often costs little. Serialization happens only when a snapshot is streamed to a peer or to a sink. The transport writes a header (format version, group, epoch, last log id, membership) and then the state machine's records, on one QUIC stream. The receiver rebuilds state as records arrive, so neither side holds a second serialized copy. In 0.10, the network implementation chooses the snapshot data type: quorumfs uses the handle and streams it in `full_snapshot`. A node installs at most one snapshot at a time.
+
+> **Status (M2):** snapshots are still sent as one serialized message of up to 16 MiB, which covers the control group, whose log is capped at 16 MiB. Streaming, as described above, comes with namespaces in M6, whose snapshots can be far larger.
 
 **Leader IDs.** Groups use openraft's default `leader_id_adv`, where a leader id is `(term, node_id)`. These ids are totally ordered, and a term can have more than one leader. A term alone therefore never identifies a leader. Anything used as a fence uses the full leader id (see [Namespace leaders](#namespace-leaders)).
 
@@ -365,7 +368,7 @@ The control group is one [openraft](https://docs.rs/openraft/latest/openraft/doc
 - A Raft node ID is a `u64` allocated by the control group: `(cluster_epoch << 48) | index`, where `index` is the log index of an `AllocateId` entry. The cluster epoch is bumped whenever the control group is force-recovered. IDs therefore stay unique even though a recovered control group's log indexes start over. IDs are never reused.
 - The control group keeps the map `ProcessId → RaftNodeId`. A renewal keeps its Raft ID, and a restart always gets a new one.
 - A restarted node never rejoins a group under its old ID with an empty log; that could let it vote twice in one term.
-- When a node is removed from a group, it is told, and it shuts that Raft instance down instead of letting it campaign with stale membership.
+- A voter removed from the control group keeps its replica, under the same ID and with the same log, so the leader may add it back later. Pre-vote keeps it from disrupting the group meanwhile: its peers refuse to vote while they hear from a leader. A removed namespace replica is told, and shuts its Raft instance down instead of campaigning with stale membership.
 
 **Tuning starting points.** Groups span zones by default, so the defaults are safe across zones: `heartbeat_interval` 100 ms and `election_timeout_min/max` 500/1000 ms. Single-zone deployments may use 50 ms and 150/300 ms. Keep the heartbeat under half the minimum election timeout. Snapshots are triggered by log bytes, with `SnapshotPolicy::LogsSinceLast` as a backstop. Keep `max_in_snapshot_log_to_keep` small, and raise `install_snapshot_timeout` for large namespaces.
 
@@ -394,6 +397,15 @@ Entries are `ControlEntry`: core entries such as `AllocateId`, `GrantLease`, `Re
 - **Snapshots:** the control snapshot holds the core state, then one section per extension: `(ExtId, format version, bytes)`.
 - **Core only:** the registry is empty and no extension code is linked.
 
+**Members and repair.** Every node runs a control replica under its own Raft ID, but only the voters, plus a learner while it is being promoted, are members of the group. Each node publishes its Raft ID in `NodeMeta.raft_id`, which is how nodes find control members to send requests to. The leader checks the voter set every 500 ms and makes at most one change per round. In order, it:
+
+1. drops learners left over from an interrupted change;
+2. replaces a voter that is leaving, whose process exited (its `ProcessId` no longer maps to that ID), or that gossip has reported down for `replace_after`;
+3. grows the group to 3 voters;
+4. moves a voter out of a zone that holds two, when a free zone has a live node.
+
+A replacement is added as a learner, waits until it catches up, and is then swapped in by one membership change. A node that fails to catch up is passed over for 30 s.
+
 Every node in a cluster runs the same profile, so every voter applies the same entries identically. Control logs from different profiles are not compatible, which is one reason profile mismatches are refused at join.
 
 **`ControlExtension` (internal trait).** An extension supplies:
@@ -407,13 +419,13 @@ Every node in a cluster runs the same profile, so every voter applies the same e
 
 Extension entries carry their own preconditions, such as an expected record version, an expected partition epoch, or a budget check. Apply rejects any entry whose preconditions no longer hold. An entry proposed by a leader that has since been deposed can still commit under the next leader, and these checks keep such an entry from acting on stale decisions. `Store` and `Cache` are the only implementations in v1; the trait isn't public until the open question about plugins is settled.
 
-**Bootstrap.** A new cluster starts when `.bootstrap()` is called on exactly one node, which also fixes the cluster's profile. That node first listens for one gossip round:
+**Bootstrap.** A new cluster starts when `.bootstrap()` is called on exactly one node, which also fixes the cluster's profile. That node first listens to gossip for 3 s for peers that publish a Raft ID:
 
 - If an existing cluster with the same profile is visible, the node joins it.
 - If an existing cluster with another profile is visible, the node returns `ProfileMismatch`.
 - Otherwise, it generates a `cluster_id`, records the profile, sets `cluster_epoch = 1`, and takes Raft ID `1 << 48` (later IDs use log indexes above 0). It then initializes a one-voter control group and grows it to 3 voters as nodes join.
 
-Nodes without `.bootstrap()` never initialize a group; they wait for the control group to assign them an ID. Deriving the bootstrapper automatically was rejected: two nodes partitioned at startup could both pick themselves.
+Nodes without `.bootstrap()` never initialize a group; they wait for the control group to assign them an ID, and `join()` returns once it has. An ID request is an RPC to the control leader, which writes `AllocateId`. A process asking again gets the same ID. A newer incarnation at the same address gets a new ID, and the older process's entry is dropped. Deriving the bootstrapper automatically was rejected: two nodes partitioned at startup could both pick themselves.
 
 **Recovering the control group.** If the control group loses its majority, an operator calls `cluster.force_recover_control(assert_dead)` on a surviving control voter, naming the lost voters' `ProcessId`s. The call fails if any of them is visible in gossip. Otherwise, it starts a new one-voter control group from the survivor's state with `cluster_epoch + 1` and grows it back to 3. IDs, tokens and partition epochs carry the cluster epoch in their top bits, so nothing allocated after recovery can collide with, or sort below, anything allocated before. The new leader waits a full node-lease and lease TTL before treating any lease as expired. Entries committed only on the lost majority, such as a lease grant, may be gone, and the result says so. Each extension then reconciles its state with what nodes actually hold: namespace records (see [Namespace coordination](#namespace-coordination)) and the cache partition table (see [Failover and rebalancing](#failover-and-rebalancing)).
 
@@ -428,7 +440,7 @@ Core, every profile.
 Every node holds a node lease from the control group, renewed every `node_lease_ttl / 3`.
 
 - **Validity:** a node treats its lease as valid until `ttl − lease_margin` after it sent the last renewal that succeeded.
-- **Renewals are RPCs to the control leader, not log writes.** The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable(ReadPolicy::ReadIndex)` per batch. Then it acknowledges them and records the receive time in volatile memory.
+- **Renewals are RPCs to the control leader, not log writes.** Control RPCs (ID allocation, renewals, `leave()`) use their own transport service; any member answers a request it can't serve with the leader's address. The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable(ReadPolicy::ReadIndex)` per batch. Then it acknowledges them and records the receive time in volatile memory.
 - **Leader changes:** a new control leader treats every lease as renewed at the moment it became leader, so it never judges a lease expired before its holder would.
 - **Eviction:** an evicted process's lease is never renewed again, and it must restart to rejoin.
 
@@ -843,7 +855,7 @@ Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoRep
 
 Wire and log encodings use postcard, which is not self-describing, so compatibility is explicit:
 
-- **Version negotiation:** every node advertises a supported range `[min_proto, max_proto]` and its profile in `NodeMeta` and in the first frame on each QUIC connection. Peers with no overlapping version, or a different profile, refuse to connect.
+- **Version negotiation:** every node advertises a supported range `[min_proto, max_proto]` and its profile in `NodeMeta`. On QUIC it offers one ALPN id per version, `quorumfs/{version}/{profile}/{cluster tag}`, newest first. Peers with no overlapping version, another profile or another cluster share no id, so the TLS handshake itself fails (`no_application_protocol`) and no request is ever sent.
 - **Activating new versions:** the control group records `active_proto`. It is raised by a Raft write only after every member supports the new version. No node proposes a `StoreOp` variant, `Compare` variant, control or extension entry, cache message, or other message newer than `active_proto`.
 - **Encoding rules:** enum variants are append-only. Never add fields to an existing message or entry; add a new variant or message instead. Extension entries are tagged by their fixed `ExtId`, so each extension evolves its own encoding independently.
 - **Partition hash:** the key-to-partition hash and its seed never change within a major version; changing them would move every cache key.
@@ -878,7 +890,7 @@ quorumfs/
 │   ├── quorumfs-membership/   # Foca runtime, NodeId, NodeMeta, gossip auth, discovery providers
 │   ├── quorumfs-transport/    # Transport trait; QUIC pool, framing, version/profile handshake, routing;
 │   │                          #   DatagramSocket and Clock, so tests can swap the network and time
-│   ├── quorumfs-raft/         # MemLogStore, RaftNetworkV2, GroupRouter, snapshot streaming (generic)
+│   ├── quorumfs-raft/         # MemLogStore, RaftNetworkV2, GroupRouter, Group, snapshots (generic)
 │   ├── quorumfs-control/      # ControlState, extension registry, ControlExtension, IDs, node leases, leases
 │   ├── quorumfs-store/        # Store extension, NamespaceTree, sessions, fences, namespace manager,
 │   │                          #   placement/repair/recovery, forwarding, watches, sinks
@@ -954,10 +966,10 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M2 — Control group**
 
-- [ ] `quorumfs-raft`: `MemLogStore` (passes openraft's storage test suite), QUIC `RaftNetworkV2`, `GroupRouter`, streamed snapshots.
-- [ ] `ControlState` with the extension registry: `Ext { id, payload }` entries and per-extension snapshot sections; explicit bootstrap recording `cluster_id`, profile and `cluster_epoch`; Raft ID allocation; `ProcessId → RaftNodeId` map.
-- [ ] Profile and version checks in gossip and the QUIC handshake; `ProfileMismatch` from `join()` and `.bootstrap()`.
-- [ ] Control-voter self-repair; control part of `leave()`; node leases.
+- [x] `quorumfs-raft`: `MemLogStore` (passes openraft's storage test suite), QUIC `RaftNetworkV2`, `GroupRouter`; snapshots in one message for now (streaming moves to M6).
+- [x] `ControlState` with the extension registry: `Ext { id, payload }` entries and per-extension snapshot sections; explicit bootstrap recording `cluster_id`, profile and `cluster_epoch`; Raft ID allocation; `ProcessId → RaftNodeId` map.
+- [x] Profile and version checks in gossip and the QUIC handshake; `ProfileMismatch` from `join()` and `.bootstrap()`.
+- [x] Control-voter self-repair; control part of `leave()`; node leases.
 
 * Exit:
   - The control group bootstraps on one node and grows to 3 voters across zones.
@@ -1008,6 +1020,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 **M6 — One replicated namespace**
 
 - [ ] `Command`, `StoreOp` (`Put`, `Append`, `Delete`, `Move`), session table, versions, `NamespaceTree` with chunked values and O(1) snapshots.
+- [ ] Streamed snapshots in `quorumfs-raft`: a header, then records on one QUIC stream, with no second serialized copy (moved from M2).
 - [ ] The `Store` control extension: namespace records and lifecycle (open or create, `ConfigMismatch`, `delete_namespace`), memory reservations with preconditions, placement with zone spread.
 - [ ] `.with(Kv)` and `store_memory`; basic `Kv` API (`get`, `put`, `delete`, `scan`); forwarding from nodes that hold no replica.
 
@@ -1176,6 +1189,15 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 8: M2 control group**
+
+- **Profile checks:** gossip from another profile is answered with a rate-limited `ProfileReject`, which a node that hasn't joined yet turns into `ProfileMismatch`. On QUIC, the cluster, profile and protocol range are ALPN ids, so a mismatch fails the TLS handshake (`TransportError::Refused`) instead of being checked in a first frame.
+- **Control members:** every node runs a control replica and publishes its Raft ID in a new `NodeMeta.raft_id` field, but only the voters are members. A removed control voter keeps its replica instead of shutting it down, so it can be added back under the same ID and log.
+- **Repair rules:** the leader drops leftover learners and makes one voter change per round. A node that fails to catch up as a learner is skipped for 30 s.
+- **Leaving:** `leave()` withdraws the node's Raft ID from gossip before its replica stops. `LeaveOptions { shrink: true }` is reached through `leave_with`.
+- **Snapshots:** sent as one message for now; streaming moves to M6 with namespaces.
+- **Builder:** `node_lease_ttl`, `lease_margin` and `leave_timeout` are builder settings.
 
 **Revision 7: M1 membership**
 

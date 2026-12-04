@@ -620,6 +620,7 @@ dependencies = [
  "quorumfs-control",
  "quorumfs-kv",
  "quorumfs-membership",
+ "quorumfs-raft",
  "quorumfs-store",
  "quorumfs-testkit",
  "quorumfs-transport",
@@ -639,8 +640,15 @@ dependencies = [
 name = "quorumfs-control"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "postcard",
  "quorumfs-membership",
  "quorumfs-raft",
+ "quorumfs-transport",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -672,8 +680,15 @@ dependencies = [
 name = "quorumfs-raft"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
  "openraft",
+ "postcard",
  "quorumfs-transport",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -689,7 +704,10 @@ name = "quorumfs-testkit"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "postcard",
+ "quorumfs-control",
  "quorumfs-membership",
+ "quorumfs-raft",
  "quorumfs-transport",
  "rcgen",
  "tokio",
@@ -705,6 +723,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use quorumfs::{Cluster, ClusterBuilder, ClusterEvent, Discovery, Error, Runtime};
+use quorumfs::{Cluster, ClusterBuilder, ClusterEvent, Discovery, Error, LeaveOptions, Runtime};
 use quorumfs_testkit::TestCa;
 
 const KEY: &[u8] = b"test-gossip-key-of-32-bytes.....";
@@ -83,8 +83,19 @@ async fn three_nodes_join_and_one_leaves() {
     assert_eq!(c_meta.zone(), Some("c"));
     assert_eq!(c_meta.data_addr, c.data_addr());
 
+    // The control group: one leader among the three, and node leases everywhere.
+    assert!(
+        eventually(
+            || nodes.iter().filter(|n| n.is_control_leader()).count() == 1
+                && nodes.iter().all(|n| n.has_node_lease())
+        )
+        .await,
+        "no control leader or missing node leases"
+    );
+
+    // Three nodes, three voters: c can only leave by letting the group shrink.
     let c_id = c.local_node();
-    c.leave().await.unwrap();
+    c.leave_with(LeaveOptions { shrink: true }).await.unwrap();
     next_matching(&mut a_events, |e| {
         *e == ClusterEvent::NodeDown(c_id.clone())
     })
