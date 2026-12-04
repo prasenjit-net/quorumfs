@@ -10,8 +10,9 @@ use quorumfs_membership::ProcessId;
 use quorumfs_transport::Transport;
 use tokio::time::Instant;
 
-use crate::config::{CacheError, CacheRead, CacheSpec, CacheVersion, MAX_KEY};
+use crate::config::{CacheError, CacheRead, CacheSpec, CacheVersion, MAX_KEY, NearSpec};
 use crate::data::{WriteOp, WriteResult};
+use crate::near::Mark;
 use crate::node::{CacheNode, Inner, RETRY, written};
 use crate::state::{CacheReply, Refusal};
 use crate::wire::{LeaderRequest, Request, Response};
@@ -168,9 +169,90 @@ impl<T: Transport> CacheHandle<T> {
         crate::partition_of(key, self.inner.view().partitions.max(1))
     }
 
-    /// Read `key` with the cache's default read mode.
+    /// Read `key`: from the near cache if the cache has one, else with the cache's default
+    /// read mode.
     pub async fn get(&self, key: &[u8]) -> Result<Option<CacheEntry>, CacheError> {
-        self.get_with(key, self.spec.default_read).await
+        match &self.spec.near {
+            Some(near) => self.near_get(key, near).await,
+            None => self.get_with(key, self.spec.default_read).await,
+        }
+    }
+
+    /// A near-cache read: a fresh local entry, else a primary read that is kept.
+    async fn near_get(
+        &self,
+        key: &[u8],
+        near: &NearSpec,
+    ) -> Result<Option<CacheEntry>, CacheError> {
+        check_key(key)?;
+        let inner = &self.inner;
+        let now = inner.clock.now();
+        if let Some((value, version)) = inner.with_near(self.id, near, |s| s.get(key, now)) {
+            return Ok(Some(CacheEntry { value, version }));
+        }
+        let deadline = Instant::now() + inner.settings.request_timeout;
+        loop {
+            inner.check_running()?;
+            let view = inner.view();
+            if view.cache_by_id(self.id).is_none() {
+                return Err(CacheError::NotFound);
+            }
+            let partition = crate::partition_of(key, view.partitions.max(1));
+            if let Some(primary) = view.table[partition as usize].primary() {
+                let mark = inner.with_near(self.id, near, |s| s.mark(partition));
+                // Counted from before the request: the entry is no older than that.
+                let sent = inner.clock.now();
+                let request = Request::NearRead {
+                    cache: self.id,
+                    partition,
+                    key: key.to_vec(),
+                    reader: inner.process,
+                    subscribe_ms: near.max_staleness_ms,
+                };
+                match self.ask(&primary, &request).await {
+                    Some(Response::NearValue { found, epoch }) => {
+                        let found = found.map(|(value, version)| (Bytes::from(value), version));
+                        inner.with_near(self.id, near, |s| {
+                            s.fill(partition, key, found.clone(), epoch, mark, sent);
+                        });
+                        return Ok(found.map(|(value, version)| CacheEntry { value, version }));
+                    }
+                    Some(Response::NotOwner { .. }) => inner.refresh_now(),
+                    Some(Response::Failed(e)) => return Err(e),
+                    _ => {}
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(CacheError::Timeout);
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+
+    /// Before this node writes `key`: where its near entry's partition stands.
+    fn near_mark(&self, key: &[u8]) -> Option<(u32, Mark)> {
+        let near = self.spec.near.as_ref()?;
+        let partition = self.partition(key);
+        Some((
+            partition,
+            self.inner.with_near(self.id, near, |s| s.mark(partition)),
+        ))
+    }
+
+    /// After this node wrote `key`: keep what it wrote in its near cache, or drop the entry.
+    fn near_written(
+        &self,
+        key: &[u8],
+        mark: Option<(u32, Mark)>,
+        written: Option<(Bytes, CacheVersion)>,
+    ) {
+        let (Some(near), Some((partition, mark))) = (&self.spec.near, mark) else {
+            return;
+        };
+        let now = self.inner.clock.now();
+        self.inner.with_near(self.id, near, |s| {
+            s.own_write(partition, key, written, mark, now);
+        });
     }
 
     /// Read `key` with `mode`.
@@ -204,9 +286,9 @@ impl<T: Transport> CacheHandle<T> {
                 backups.sort_by_key(|p| *p != zone);
                 order.extend(backups.into_iter().map(|p| (p, info.primary() == Some(p))));
             } else if let Some(primary) = info.primary() {
+                // Only the primary: a backup may hold a write the primary hasn't applied,
+                // or miss one after it fell out of sync, so reading it could go back in time.
                 order.push((primary, true));
-                // While the primary is unreachable, an in-sync backup answers.
-                order.extend(info.in_sync.iter().skip(1).map(|p| (*p, false)));
             }
             for (process, as_primary) in order {
                 let response = self.ask(&process, &request(as_primary)).await;
@@ -240,12 +322,30 @@ impl<T: Transport> CacheHandle<T> {
         key: &[u8],
         value: impl Into<Bytes>,
     ) -> Result<CacheVersion, CacheError> {
+        let value = value.into();
         let op = WriteOp::Put {
             key: key.to_vec(),
-            value: value.into().to_vec(),
+            value: value.to_vec(),
             ttl_ms: None,
         };
-        self.version_of(self.write(op).await?)
+        self.put_op(key, value, op).await
+    }
+
+    /// Send a put, keeping the near cache in step.
+    async fn put_op(
+        &self,
+        key: &[u8],
+        value: Bytes,
+        op: WriteOp,
+    ) -> Result<CacheVersion, CacheError> {
+        let mark = self.near_mark(key);
+        let result = match self.write(op).await {
+            Ok(r) => self.version_of(r),
+            Err(e) => Err(e),
+        };
+        let written = result.as_ref().ok().map(|v| (value, *v));
+        self.near_written(key, mark, written);
+        result
     }
 
     /// Write `key`, to expire after `ttl`.
@@ -258,12 +358,13 @@ impl<T: Transport> CacheHandle<T> {
         if ttl.is_zero() {
             return Err(CacheError::Config("a TTL must be above zero".into()));
         }
+        let value = value.into();
         let op = WriteOp::Put {
             key: key.to_vec(),
-            value: value.into().to_vec(),
+            value: value.to_vec(),
             ttl_ms: Some(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1)),
         };
-        self.version_of(self.write(op).await?)
+        self.put_op(key, value, op).await
     }
 
     /// Write `key` if its version is `expected`; `None` creates it only if absent. Fails
@@ -274,18 +375,22 @@ impl<T: Transport> CacheHandle<T> {
         expected: Option<CacheVersion>,
         value: impl Into<Bytes>,
     ) -> Result<CacheVersion, CacheError> {
+        let value = value.into();
         let op = WriteOp::PutIf {
             key: key.to_vec(),
             expected,
-            value: value.into().to_vec(),
+            value: value.to_vec(),
             ttl_ms: None,
         };
-        self.version_of(self.write(op).await?)
+        self.put_op(key, value, op).await
     }
 
     /// Delete `key`. Returns whether it was present.
     pub async fn delete(&self, key: &[u8]) -> Result<bool, CacheError> {
-        match self.write(WriteOp::Delete { key: key.to_vec() }).await? {
+        let mark = self.near_mark(key);
+        let result = self.write(WriteOp::Delete { key: key.to_vec() }).await;
+        self.near_written(key, mark, None);
+        match result? {
             WriteResult::Deleted(present) => Ok(present),
             other => Err(CacheError::Config(format!("unexpected result {other:?}"))),
         }

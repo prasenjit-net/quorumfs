@@ -74,6 +74,8 @@ struct State {
     paused: HashSet<IpAddr>,
     /// Directed host pairs that can't talk.
     blocked: HashSet<(IpAddr, IpAddr)>,
+    /// Services whose requests are all lost.
+    muted: HashSet<ServiceId>,
     next_generation: u64,
     delivered: u64,
     dropped: u64,
@@ -101,6 +103,7 @@ impl SimNetwork {
                 endpoints: HashMap::new(),
                 paused: HashSet::new(),
                 blocked: HashSet::new(),
+                muted: HashSet::new(),
                 next_generation: 0,
                 delivered: 0,
                 dropped: 0,
@@ -111,6 +114,16 @@ impl SimNetwork {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("network lock")
+    }
+
+    /// Lose every request to `service` from now on, or stop losing them.
+    pub fn mute_service(&self, service: ServiceId, muted: bool) {
+        let mut state = self.state();
+        if muted {
+            state.muted.insert(service);
+        } else {
+            state.muted.remove(&service);
+        }
     }
 
     /// Change the faults applied from now on.
@@ -400,6 +413,10 @@ impl SimTransport {
     ) -> Result<Bytes, TransportError> {
         let net = &self.inner.net;
         let from = self.inner.addr;
+        if net.state().muted.contains(&service) {
+            net.state().dropped += 1;
+            return pending().await;
+        }
         let Some(delays) = net.plan(from.ip(), to.ip()) else {
             return pending().await;
         };

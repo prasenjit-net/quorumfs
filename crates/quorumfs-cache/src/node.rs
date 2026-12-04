@@ -1,6 +1,7 @@
 //! A node's cache service: its partition copies, the primary write path with in-sync
-//! replication, backups following primaries, the table kept fresh from the control leader,
-//! and the control leader's placement and failover duties.
+//! replication, backups following primaries, moves of copies between nodes, near caches,
+//! the table kept fresh from the control leader, and the control leader's placement,
+//! failover and rebalancing duties.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -12,20 +13,23 @@ use bytes::Bytes;
 use quorumfs_control::{Control, ControlReply, ExtId};
 use quorumfs_membership::{Membership, ProcessId};
 use quorumfs_transport::{Clock, Transport};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::config::{CacheError, CacheVersion};
 use crate::data::{CacheLimits, Change, PartitionData, WriteOp, WriteResult};
+use crate::near::NearStore;
 use crate::placement::{self, Candidate};
 use crate::state::{CacheOp, CacheReply, CacheState, CacheTable, PartitionInfo, TableOp};
-use crate::wire::{CACHE_SERVICE, LeaderRequest, Request, Response};
+use crate::wire::{CACHE_SERVICE, LeaderRequest, NEAR_SERVICE, Request, Response};
 
 /// Wait between attempts at something that should soon succeed.
 pub(crate) const RETRY: Duration = Duration::from_millis(50);
 /// How often the control leader checks placement.
 const PLAN_EVERY: Duration = Duration::from_millis(500);
+/// How long a drain waits with no copy moving before it gives up.
+pub const DRAIN_STALL: Duration = Duration::from_secs(10);
 /// How often primaries remove expired entries.
 const EXPIRE_EVERY: Duration = Duration::from_secs(1);
 
@@ -47,6 +51,8 @@ pub struct CacheNodeSettings {
     pub failover_grace: Duration,
     /// How often primaries check their backups.
     pub maintain_every: Duration,
+    /// Partitions the control leader moves at once when rebalancing or draining.
+    pub max_moves: usize,
 }
 
 impl CacheNodeSettings {
@@ -60,6 +66,7 @@ impl CacheNodeSettings {
             refresh_every: Duration::from_millis(200),
             failover_grace: Duration::from_millis(100),
             maintain_every: Duration::from_millis(250),
+            max_moves: 16,
         }
     }
 }
@@ -83,6 +90,8 @@ struct Follow {
 struct Primary {
     /// This node's count of tenures it has started, across partitions; 0 before one.
     tenure: u64,
+    /// The node-lease epoch the tenure started under: a lapse ends the tenure.
+    lease_epoch: u64,
     lsn: u64,
     version_epoch: u64,
     version_seq: u64,
@@ -99,6 +108,19 @@ struct Copy {
     primary: tokio::sync::Mutex<Primary>,
     /// The tenure serving primary reads and writes; 0 when this copy isn't serving.
     serving: AtomicU64,
+    /// The node-lease epoch of the serving tenure.
+    serving_lease: AtomicU64,
+    /// A primary handing its copy to a joining node stops serving at this partition epoch,
+    /// for good: it serves again only under a later epoch that still names it.
+    fenced: AtomicU64,
+    /// Near caches to send this partition's invalidations to, until when.
+    subscribers: Mutex<HashMap<ProcessId, Duration>>,
+}
+
+impl Copy {
+    fn stop_serving(&self) {
+        self.serving.store(0, Ordering::Release);
+    }
 }
 
 /// The control leader's memory of when it first saw each node lease expired.
@@ -111,7 +133,7 @@ pub(crate) struct Inner<T: Transport> {
     control: Arc<Control<T>>,
     membership: Arc<Membership>,
     transport: T,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) settings: CacheNodeSettings,
     pub(crate) process: ProcessId,
     view: watch::Sender<Arc<CacheTable>>,
@@ -124,6 +146,10 @@ pub(crate) struct Inner<T: Transport> {
     pub(crate) seq: AtomicU64,
     tenures: AtomicU64,
     stopped: AtomicBool,
+    /// This node's near caches, by cache id.
+    near: Mutex<HashMap<u64, NearStore>>,
+    /// Invalidations to send: the subscribers, and the request.
+    invalidations: mpsc::UnboundedSender<(Vec<ProcessId>, Request)>,
 }
 
 /// A node's cache service.
@@ -162,6 +188,10 @@ impl<T: Transport> CacheNode<T> {
         let incoming = transport
             .serve(CACHE_SERVICE)
             .map_err(|e| CacheError::Config(format!("serving cache traffic: {e}")))?;
+        let near_incoming = transport
+            .serve(NEAR_SERVICE)
+            .map_err(|e| CacheError::Config(format!("serving near-cache traffic: {e}")))?;
+        let (invalidations, outgoing) = mpsc::unbounded_channel();
         let process = control.process();
         let client = {
             use std::hash::BuildHasher;
@@ -183,9 +213,13 @@ impl<T: Transport> CacheNode<T> {
             seq: AtomicU64::new(1),
             tenures: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            near: Mutex::new(HashMap::new()),
+            invalidations,
         });
         let tasks = vec![
             tokio::spawn(inner.clone().serve(incoming)).abort_handle(),
+            tokio::spawn(inner.clone().serve(near_incoming)).abort_handle(),
+            tokio::spawn(inner.clone().invalidate_loop(outgoing)).abort_handle(),
             tokio::spawn(inner.clone().refresh_loop()).abort_handle(),
             tokio::spawn(inner.clone().maintain_loop()).abort_handle(),
             tokio::spawn(inner.clone().leader_loop()).abort_handle(),
@@ -260,6 +294,75 @@ impl<T: Transport> CacheNode<T> {
             .is_some_and(|c| c.serving.load(Ordering::Acquire) != 0)
     }
 
+    /// Move every copy this node holds to other nodes, before it leaves: wait until it holds
+    /// none, up to `timeout`, or until no copy has moved for [`DRAIN_STALL`] (no node can
+    /// take them). Then it takes copies again and fails with `Timeout`.
+    pub async fn drain(&self, timeout: Duration) -> Result<(), CacheError> {
+        let inner = &self.inner;
+        inner.check_running()?;
+        let me = inner.process;
+        let deadline = Instant::now() + timeout;
+        let set = |draining| LeaderRequest::Drain {
+            process: me,
+            draining,
+        };
+        loop {
+            if matches!(
+                inner.leader_request(set(true)).await,
+                Some(CacheReply::Done)
+            ) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(CacheError::Timeout);
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+        inner.refresh_now();
+        let mut rx = inner.view.subscribe();
+        let mut held = usize::MAX;
+        let mut progress = Instant::now();
+        loop {
+            let (now_held, moving, stuck) = {
+                let t = rx.borrow_and_update();
+                if t.draining.contains(&me) {
+                    let mine: Vec<&PartitionInfo> =
+                        t.table.iter().filter(|p| p.slot(&me).is_some()).collect();
+                    let moving = mine
+                        .iter()
+                        .any(|p| p.joining.is_some_and(|j| j.replaces == me));
+                    // No node could take any of them: every other one holds a copy already.
+                    let others: Vec<&ProcessId> = t
+                        .budgets
+                        .keys()
+                        .filter(|p| **p != me && !t.draining.contains(p))
+                        .collect();
+                    let stuck = !mine.is_empty()
+                        && mine
+                            .iter()
+                            .all(|p| others.iter().all(|o| p.slot(o).is_some()));
+                    (mine.len(), moving, stuck)
+                } else {
+                    (usize::MAX, true, false)
+                }
+            };
+            if now_held == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now_held < held || moving {
+                progress = now;
+            }
+            held = held.min(now_held);
+            if stuck || now >= deadline || now.duration_since(progress) >= DRAIN_STALL {
+                break;
+            }
+            let _ = tokio::time::timeout(PLAN_EVERY, rx.changed()).await;
+        }
+        let _ = inner.leader_request(set(false)).await;
+        Err(CacheError::Timeout)
+    }
+
     /// Stop the service at once.
     pub fn abort(&self) {
         self.inner.stopped.store(true, Ordering::Release);
@@ -272,6 +375,19 @@ impl<T: Transport> CacheNode<T> {
 impl<T: Transport> Inner<T> {
     pub(crate) fn view(&self) -> Arc<CacheTable> {
         self.view.borrow().clone()
+    }
+
+    /// Run `f` on cache `id`'s near store, made on first use.
+    pub(crate) fn with_near<R>(
+        &self,
+        id: u64,
+        spec: &crate::config::NearSpec,
+        f: impl FnOnce(&mut NearStore) -> R,
+    ) -> R {
+        let mut near = self.near.lock().expect("near lock");
+        f(near
+            .entry(id)
+            .or_insert_with(|| NearStore::new(spec.clone())))
     }
 
     pub(crate) fn check_running(&self) -> Result<(), CacheError> {
@@ -316,16 +432,17 @@ impl<T: Transport> Inner<T> {
             .and_then(|m| m.meta.map(|meta| meta.data_addr))
     }
 
-    /// The value of `tag` on `process`'s node.
-    fn tag_of(&self, process: &ProcessId, tag: &str) -> Option<String> {
+    /// The value of `tag` on `process`'s node: `None` until its metadata is known, then
+    /// `Some(None)` if it has no such tag.
+    fn tag_of(&self, process: &ProcessId, tag: &str) -> Option<Option<String>> {
         if *process == self.process {
-            return self.membership.local_meta().tags.get(tag).cloned();
+            return Some(self.membership.local_meta().tags.get(tag).cloned());
         }
         self.membership
             .members()
             .into_iter()
             .find(|m| m.id.process() == *process)
-            .and_then(|m| m.meta.and_then(|meta| meta.tags.get(tag).cloned()))
+            .and_then(|m| m.meta.map(|meta| meta.tags.get(tag).cloned()))
     }
 
     pub(crate) async fn send(
@@ -415,6 +532,140 @@ impl<T: Transport> Inner<T> {
             }
             Request::Table { have } => self.table_since(have),
             Request::Leader(request) => self.on_leader_request(request).await,
+            Request::NearRead {
+                cache,
+                partition,
+                key,
+                reader,
+                subscribe_ms,
+            } => self.near_read(cache, partition, &key, reader, subscribe_ms),
+            Request::Invalidate {
+                partition,
+                epoch,
+                keys,
+            } => {
+                self.on_invalidate(partition, epoch, &keys);
+                Response::Acked
+            }
+        }
+    }
+
+    /// A primary read that also subscribes `reader`'s near cache to the partition's
+    /// invalidations. The subscription comes first, so every change applied after the read
+    /// is sent to it.
+    fn near_read(
+        &self,
+        cache: u64,
+        partition: u32,
+        key: &[u8],
+        reader: ProcessId,
+        subscribe_ms: u64,
+    ) -> Response {
+        let view = self.view();
+        let Some(info) = view.table.get(partition as usize) else {
+            return Response::Unavailable("no table yet".into());
+        };
+        if info.primary() == Some(self.process)
+            && let Some(copy) = self.copy(partition)
+        {
+            let until = self.clock.now() + Duration::from_millis(subscribe_ms);
+            copy.subscribers
+                .lock()
+                .expect("subscribers lock")
+                .insert(reader, until);
+        }
+        match self.read(cache, partition, key, true) {
+            Response::Value(found) => Response::NearValue {
+                found,
+                epoch: info.epoch,
+            },
+            other => other,
+        }
+    }
+
+    fn on_invalidate(&self, partition: u32, epoch: u64, keys: &[(u64, Vec<u8>)]) {
+        let mut near = self.near.lock().expect("near lock");
+        for (cache, key) in keys {
+            if let Some(store) = near.get_mut(cache) {
+                store.invalidate(partition, epoch, key);
+            }
+        }
+    }
+
+    /// Queue invalidations of the keys `changes` touch, for the partition's subscribers.
+    fn send_invalidations(
+        &self,
+        partition: u32,
+        view: &CacheTable,
+        epoch: u64,
+        copy: &Copy,
+        changes: &[Change],
+    ) {
+        let keys: Vec<(u64, Vec<u8>)> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Put { cache, key, .. } | Change::Delete { cache, key } => {
+                    Some((*cache, key.clone()))
+                }
+                Change::Session { .. } => None,
+            })
+            .filter(|(cache, _)| {
+                view.cache_by_id(*cache)
+                    .is_some_and(|(_, r)| r.spec.near.is_some())
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let targets: Vec<ProcessId> = {
+            let mut subscribers = copy.subscribers.lock().expect("subscribers lock");
+            subscribers.retain(|_, until| *until > now);
+            subscribers.keys().copied().collect()
+        };
+        if !targets.is_empty() {
+            let request = Request::Invalidate {
+                partition,
+                epoch,
+                keys,
+            };
+            let _ = self.invalidations.send((targets, request));
+        }
+    }
+
+    /// Send queued invalidations, each on its own: best-effort, as near entries also
+    /// expire.
+    async fn invalidate_loop(
+        self: Arc<Self>,
+        mut outgoing: mpsc::UnboundedReceiver<(Vec<ProcessId>, Request)>,
+    ) {
+        while let Some((targets, request)) = outgoing.recv().await {
+            let body = Bytes::from(request.encode());
+            for target in targets {
+                if target == self.process {
+                    if let Request::Invalidate {
+                        partition,
+                        epoch,
+                        keys,
+                    } = &request
+                    {
+                        self.on_invalidate(*partition, *epoch, keys);
+                    }
+                    continue;
+                }
+                let Some(addr) = self.addr_of(&target) else {
+                    continue;
+                };
+                let inner = self.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let timeout = inner.settings.rpc_timeout;
+                    let _ = inner
+                        .transport
+                        .request(addr, NEAR_SERVICE, body, timeout)
+                        .await;
+                });
+            }
         }
     }
 
@@ -465,12 +716,18 @@ impl<T: Transport> Inner<T> {
             if info.primary() != Some(self.process) {
                 return Response::NotOwner { epoch: info.epoch };
             }
-            if copy.serving.load(Ordering::Acquire) == 0 || !self.control.node_lease_valid() {
-                return Response::Unavailable("not serving yet".into());
+            // Serving under the node-lease epoch its tenure started in: a lapse, after which
+            // the partition may have failed over, stops it until a new tenure.
+            let serving = copy.serving.load(Ordering::Acquire) != 0
+                && self.control.node_lease_epoch()
+                    == Some(copy.serving_lease.load(Ordering::Acquire))
+                && info.epoch > copy.fenced.load(Ordering::Acquire);
+            if !serving {
+                return Response::Unavailable("not serving".into());
             }
         } else {
             let lineage = copy.follow.lock().expect("follow lock").lineage;
-            if info.position(&self.process).is_none() || lineage != info.lineage {
+            if info.slot(&self.process).is_none() || lineage != info.lineage {
                 return Response::NotOwner { epoch: info.epoch };
             }
         }
@@ -550,6 +807,7 @@ impl<T: Transport> Inner<T> {
         {
             return response;
         }
+        self.send_invalidations(partition, &view, info.epoch, &copy, &changes);
         Response::Written(result)
     }
 
@@ -561,7 +819,8 @@ impl<T: Transport> Inner<T> {
         copy: &Copy,
         primary: &mut Primary,
     ) -> Result<(Arc<CacheTable>, PartitionInfo), Response> {
-        for _ in 0..3 {
+        let mut refreshed = false;
+        for _ in 0..4 {
             let view = self.view();
             let Some(info) = view.table.get(partition as usize).cloned() else {
                 return Err(Response::Unavailable("no table yet".into()));
@@ -569,12 +828,27 @@ impl<T: Transport> Inner<T> {
             if info.primary() != Some(self.process) {
                 return Err(Response::NotOwner { epoch: info.epoch });
             }
-            if !self.control.node_lease_valid() {
+            let Some(lease) = self.control.node_lease_epoch() else {
                 return Err(Response::Unavailable("no node lease".into()));
+            };
+            if info.epoch <= copy.fenced.load(Ordering::Acquire) {
+                return Err(Response::Unavailable("handing the partition off".into()));
             }
             let serving = copy.serving.load(Ordering::Acquire);
-            if serving == 0 || serving != primary.tenure {
-                self.start_tenure(copy, primary, &info);
+            if serving == 0 || serving != primary.tenure || primary.lease_epoch != lease {
+                copy.stop_serving();
+                // A tenure starts only on a table fresh from the control leader: after a
+                // lapse of its node lease, this node may have been replaced.
+                if !refreshed {
+                    refreshed = true;
+                    if !self.fetch_table().await {
+                        return Err(Response::Unavailable(
+                            "the control leader is unreachable".into(),
+                        ));
+                    }
+                    continue;
+                }
+                self.start_tenure(copy, primary, &info, lease);
             }
             // Every in-sync backup must follow this tenure before a write is acknowledged.
             let missing: Vec<ProcessId> = info
@@ -584,7 +858,7 @@ impl<T: Transport> Inner<T> {
                 .copied()
                 .collect();
             if missing.is_empty() {
-                copy.serving.store(primary.tenure, Ordering::Release);
+                self.serve_tenure(copy, primary);
                 return Ok((view, info));
             }
             let mut failed = Vec::new();
@@ -597,7 +871,7 @@ impl<T: Transport> Inner<T> {
                 }
             }
             if failed.is_empty() {
-                copy.serving.store(primary.tenure, Ordering::Release);
+                self.serve_tenure(copy, primary);
                 return Ok((view, info));
             }
             self.shrink(partition, &info, &failed).await?;
@@ -605,7 +879,19 @@ impl<T: Transport> Inner<T> {
         Err(Response::Unavailable("the partition keeps changing".into()))
     }
 
-    fn start_tenure(&self, copy: &Copy, primary: &mut Primary, info: &PartitionInfo) {
+    fn serve_tenure(&self, copy: &Copy, primary: &Primary) {
+        copy.serving_lease
+            .store(primary.lease_epoch, Ordering::Release);
+        copy.serving.store(primary.tenure, Ordering::Release);
+    }
+
+    fn start_tenure(
+        &self,
+        copy: &Copy,
+        primary: &mut Primary,
+        info: &PartitionInfo,
+        lease_epoch: u64,
+    ) {
         {
             let mut follow = copy.follow.lock().expect("follow lock");
             if follow.lineage != info.lineage {
@@ -615,8 +901,12 @@ impl<T: Transport> Inner<T> {
             }
             follow.primary = None;
         }
+        // Versions keep counting within the epoch: a new tenure never reuses one.
         *primary = Primary {
             tenure: self.tenures.fetch_add(1, Ordering::Relaxed) + 1,
+            lease_epoch,
+            version_epoch: primary.version_epoch,
+            version_seq: primary.version_seq,
             ..Primary::default()
         };
         tracing::debug!(partition = ?info, "primary tenure starts");
@@ -632,7 +922,7 @@ impl<T: Transport> Inner<T> {
         primary: &mut Primary,
         backup: ProcessId,
     ) -> bool {
-        let Some(position) = info.position(&backup) else {
+        let Some(position) = info.slot(&backup) else {
             return false;
         };
         let Some(addr) = self.addr_of(&backup) else {
@@ -692,8 +982,7 @@ impl<T: Transport> Inner<T> {
         let timeout = self.backup_timeout(view);
         let mut sends = Vec::new();
         for backup in primary.following.clone() {
-            let (Some(position), Some(addr)) = (info.position(&backup), self.addr_of(&backup))
-            else {
+            let (Some(position), Some(addr)) = (info.slot(&backup), self.addr_of(&backup)) else {
                 primary.following.remove(&backup);
                 continue;
             };
@@ -738,7 +1027,7 @@ impl<T: Transport> Inner<T> {
             // The backups that did apply the change hold something this copy doesn't:
             // they get the whole copy again before the next write.
             primary.following.clear();
-            copy.serving.store(0, Ordering::Release);
+            copy.stop_serving();
             return Err(response);
         }
         let now = self.clock.now();
@@ -862,6 +1151,7 @@ impl<T: Transport> Inner<T> {
             LeaderRequest::Table(ops) => CacheOp::Table(ops),
             LeaderRequest::Create { name, spec } => CacheOp::Create { name, spec },
             LeaderRequest::Delete { name } => CacheOp::Delete { name },
+            LeaderRequest::Drain { process, draining } => CacheOp::Drain { process, draining },
         };
         match self.control_write(&op).await {
             Some(reply) => Response::Leader(reply),
@@ -908,22 +1198,23 @@ impl<T: Transport> Inner<T> {
         })
     }
 
-    /// Fetch the table from the control leader once, and adopt it if newer.
-    pub(crate) async fn fetch_table(&self) {
+    /// Fetch the table from the control leader once, and adopt it if newer. Whether the
+    /// leader answered.
+    pub(crate) async fn fetch_table(&self) -> bool {
         let have = self.view.borrow().generation;
         let fresh = if self.control.status().is_leader {
-            Some(self.local_table())
+            self.local_table()
         } else {
             match self.to_leader(&Request::Table { have }).await {
-                Some(Response::Table(Some(table))) => Some(*table),
-                _ => None,
+                Some(Response::Table(Some(table))) => *table,
+                Some(Response::Table(None)) => return true,
+                _ => return false,
             }
         };
-        if let Some(table) = fresh
-            && table.generation > have
-        {
-            self.adopt(table);
+        if fresh.generation > have {
+            self.adopt(fresh);
         }
+        true
     }
 
     fn adopt(&self, table: CacheTable) {
@@ -931,11 +1222,11 @@ impl<T: Transport> Inner<T> {
         let mut copies = self.copies.lock().expect("copies lock");
         for (index, info) in table.table.iter().enumerate() {
             let partition = index as u32;
-            match info.position(&self.process) {
+            match info.slot(&self.process) {
                 Some(_) => {
                     let copy = copies.entry(partition).or_default();
                     if info.primary() != Some(self.process) {
-                        copy.serving.store(0, Ordering::Release);
+                        copy.stop_serving();
                     }
                 }
                 None => {
@@ -957,6 +1248,15 @@ impl<T: Transport> Inner<T> {
                 .retain_caches(|id| table.cache_by_id(id).is_some());
         }
         drop(copies);
+        {
+            let mut near = self.near.lock().expect("near lock");
+            near.retain(|id, _| table.cache_by_id(*id).is_some());
+            for store in near.values_mut() {
+                for (index, info) in table.table.iter().enumerate() {
+                    store.on_epoch(index as u32, info.epoch);
+                }
+            }
+        }
         self.view.send_replace(table);
     }
 
@@ -1007,13 +1307,31 @@ impl<T: Transport> Inner<T> {
     }
 
     async fn maintain(&self, partition: u32, copy: &Copy, primary: &mut Primary) {
+        // A hand-off whose outcome isn't known yet: try it again, and do nothing else.
+        let fenced = copy.fenced.load(Ordering::Acquire);
+        if fenced != 0 {
+            let view = self.view();
+            if let Some(info) = view.table.get(partition as usize)
+                && info.epoch <= fenced
+            {
+                match info.joining {
+                    Some(j) if j.replaces == self.process && info.is_in_sync(&j.process) => {
+                        self.finish_move(partition, copy, info, j.process, j.replaces)
+                            .await;
+                    }
+                    _ => {
+                        self.fetch_table().await;
+                    }
+                }
+                return;
+            }
+        }
         let Ok((view, info)) = self.primary_ready(partition, copy, primary).await else {
             return;
         };
-        // Bring new backups up to date, then into the in-sync set.
+        // Bring new backups and the joining copy up to date, then into the in-sync set.
         let catching_up: Vec<ProcessId> = info
-            .copies
-            .iter()
+            .holders()
             .filter(|p| !info.is_in_sync(p))
             .copied()
             .collect();
@@ -1029,14 +1347,39 @@ impl<T: Transport> Inner<T> {
                 expected: info.epoch,
                 process: backup,
             };
-            if let Some(CacheReply::Table(results)) =
-                self.leader_request(LeaderRequest::Table(vec![op])).await
-                && results.first().is_some_and(Option::is_some)
-            {
-                tracing::info!(partition, %backup.addr, "backup joined the in-sync set");
+            let reply = self.leader_request(LeaderRequest::Table(vec![op])).await;
+            let epoch = match reply {
+                Some(CacheReply::Table(ref results)) => results.first().copied().flatten(),
+                _ => None,
+            };
+            let fresh = self.fetch_table().await;
+            let seen = self
+                .view()
+                .table
+                .get(partition as usize)
+                .map_or(0, |p| p.epoch);
+            match epoch {
+                Some(epoch) => {
+                    tracing::info!(partition, %backup.addr, "backup joined the in-sync set");
+                    // Writes must count it as in sync from now on: not before this node's
+                    // table says so.
+                    if !fresh || seen < epoch {
+                        copy.stop_serving();
+                    }
+                }
+                // Unknown outcome: the backup may be in sync, unknown to this node.
+                None if reply.is_none() => copy.stop_serving(),
+                None => {}
             }
-            self.fetch_table().await;
             // One change per round: the epoch just moved.
+            return;
+        }
+        // A joining copy in sync: swap it in for the copy it replaces.
+        if let Some(j) = info.joining
+            && info.is_in_sync(&j.process)
+        {
+            self.finish_move(partition, copy, &info, j.process, j.replaces)
+                .await;
             return;
         }
         // Expire entries.
@@ -1053,6 +1396,40 @@ impl<T: Transport> Inner<T> {
                     .await;
             }
         }
+    }
+
+    /// Swap `joining` in for `replaces`. If this primary hands its own copy off, it stops
+    /// serving the partition at this epoch first, so it never serves alongside the new one.
+    async fn finish_move(
+        &self,
+        partition: u32,
+        copy: &Copy,
+        info: &PartitionInfo,
+        joining: ProcessId,
+        replaces: ProcessId,
+    ) {
+        if replaces == self.process {
+            copy.fenced.store(info.epoch, Ordering::Release);
+            copy.stop_serving();
+        }
+        let copies: Vec<ProcessId> = info
+            .copies
+            .iter()
+            .map(|p| if *p == replaces { joining } else { *p })
+            .collect();
+        let op = TableOp::Assign {
+            partition,
+            expected: info.epoch,
+            copies,
+            reset: false,
+        };
+        let reply = self.leader_request(LeaderRequest::Table(vec![op])).await;
+        if let Some(CacheReply::Table(results)) = &reply
+            && results.first().is_some_and(Option::is_some)
+        {
+            tracing::info!(partition, from = %replaces.addr, to = %joining.addr, "copy moved");
+        }
+        self.fetch_table().await;
     }
 
     // ---- The control leader's duties ----
@@ -1088,7 +1465,7 @@ impl<T: Transport> Inner<T> {
         let held: BTreeSet<ProcessId> = table
             .table
             .iter()
-            .flat_map(|p| p.copies.iter().copied())
+            .flat_map(|p| p.holders().copied())
             .collect();
         for process in table.budgets.keys() {
             if !live.contains(process) && !held.contains(process) {
@@ -1126,15 +1503,30 @@ impl<T: Transport> Inner<T> {
             .budgets
             .keys()
             .filter(|p| usable.contains(p))
-            .map(|p| Candidate {
-                process: *p,
-                zone: spread_by.as_deref().and_then(|tag| self.tag_of(p, tag)),
+            .map(|p| {
+                // A node whose zone isn't known yet takes no copies: it could share one.
+                let zone = spread_by.as_deref().map(|tag| self.tag_of(p, tag));
+                Candidate {
+                    process: *p,
+                    zone: zone.clone().flatten().flatten(),
+                    accepts: !table.draining.contains(p) && zone.is_none_or(|z| z.is_some()),
+                }
             })
             .collect();
         let ops = placement::plan(&table, &candidates, &dead);
         if !ops.is_empty() {
             tracing::info!(changes = ops.len(), ?dead, "cache placement changes");
             self.control_write(&CacheOp::Table(ops)).await;
+            return;
+        }
+        // Moves only while every node holding a copy is well.
+        if held.iter().any(|p| !usable.contains(p)) {
+            return;
+        }
+        let moves = placement::rebalance(&table, &candidates, self.settings.max_moves);
+        if !moves.is_empty() {
+            tracing::info!(moves = moves.len(), "moving cache partitions");
+            self.control_write(&CacheOp::Table(moves)).await;
         }
     }
 }

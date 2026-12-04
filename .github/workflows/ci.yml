@@ -69,6 +69,9 @@ jobs:
       # M3 exit: the leader-job example runs on the core alone (default features).
       - run: cargo run -p quorumfs --example leader-job --locked
         timeout-minutes: 10
+      # M5 exit: the session-cache example runs with the cache feature.
+      - run: cargo run -p quorumfs --example session-cache --features cache --locked
+        timeout-minutes: 10
 
   docs:
     name: rustdoc

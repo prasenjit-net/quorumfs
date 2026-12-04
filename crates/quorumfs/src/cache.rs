@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use quorumfs_cache::{CacheError, CacheHandle, CacheSpec};
+use quorumfs_cache::{CacheError, CacheHandle, CacheSpec, NearSpec};
 use quorumfs_transport::QuicTransport;
 
 pub use quorumfs_cache::{CacheEntry, CacheRead, CacheVersion};
@@ -13,6 +13,34 @@ pub use quorumfs_cache::{CacheEntry, CacheRead, CacheVersion};
 use crate::Error;
 use crate::lease::AbortOnDrop;
 use crate::runtime::RuntimeHost;
+
+/// A near cache: a local copy of recently read entries on every node, so repeat reads skip
+/// the network. For [`CacheConfig::near_cache`].
+///
+/// [`Cache::get`] reads it; a miss reads the partition's primary and keeps the result.
+/// Primaries send invalidations to the nodes that read a partition, best-effort, and every
+/// entry also expires `max_staleness` after it was read, so a near read is never older than
+/// that. A node's own writes update its near cache before they return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearCache {
+    spec: NearSpec,
+}
+
+impl NearCache {
+    /// A near cache of at most `max_bytes` of keys plus values on each node, which reserves
+    /// that much of every node's `cache_memory`. `max_staleness` defaults to 1 s.
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            spec: NearSpec::new(max_bytes),
+        }
+    }
+
+    /// The longest an entry is served after it was read from the primary.
+    pub fn max_staleness(mut self, staleness: Duration) -> Self {
+        self.spec.max_staleness_ms = u64::try_from(staleness.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+}
 
 /// A cache's settings, fixed when it is created. Every node that opens the cache with
 /// [`Cluster::cache`](crate::Cluster::cache) must pass the same ones.
@@ -59,6 +87,12 @@ impl CacheConfig {
     /// spreading off. Default `zone`.
     pub fn spread_by(mut self, tag: Option<String>) -> Self {
         self.spec.spread_by = tag;
+        self
+    }
+
+    /// A near cache on every node. Default: none.
+    pub fn near_cache(mut self, near: NearCache) -> Self {
+        self.spec.near = Some(near.spec);
         self
     }
 
@@ -131,13 +165,14 @@ impl Cache {
             .map_err(|e| Error::Io(std::io::Error::other(e)))??)
     }
 
-    /// Read `key` with the cache's default read mode.
+    /// Read `key`: from the near cache if the cache has one, else with the cache's default
+    /// read mode.
     pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<CacheEntry>, Error> {
-        let mode = self.inner.spec().default_read;
-        self.get_with(key, mode).await
+        let key = key.as_ref().to_vec();
+        self.run(move |c| async move { c.get(&key).await }).await
     }
 
-    /// Read `key` with `mode`.
+    /// Read `key` with `mode`, bypassing the near cache.
     pub async fn get_with(
         &self,
         key: impl AsRef<[u8]>,

@@ -15,10 +15,11 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! Status: milestone M4. The core is complete (membership, the control group, node
-//! leases, and leases with fencing tokens), and so is the partitioned cache, enabled with
-//! `.with(Extension::Cache)` and the `cache` feature. The near cache, rebalancing on join
-//! and the other extensions come in later milestones (see `DESIGN.md` in the repository).
+//! Status: milestone M5. The core is complete (membership, the control group, node
+//! leases, and leases with fencing tokens), and so is the cache, enabled with
+//! `.with(Extension::Cache)` and the `cache` feature: partitions, replication, failover,
+//! rebalancing, hand-off on `leave()`, and near caches. The store extensions come in later
+//! milestones (see `DESIGN.md` in the repository).
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -55,7 +56,7 @@ mod lease;
 mod runtime;
 
 #[cfg(feature = "cache")]
-pub use cache::{Cache, CacheConfig, CacheEntry, CacheRead, CacheVersion};
+pub use cache::{Cache, CacheConfig, CacheEntry, CacheRead, CacheVersion, NearCache};
 pub use cluster::{
     Cluster, ClusterBuilder, DEFAULT_LEASE_TTL, Health, LeaveOptions, MAX_LEASE_NAME,
 };

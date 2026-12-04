@@ -12,6 +12,10 @@ use crate::state::{CacheReply, CacheTable, TableOp};
 /// The transport service cache traffic uses.
 pub const CACHE_SERVICE: ServiceId = ServiceId(3);
 
+/// The transport service near-cache invalidations use, apart from the rest so they can be
+/// shed first.
+pub const NEAR_SERVICE: ServiceId = ServiceId(4);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Request {
     /// A write, sent to the partition's primary.
@@ -52,6 +56,22 @@ pub(crate) enum Request {
     Table { have: u64 },
     /// A change for the control leader to write.
     Leader(LeaderRequest),
+    /// A primary read for `reader`'s near cache, which subscribes it to the partition's
+    /// invalidations for `subscribe_ms`.
+    NearRead {
+        cache: u64,
+        partition: u32,
+        key: Vec<u8>,
+        reader: ProcessId,
+        subscribe_ms: u64,
+    },
+    /// Keys a primary changed, for the near caches subscribed to the partition. Sent on
+    /// [`NEAR_SERVICE`].
+    Invalidate {
+        partition: u32,
+        epoch: u64,
+        keys: Vec<(u64, Vec<u8>)>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +80,7 @@ pub(crate) enum LeaderRequest {
     Table(Vec<TableOp>),
     Create { name: String, spec: CacheSpec },
     Delete { name: String },
+    Drain { process: ProcessId, draining: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,6 +103,11 @@ pub(crate) enum Response {
     /// Not the control leader; ask `leader`, if known.
     NotLeader {
         leader: Option<std::net::SocketAddr>,
+    },
+    /// A near read's result, and the partition epoch it was read at.
+    NearValue {
+        found: Option<(Vec<u8>, CacheVersion)>,
+        epoch: u64,
     },
 }
 

@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 10 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 11 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -753,7 +753,8 @@ Keys follow the KV rules: 1 to 1,024 arbitrary bytes, otherwise `InvalidKey`.
 - **Retries apply once:** the session table of recent results per client is part of the partition's replicated state, so a resent `put_if` or `delete` takes effect once, even across a failover.
 - **Versions:** a `CacheVersion` is `(partition epoch, sequence)`, compared lexicographically, and the sequence restarts with each new epoch. A key's versions therefore only grow, across failovers too. `put_if(key, None, value)` creates only if absent.
 - **Slow backups:** if a backup doesn't acknowledge within `backup_timeout`, the primary proposes `ShrinkInSync { partition, epoch, process }` and waits for it to commit before acknowledging writes without that backup. Only in-sync copies can be promoted, so dropping a backup can never lose an acknowledged write. A backup that catches up rejoins with `ExpandInSync`.
-- **Reads:** `CacheRead::Primary` reads the primary, which returns only acknowledged writes; within the timing assumptions it never returns a value older than a completed write. `CacheRead::Nearest` reads the closest copy (same zone first), which may be stale. While a partition's primary is unreachable, primary reads fall back to an in-sync backup.
+- **Reads:** `CacheRead::Primary` reads the primary, and is linearizable per key within the timing assumptions. While a partition's primary is unreachable, primary reads wait for failover: a backup may hold a write the primary never applied, or, once dropped from the in-sync set, miss one, so reading it could go back in time. `CacheRead::Nearest` reads the closest in-sync copy (this node's own first), which may be stale, and stays available meanwhile.
+- **Primary tenures:** a primary serves a partition only within a tenure, started on a table freshly fetched from the control leader and tied to the epoch of its node lease. Any lapse of the node lease, even one renewed later, ends the tenure, so a primary that was paused past failover serves nothing until it has learned the new table.
 - **TTL and eviction:** the primary decides both, and streams expiries and evictions to backups like deletes. TTLs travel as remaining durations, so no wall clock is involved. Each copy of a partition holds at most its share of the cache's `max_bytes` (`max_bytes / cache_partitions`), and the primary evicts approximately least-recently-used entries to stay under it. A full cache evicts; it never fails a write with `QuotaExceeded`.
 
 ![Cache write path through the primary and in-sync backups, near-cache invalidation, and failover when a primary's node lease expires](docs/diagrams/11-cache-write-and-failover.svg)
@@ -763,7 +764,7 @@ Keys follow the KV rules: 1 to 1,024 arbitrary bytes, otherwise `InvalidKey`.
 A cache created with `near_cache(NearCache::new(max_bytes).max_staleness(d))` keeps a local copy of recently read entries on every node, so repeat reads skip the network. Whether a cache has a near cache, and its size and staleness, are fixed when the cache is created.
 
 - **Filling:** a `get` that misses the near cache reads the primary and keeps the result locally.
-- **Invalidation:** a node subscribes to the primaries of the partitions it holds near entries for. Each primary sends key invalidations after it acknowledges writes and deletes, and after expiries and evictions. A node drops all near entries of a partition when the partition's epoch changes or its subscription breaks.
+- **Invalidation:** a near read subscribes the node to the partition's primary for `max_staleness`. Each primary sends key invalidations, on their own transport service, after it acknowledges writes and deletes, and after expiries and evictions. A node drops all near entries of a partition when the partition's epoch changes, and drops a read's result if an invalidation for the partition arrived while the read was in flight.
 - **Bounded staleness:** invalidations are best-effort, so every near entry also expires `max_staleness` after it was read from the primary. A near read is never older than that.
 - **Own writes:** a node's own write or delete updates or drops its near entry before the call returns, so a node always reads its own writes.
 - **Bypass:** `get_with(key, CacheRead::Primary)` skips the near cache.
@@ -773,11 +774,11 @@ A cache created with `near_cache(NearCache::new(max_bytes).max_staleness(d))` ke
 
 The control leader runs these. Every table change is a control-group entry whose precondition is the partition's expected epoch, so a deposed leader's stale change can't apply.
 
-- **Primary lost:** when the primary's process restarts (`Rename` with a new incarnation), or the control leader judges its node lease expired and then waits `node_lease_ttl × max_clock_drift` more, the leader promotes an in-sync backup, bumps the epoch and commits the new table. By then the old primary has stopped serving, because its node lease has lapsed. The leader prefers the backup with the highest version, which may also hold writes that were never acknowledged. Writes to the partition wait, up to their deadline, until the promotion. Primary reads fall back to backups meanwhile.
+- **Primary lost:** when the primary's process restarts (`Rename` with a new incarnation), or the control leader judges its node lease expired and then waits `node_lease_ttl × max_clock_drift` more, the leader promotes an in-sync backup, bumps the epoch and commits the new table. By then the old primary has stopped serving, because its node lease has lapsed. The leader prefers the backup with the highest version, which may also hold writes that were never acknowledged. Writes and primary reads to the partition wait, up to their deadline, until the promotion; `Nearest` reads are served from backups meanwhile.
 - **Backup lost:** the primary drops it from the in-sync set, as for a slow backup. The control leader then assigns a new backup, which copies the partition from the primary, follows its live writes, and joins the in-sync set.
 - **No copy left:** with `replicas = 1`, or when no in-sync backup survives, the control leader assigns a new, empty primary. The partition's entries are lost, in every cache.
-- **Node joins:** the control leader moves partitions to it a few at a time until placement is even. A moving partition gets the new node as an extra copy, which copies the partition, follows its live writes, joins the in-sync set, and then replaces the old copy with one table change.
-- **`leave()`:** the node hands each of its partition copies off the same way before it exits, so no partition runs a copy short.
+- **Node joins:** the control leader moves partitions to it, up to `max_moves` (16) at a time, until copies per node differ by at most one, never putting two copies in one zone where there weren't before. A moving partition gets the new node as its joining copy (`Join`), which holds the position of the copy it replaces: it copies the partition from the primary, follows its live writes, and joins the in-sync set. The primary then swaps it in with one table change. When the primary hands off its own copy, it stops serving the partition at that epoch first, for good, so the old and new primaries never serve at once.
+- **`leave()`:** the node is marked draining (`Drain`), takes no new copies, and hands each of its copies off the same way before it leaves, so no partition runs a copy short. If no copy moves for 10 s, or every other node already holds a copy of each of its partitions, `leave()` fails with `NoReplacementTarget`, unless `shrink` lets it go anyway.
 - **Control-group recovery:** every node reports the partitions it holds with their epochs and versions, and the new control leader rebuilds the table from the highest epoch per partition before it makes any other change.
 
 ### Cache config and failure semantics
@@ -807,7 +808,7 @@ The control leader runs these. Every table change is a control-group entry whose
 | Event | Outcome |
 | --- | --- |
 | A backup dies | Writes to its partitions pause for up to `backup_timeout`, then continue on the remaining copies. A new backup is filled from the primary. |
-| A primary dies | Writes to its partitions wait until its node lease expires (about `node_lease_ttl`), then an in-sync backup is promoted. Reads are served from backups meanwhile. A restart fails over at once. |
+| A primary dies | Writes to its partitions wait until its node lease expires (about `node_lease_ttl`), then an in-sync backup is promoted. `Nearest` reads are served from backups meanwhile; primary reads wait. A restart fails over at once. |
 | Every copy of a partition dies | That partition's entries are lost, in every cache. A new, empty primary is assigned. |
 | A node leaves with `leave()` | Its partition copies are handed off first; nothing is lost. |
 | A network partition | Primaries on the side without the control group lose their node leases and stop serving; the side with it promotes backups. |
@@ -1013,10 +1014,9 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M5 — Cache complete**
 
-- [ ] Rebalancing when nodes join; partition hand-off in `leave()`.
-- [ ] Rebuilding the partition table from nodes' reports after control-group recovery (moved from M4).
-- [ ] Near cache: invalidation subscriptions, `max_staleness`, own-write handling.
-- [ ] The `session-cache` example.
+- [x] Rebalancing when nodes join; partition hand-off in `leave()`.
+- [x] Near cache: invalidation subscriptions, `max_staleness`, own-write handling.
+- [x] The `session-cache` example.
 
 * Exit:
   - Adding nodes moves partitions until placement is even, with writes continuing and none lost.
@@ -1197,6 +1197,16 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 11: M5 cache complete**
+
+- **Moves:** a partition's table entry gains a joining copy, added by `Join` and swapped in by the primary with `Assign`. A primary handing off its own copy fences itself at the current epoch first. Draining nodes are listed in the table (`Drain`).
+- **Primary reads:** no longer fall back to backups while the primary is unreachable, so they are linearizable; `Nearest` reads stay available. Primary tenures start on a table fetched from the control leader and end at any lapse of the node lease (`Control::node_lease_epoch`).
+- **Versions:** a primary's sequence numbers carry across its tenures within one epoch.
+- **Near cache:** invalidations use their own transport service (4) and are best-effort; subscriptions last `max_staleness`; an invalidation arriving while a read is in flight keeps the read's result out. `get` uses the near cache; `get_with` bypasses it.
+- **Leaving:** a drain that stalls fails `leave()` with `NoReplacementTarget` instead of waiting out `leave_timeout`.
+- **Zones:** a node whose metadata (and so its zone) hasn't reached the control leader yet takes no new copies. Rebalancing also moves a copy that shares a zone with another copy of its partition, whenever a node in a free zone can take it.
+- **Moved:** rebuilding the partition table after control-group recovery stays with `force_recover_control` in M10, which doesn't exist yet.
 
 **Revision 10: M4 cache partitions and replication**
 

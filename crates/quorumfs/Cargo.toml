@@ -39,3 +39,7 @@ all-features = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "session-cache"
+required-features = ["cache"]

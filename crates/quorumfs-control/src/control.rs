@@ -475,6 +475,17 @@ impl<T: Transport> Control<T> {
         self.inner.node_lease_valid()
     }
 
+    /// The node lease's epoch while the lease is valid, else `None`. The epoch changes
+    /// whenever the lease lapses, even if it is renewed later, so work started under one
+    /// epoch can stop for good at a lapse.
+    pub fn node_lease_epoch(&self) -> Option<u64> {
+        let lease = *self.inner.lease.borrow();
+        lease
+            .until
+            .is_some_and(|until| self.inner.clock.now() < until)
+            .then_some(lease.epoch)
+    }
+
     /// Take lease `name` for this process, waiting as long as another process holds it.
     ///
     /// The control leader grants it once it is free, or once its holder hasn't renewed it

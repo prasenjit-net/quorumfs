@@ -438,9 +438,9 @@ impl Health {
 /// How [`Cluster::leave_with`] hands off this node's duties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeaveOptions {
-    /// Leave even if no node can take over: the control group (and later, namespaces and
-    /// cache partitions) runs one copy short until a node returns, and one more failure
-    /// can stall it.
+    /// Leave even if no node can take over: the control group and cache partitions (and
+    /// later, namespaces) run one copy short until a node returns, and one more failure
+    /// can stall them.
     pub shrink: bool,
 }
 
@@ -633,9 +633,10 @@ impl Cluster {
             .map_err(|e| Error::Io(std::io::Error::other(e)))
     }
 
-    /// Leave the cluster. If this node is a control voter, another node takes its place
-    /// first (a leader hands its leadership over before that); then the node lease ends,
-    /// and the node tells a few peers it is leaving and stops gossiping.
+    /// Leave the cluster. With the cache, this node's partition copies move to other nodes
+    /// first. If this node is a control voter, another node takes its place next (a leader
+    /// hands its leadership over before that); then the node lease ends, and the node tells
+    /// a few peers it is leaving and stops gossiping.
     ///
     /// Fails with [`Error::NoReplacementTarget`] if no node takes over within the
     /// builder's `leave_timeout`; the node is still running then. See
@@ -653,8 +654,24 @@ impl Cluster {
             .host
             .handle
             .spawn(async move {
+                #[cfg(feature = "cache")]
+                if let Some(cache) = &inner.cache {
+                    match cache.drain(timeout).await {
+                        Ok(()) => {}
+                        // Leave anyway: its partitions fail over once it is gone.
+                        Err(_) if options.shrink => {}
+                        Err(quorumfs_cache::CacheError::Timeout) => {
+                            return Err(Error::NoReplacementTarget);
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 inner.control.leave(options.shrink, timeout).await?;
                 inner.membership.leave().await?;
+                #[cfg(feature = "cache")]
+                if let Some(cache) = &inner.cache {
+                    cache.abort();
+                }
                 Ok::<_, Error>(())
             })
             .await

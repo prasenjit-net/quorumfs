@@ -7,18 +7,20 @@ mod client;
 mod config;
 mod data;
 mod hash;
+mod near;
 mod node;
 mod placement;
 mod state;
 mod wire;
 
 pub use client::{CacheEntry, CacheHandle};
-pub use node::{CacheNode, CacheNodeSettings};
-pub use wire::CACHE_SERVICE;
+pub use node::{CacheNode, CacheNodeSettings, DRAIN_STALL};
+pub use wire::{CACHE_SERVICE, NEAR_SERVICE};
 
-pub use config::{CacheError, CacheRead, CacheSpec, CacheVersion, MAX_KEY};
+pub use config::{CacheError, CacheRead, CacheSpec, CacheVersion, MAX_KEY, NearSpec};
 pub use data::{WriteOp, WriteResult};
 pub use hash::{PARTITION_SEED, partition_of};
 pub use state::{
-    CacheOp, CacheRecord, CacheReply, CacheState, CacheTable, PartitionInfo, Refusal, TableOp,
+    CacheOp, CacheRecord, CacheReply, CacheState, CacheTable, Joining, PartitionInfo, Refusal,
+    TableOp,
 };

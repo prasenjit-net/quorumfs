@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use quorumfs::{
     CacheConfig, CacheRead, Cluster, ClusterBuilder, Discovery, Error, Extension, LeaveOptions,
+    NearCache,
 };
 use quorumfs_testkit::TestCa;
 
@@ -85,6 +86,25 @@ async fn two_nodes_share_a_replicated_cache() {
         Err(Error::NotFound)
     ));
     assert!(matches!(on_a.get("user/2").await, Err(Error::NotFound)));
+
+    // A near cache: repeat reads are local, and a node reads its own writes at once.
+    let near = CacheConfig::new(1 << 20)
+        .near_cache(NearCache::new(1 << 20).max_staleness(Duration::from_millis(500)));
+    let near_a = a.cache("near", near.clone()).await.unwrap();
+    let near_b = b.cache("near", near).await.unwrap();
+    let v = near_a.put("k", "1").await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(near_b.get("k").await.unwrap().map(|e| e.version), Some(v));
+    }
+    let mine = near_b.put("k", "2").await.unwrap();
+    let got = near_b.get("k").await.unwrap().unwrap();
+    assert_eq!((&got.value[..], got.version), (&b"2"[..], mine));
+    // Invalidated on a soon after, and never older than max_staleness in any case.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        near_a.get("k").await.unwrap().map(|e| e.version),
+        Some(mine)
+    );
 
     b.leave_with(LeaveOptions { shrink: true }).await.unwrap();
     a.leave_with(LeaveOptions { shrink: true }).await.unwrap();

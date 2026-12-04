@@ -9,8 +9,8 @@ pub const MAX_KEY: usize = 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CacheRead {
-    /// The partition's primary: never older than a completed write. While the primary is
-    /// unreachable, an in-sync backup answers instead.
+    /// The partition's primary: linearizable per key. While the primary is unreachable, the
+    /// read waits for failover.
     #[default]
     Primary,
     /// The closest copy, this node's own first: may be stale.
@@ -26,6 +26,30 @@ pub struct CacheVersion {
     pub epoch: u64,
     /// The write's place within the epoch, from 1.
     pub seq: u64,
+}
+
+/// A near cache: a local copy of recently read entries on every node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearSpec {
+    /// Cap on keys plus values held on each node.
+    pub max_bytes: u64,
+    /// How long after it was read from the primary an entry may be served, in milliseconds.
+    pub max_staleness_ms: u64,
+}
+
+impl NearSpec {
+    /// A near cache of `max_bytes` per node, with a `max_staleness` of 1 s.
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            max_staleness_ms: 1000,
+        }
+    }
+
+    /// The staleness bound.
+    pub fn max_staleness(&self) -> Duration {
+        Duration::from_millis(self.max_staleness_ms)
+    }
 }
 
 /// A cache's settings, fixed when it is created. Every node opening the cache must ask for
@@ -47,6 +71,8 @@ pub struct CacheSpec {
     /// How long a primary waits for a backup before removing it from the in-sync set, in
     /// milliseconds.
     pub backup_timeout_ms: u64,
+    /// A near cache on every node, if any.
+    pub near: Option<NearSpec>,
 }
 
 impl CacheSpec {
@@ -60,6 +86,7 @@ impl CacheSpec {
             default_read: CacheRead::Primary,
             spread_by: Some("zone".into()),
             backup_timeout_ms: 1000,
+            near: None,
         }
     }
 
@@ -89,6 +116,14 @@ impl CacheSpec {
         }
         if self.default_ttl_ms == Some(0) {
             return Err("default_ttl must be above zero".into());
+        }
+        if let Some(near) = &self.near {
+            if near.max_bytes == 0 {
+                return Err("a near cache's max_bytes must be above zero".into());
+            }
+            if near.max_staleness_ms == 0 {
+                return Err("a near cache's max_staleness must be above zero".into());
+            }
         }
         Ok(())
     }

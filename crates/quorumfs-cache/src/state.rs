@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CacheSpec;
 
-const SNAPSHOT_FORMAT: u16 = 1;
+const SNAPSHOT_FORMAT: u16 = 2;
 
 /// A cache, as created.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +37,18 @@ pub struct PartitionInfo {
     /// assignment, or the last time every in-sync copy was lost. A copy whose data comes
     /// from an older lineage starts empty.
     pub lineage: u64,
+    /// A copy on its way in, to take another's place once it is in sync.
+    pub joining: Option<Joining>,
+}
+
+/// A copy moving onto a node: it catches up from the primary, joins the in-sync set, and
+/// then the primary swaps it in for `replaces`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Joining {
+    /// The node taking the copy.
+    pub process: ProcessId,
+    /// The copy it replaces, which holds the same position until then.
+    pub replaces: ProcessId,
 }
 
 impl PartitionInfo {
@@ -54,6 +66,23 @@ impl PartitionInfo {
     pub fn is_in_sync(&self, process: &ProcessId) -> bool {
         self.in_sync.contains(process)
     }
+
+    /// The position whose data `process` holds: its place in `copies`, or for the joining
+    /// copy, the place of the copy it replaces.
+    pub fn slot(&self, process: &ProcessId) -> Option<usize> {
+        self.position(process).or_else(|| {
+            self.joining
+                .filter(|j| j.process == *process)
+                .and_then(|j| self.position(&j.replaces))
+        })
+    }
+
+    /// Every node holding a copy: `copies`, then the joining one.
+    pub fn holders(&self) -> impl Iterator<Item = &ProcessId> {
+        self.copies
+            .iter()
+            .chain(self.joining.as_ref().map(|j| &j.process))
+    }
 }
 
 /// The cache's whole replicated state. Nodes that aren't control voters fetch a copy from
@@ -70,6 +99,8 @@ pub struct CacheTable {
     pub caches: BTreeMap<String, CacheRecord>,
     /// One entry per partition, once set up.
     pub table: Vec<PartitionInfo>,
+    /// Nodes leaving: they take no new copies, and lose the ones they hold to other nodes.
+    pub draining: BTreeSet<ProcessId>,
 }
 
 impl CacheTable {
@@ -99,13 +130,30 @@ impl CacheTable {
             .sum()
     }
 
-    /// Bytes reserved on `process` by its copies in the table.
-    pub fn reserved(&self, process: &ProcessId) -> u64 {
-        self.table
-            .iter()
-            .filter_map(|p| p.position(process))
-            .map(|pos| self.position_bytes(pos))
+    /// Bytes every node with a budget reserves for near caches.
+    pub fn near_bytes(&self) -> u64 {
+        self.caches
+            .values()
+            .filter_map(|r| r.spec.near.as_ref())
+            .map(|n| n.max_bytes)
             .sum()
+    }
+
+    /// Bytes reserved on `process`: its near caches, and its copies in the table, joining
+    /// ones included.
+    pub fn reserved(&self, process: &ProcessId) -> u64 {
+        let copies: u64 = self
+            .table
+            .iter()
+            .filter_map(|p| p.slot(process))
+            .map(|pos| self.position_bytes(pos))
+            .sum();
+        let near = if self.budgets.contains_key(process) {
+            self.near_bytes()
+        } else {
+            0
+        };
+        copies + near
     }
 
     /// Whether a copy moving from `old` to `new` in `copies` holds everything its new
@@ -161,6 +209,13 @@ pub enum CacheOp {
     },
     /// Partition table changes, each applied on its own.
     Table(Vec<TableOp>),
+    /// Start or stop moving every copy off `process`, before it leaves.
+    Drain {
+        /// The process.
+        process: ProcessId,
+        /// Start (`true`) or stop.
+        draining: bool,
+    },
 }
 
 /// One change to one partition. Each names the epoch it was planned against, and applies
@@ -189,7 +244,7 @@ pub enum TableOp {
         /// The backup.
         process: ProcessId,
     },
-    /// Add a caught-up backup to the in-sync set.
+    /// Add a caught-up backup, or the joining copy, to the in-sync set.
     Expand {
         /// The partition.
         partition: u32,
@@ -197,6 +252,17 @@ pub enum TableOp {
         expected: u64,
         /// The backup.
         process: ProcessId,
+    },
+    /// Start moving the copy on `replaces` to `process`.
+    Join {
+        /// The partition.
+        partition: u32,
+        /// The epoch the change was planned against.
+        expected: u64,
+        /// The node taking the copy.
+        process: ProcessId,
+        /// The copy it will replace.
+        replaces: ProcessId,
     },
 }
 
@@ -206,7 +272,8 @@ impl TableOp {
         match self {
             TableOp::Assign { partition, .. }
             | TableOp::Shrink { partition, .. }
-            | TableOp::Expand { partition, .. } => *partition,
+            | TableOp::Expand { partition, .. }
+            | TableOp::Join { partition, .. } => *partition,
         }
     }
 }
@@ -300,7 +367,8 @@ impl CacheState {
         // Spread evenly, each node holds up to ⌈partitions / nodes⌉ copies at each of the
         // cache's positions.
         let per_position = u64::from(s.partitions).div_ceil(nodes);
-        let adds = per_position * replicas * spec.share(s.partitions);
+        let near = spec.near.as_ref().map_or(0, |n| n.max_bytes);
+        let adds = per_position * replicas * spec.share(s.partitions) + near;
         let fits = s
             .budgets
             .iter()
@@ -343,7 +411,7 @@ impl CacheState {
                         .enumerate()
                         .filter(|(new, c)| {
                             info.is_in_sync(c)
-                                && info.position(c).is_some_and(|old| s.covers(old, *new))
+                                && info.slot(c).is_some_and(|old| s.covers(old, *new))
                         })
                         .map(|(_, c)| *c)
                         .collect()
@@ -357,6 +425,7 @@ impl CacheState {
                     lineage: if fresh { epoch } else { info.lineage },
                     copies,
                     in_sync,
+                    joining: None,
                 }
             }
             TableOp::Shrink {
@@ -382,7 +451,7 @@ impl CacheState {
             TableOp::Expand {
                 expected, process, ..
             } => {
-                if info.epoch != expected || info.position(&process).is_none() {
+                if info.epoch != expected || info.slot(&process).is_none() {
                     return None;
                 }
                 if info.is_in_sync(&process) {
@@ -391,11 +460,31 @@ impl CacheState {
                 PartitionInfo {
                     epoch,
                     in_sync: info
-                        .copies
-                        .iter()
+                        .holders()
                         .filter(|p| info.is_in_sync(p) || **p == process)
                         .copied()
                         .collect(),
+                    ..info.clone()
+                }
+            }
+            TableOp::Join {
+                expected,
+                process,
+                replaces,
+                ..
+            } => {
+                if info.epoch != expected
+                    || info.joining.is_some()
+                    || info.position(&replaces).is_none()
+                    || info.position(&process).is_some()
+                    || !s.budgets.contains_key(&process)
+                    || s.draining.contains(&process)
+                {
+                    return None;
+                }
+                PartitionInfo {
+                    epoch,
+                    joining: Some(Joining { process, replaces }),
                     ..info.clone()
                 }
             }
@@ -427,13 +516,17 @@ impl ControlExtension for CacheState {
                 CacheReply::Done
             }
             CacheOp::Forget { process } => {
-                if !self
-                    .state
-                    .table
-                    .iter()
-                    .any(|p| p.position(&process).is_some())
-                {
+                if !self.state.table.iter().any(|p| p.slot(&process).is_some()) {
                     self.state.budgets.remove(&process);
+                    self.state.draining.remove(&process);
+                }
+                CacheReply::Done
+            }
+            CacheOp::Drain { process, draining } => {
+                if draining {
+                    self.state.draining.insert(process);
+                } else {
+                    self.state.draining.remove(&process);
                 }
                 CacheReply::Done
             }
