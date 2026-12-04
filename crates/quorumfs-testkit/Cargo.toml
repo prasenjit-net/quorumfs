@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 bytes.workspace = true
+quorumfs-cache.workspace = true
 quorumfs-control.workspace = true
 quorumfs-membership.workspace = true
 quorumfs-raft.workspace = true

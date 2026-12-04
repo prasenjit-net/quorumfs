@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 9 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 10 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -742,7 +742,7 @@ Keys follow the KV rules: 1 to 1,024 arbitrary bytes, otherwise `InvalidKey`.
 - **One stream per partition:** a primary streams a partition's writes, for every cache, to the partition's backups. A backup in position `i` receives only the caches whose `replicas` is above `i`.
 - **Epochs:** every table change for a partition increments its epoch. Epochs carry `cluster_epoch` in their top bits, like tokens, so they never go backwards, including across control-group recovery.
 - **Placement:** the control leader assigns primaries and backups evenly across nodes, spreads a partition's copies across `spread_by` values (zones) when possible, and keeps every node within its cache budget.
-- **Distribution:** the control leader pushes each committed table change to every node. A request sent with a stale table reaches a node that isn't the primary, which answers `NotOwner { epoch }`; the handle refreshes its table and resends.
+- **Distribution:** every node pulls the table from the control leader every 200 ms, sending the generation it has, and at once when a request finds it stale. A request sent with a stale table reaches a node that isn't the primary, which answers `NotOwner { epoch }`; the handle refreshes its table and resends.
 
 ### Writes and reads
 
@@ -998,11 +998,11 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M4 — Cache partitions and replication**
 
-- [ ] The `Cache` control extension: cache records and lifecycle (open or create, `ConfigMismatch`, `delete_cache`), the partition table with epochs, placement with zone spread, cache memory reservations.
-- [ ] Key hashing, routing with `NotOwner` refresh, sending commands from any node.
-- [ ] Primary-to-backup streaming with in-sync sets, `ShrinkInSync` and `ExpandInSync`, versions, retries applied once.
-- [ ] Failover on restart or node-lease expiry; TTLs and approximate-LRU eviction decided by the primary.
-- [ ] Cache API: `get`, `put`, `put_with_ttl`, `put_if`, `delete`, read modes.
+- [x] The `Cache` control extension: cache records and lifecycle (open or create, `ConfigMismatch`, `delete_cache`), the partition table with epochs, placement with zone spread, cache memory reservations.
+- [x] Key hashing, routing with `NotOwner` refresh, sending commands from any node.
+- [x] Primary-to-backup streaming with in-sync sets, `ShrinkInSync` and `ExpandInSync`, versions, retries applied once.
+- [x] Failover on restart or node-lease expiry; TTLs and approximate-LRU eviction decided by the primary.
+- [x] Cache API: `get`, `put`, `put_with_ttl`, `put_if`, `delete`, read modes.
 
 * Exit:
   - 256 partitions are spread evenly, and no two copies of a partition share a zone when zones allow.
@@ -1014,6 +1014,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 **M5 — Cache complete**
 
 - [ ] Rebalancing when nodes join; partition hand-off in `leave()`.
+- [ ] Rebuilding the partition table from nodes' reports after control-group recovery (moved from M4).
 - [ ] Near cache: invalidation subscriptions, `max_staleness`, own-write handling.
 - [ ] The `session-cache` example.
 
@@ -1196,6 +1197,19 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 10: M4 cache partitions and replication**
+
+- **Builder:** extensions are enabled with `.with(Extension::Cache)`; `Extension` is re-exported from the facade. `.cache_partitions(n)` sets the partition count on the bootstrap node. A cache node's `join()` and `bootstrap()` also wait until the control group has recorded its `cache_memory`. Cache calls on a cluster without the extension fail with `NotEnabled`.
+- **Control entries:** table changes are one batched `Table` entry of per-partition operations (`Assign`, `Shrink`, `Expand`), each a compare-and-set on the partition's epoch. A new epoch is the entry's unique id (`cluster_epoch << 48 | index`). `Setup` fixes the partition count, `Budget` records a node's `cache_memory`, and `Forget` drops an exited process that holds no copies.
+- **Distribution:** nodes pull the table from the control leader instead of the leader pushing it. A node that isn't a control voter finds the leader through a hint, then gossip, following `NotLeader { leader }` answers.
+- **Capacity check:** creation is refused unless the cluster has at least `replicas` cache nodes, and unless every node can take `ceil(cache_partitions / nodes) × replicas` copy shares on top of what it already reserves. Reservations are then counted from the table, by each copy's position.
+- **Zones:** placement spreads by the `spread_by` tag of the first cache created; per-cache spreading tags would need one table per tag.
+- **Replication:** a primary serialises writes per partition. Each primary's term on a partition is a per-process tenure, and backups follow it by sequence number; a backup that misses one, or a new tenure, gets a snapshot of the copy before it follows. Each copy records the lineage (the epoch it was reset at), so a copy left over from a lost partition is emptied before it rejoins.
+- **Failed shrink:** if `ShrinkInSync` can't commit, the primary stops serving the partition and re-syncs every backup before it serves again.
+- **Sessions:** each partition keeps the last result of up to 8,192 clients.
+- **Hash:** the partition seed is `0x7175_6f72_756d_6673` (`"quorumfs"`).
+- **Not yet:** rebalancing on join, hand-off in `leave()`, control-group recovery of the table, and the near cache move with the rest of the cache to M5.
 
 **Revision 9: M3 leases and fencing**
 

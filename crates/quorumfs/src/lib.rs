@@ -15,9 +15,10 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! Status: milestone M3, the core is complete: membership, the control group, node
-//! leases, and leases with fencing tokens. The extensions come in later milestones (see
-//! `DESIGN.md` in the repository).
+//! Status: milestone M4. The core is complete (membership, the control group, node
+//! leases, and leases with fencing tokens), and so is the partitioned cache, enabled with
+//! `.with(Extension::Cache)` and the `cache` feature. The near cache, rebalancing on join
+//! and the other extensions come in later milestones (see `DESIGN.md` in the repository).
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -45,25 +46,27 @@
 //! # Ok(()) }
 //! ```
 
+#[cfg(feature = "cache")]
+mod cache;
 mod cluster;
 mod error;
 mod event;
 mod lease;
 mod runtime;
 
+#[cfg(feature = "cache")]
+pub use cache::{Cache, CacheConfig, CacheEntry, CacheRead, CacheVersion};
 pub use cluster::{
     Cluster, ClusterBuilder, DEFAULT_LEASE_TTL, Health, LeaveOptions, MAX_LEASE_NAME,
 };
 pub use error::Error;
 pub use event::{ClusterEvent, Events};
 pub use lease::{FencingToken, Lease};
-pub use quorumfs_membership::{Discovery, Member, NodeId, NodeMeta, ProcessId, Profile};
+pub use quorumfs_membership::{Discovery, Extension, Member, NodeId, NodeMeta, ProcessId, Profile};
 pub use quorumfs_transport::TlsConfig;
 pub use runtime::Runtime;
 
 // Dependencies this crate builds on; they gain real uses in later milestones.
-#[cfg(feature = "cache")]
-use quorumfs_cache as _;
 #[cfg(feature = "kv")]
 use quorumfs_kv as _;
 #[cfg(any(feature = "kv", feature = "volumes"))]

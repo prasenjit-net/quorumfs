@@ -616,6 +616,7 @@ dependencies = [
 name = "quorumfs"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "quorumfs-cache",
  "quorumfs-control",
  "quorumfs-kv",
@@ -633,7 +634,17 @@ dependencies = [
 name = "quorumfs-cache"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "postcard",
  "quorumfs-control",
+ "quorumfs-membership",
+ "quorumfs-raft",
+ "quorumfs-transport",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -705,6 +716,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "postcard",
+ "quorumfs-cache",
  "quorumfs-control",
  "quorumfs-membership",
  "quorumfs-raft",
@@ -1272,6 +1284,12 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yasna"

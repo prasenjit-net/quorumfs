@@ -15,6 +15,7 @@ quorumfs-store = { workspace = true, optional = true }
 quorumfs-kv = { workspace = true, optional = true }
 quorumfs-volume = { workspace = true, optional = true }
 quorumfs-cache = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
@@ -28,7 +29,7 @@ tokio = { workspace = true, features = ["macros", "time"] }
 default = []
 kv = ["dep:quorumfs-store", "dep:quorumfs-kv"]
 volumes = ["dep:quorumfs-store", "dep:quorumfs-volume"]
-cache = ["dep:quorumfs-cache"]
+cache = ["dep:quorumfs-cache", "dep:bytes"]
 k8s = ["quorumfs-membership/k8s"]
 mdns = ["quorumfs-membership/mdns"]
 dev-insecure = ["quorumfs-transport/dev-insecure"]

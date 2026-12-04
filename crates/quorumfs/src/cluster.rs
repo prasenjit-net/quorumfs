@@ -7,8 +7,10 @@ use std::time::Duration;
 use quorumfs_control::{Control, ControlSettings};
 
 use crate::lease::{AbortOnDrop, Lease};
+use quorumfs_control::ControlExtension;
 use quorumfs_membership::{
-    Discovery, Member, Membership, MembershipConfig, NodeId, NodeMeta, Profile, ProtoRange,
+    Discovery, Extension, Member, Membership, MembershipConfig, NodeId, NodeMeta, Profile,
+    ProtoRange,
 };
 use quorumfs_raft::GroupRouter;
 use quorumfs_transport::{
@@ -36,6 +38,11 @@ pub struct ClusterBuilder {
     node_lease_ttl: Duration,
     lease_margin: Duration,
     leave_timeout: Duration,
+    profile: Profile,
+    #[cfg(feature = "cache")]
+    cache_memory: Option<u64>,
+    #[cfg(feature = "cache")]
+    cache_partitions: u32,
 }
 
 impl fmt::Debug for ClusterBuilder {
@@ -51,6 +58,7 @@ impl fmt::Debug for ClusterBuilder {
             .field("node_lease_ttl", &self.node_lease_ttl)
             .field("lease_margin", &self.lease_margin)
             .field("leave_timeout", &self.leave_timeout)
+            .field("profile", &self.profile)
             .finish_non_exhaustive()
     }
 }
@@ -96,7 +104,35 @@ impl ClusterBuilder {
             node_lease_ttl: Duration::from_secs(10),
             lease_margin: Duration::from_secs(2),
             leave_timeout: Duration::from_secs(300),
+            profile: Profile::CORE,
+            #[cfg(feature = "cache")]
+            cache_memory: None,
+            #[cfg(feature = "cache")]
+            cache_partitions: 256,
         }
+    }
+
+    /// Enable an extension. Every node of a cluster must enable the same ones: a node with
+    /// another profile can't join. The extension's cargo feature must be on too.
+    pub fn with(mut self, extension: Extension) -> Self {
+        self.profile = self.profile.with(extension);
+        self
+    }
+
+    /// Memory this node gives the cache, in bytes, shared by every cache: the most its
+    /// partition copies may reserve. Required with [`Extension::Cache`].
+    #[cfg(feature = "cache")]
+    pub fn cache_memory(mut self, bytes: u64) -> Self {
+        self.cache_memory = Some(bytes);
+        self
+    }
+
+    /// The cache's partition count, fixed by the first node of the cluster; ignored on
+    /// the others. Default 256.
+    #[cfg(feature = "cache")]
+    pub fn cache_partitions(mut self, partitions: u32) -> Self {
+        self.cache_partitions = partitions;
+        self
     }
 
     /// Name of the cluster. Required. Nodes drop gossip from other clusters, so apps that
@@ -182,7 +218,8 @@ impl ClusterBuilder {
     }
 
     /// Join an existing cluster through the seeds from [`ClusterBuilder::discovery`]. Waits
-    /// until a peer knows this node and the control group has given it a Raft id: as long
+    /// until a peer knows this node and the control group has given it a Raft id (and, with
+    /// the cache, recorded its `cache_memory`): as long
     /// as no seed answers, or no cluster has bootstrapped yet. Wrap it in a timeout if that
     /// matters.
     ///
@@ -226,7 +263,35 @@ impl ClusterBuilder {
                 "lease_margin must be shorter than node_lease_ttl".into(),
             ));
         }
-        let profile = Profile::CORE;
+        let profile = self.profile;
+        if profile.contains(Extension::Kv) || profile.contains(Extension::Volumes) {
+            return Err(Error::Config(
+                "the kv and volumes extensions aren't available yet".into(),
+            ));
+        }
+        #[cfg(not(feature = "cache"))]
+        if profile.contains(Extension::Cache) {
+            return Err(Error::Config(
+                "Extension::Cache needs quorumfs's `cache` feature".into(),
+            ));
+        }
+        #[cfg(feature = "cache")]
+        let cache_settings = if profile.contains(Extension::Cache) {
+            let budget = self
+                .cache_memory
+                .ok_or_else(|| missing("cache_memory, with Extension::Cache,"))?;
+            if self.cache_partitions == 0 {
+                return Err(Error::Config("cache_partitions must be above zero".into()));
+            }
+            Some(quorumfs_cache::CacheNodeSettings {
+                partitions: self.cache_partitions,
+                // Past a node lease's expiry, the worst clock drift (1%) of its length.
+                failover_grace: self.node_lease_ttl / 100,
+                ..quorumfs_cache::CacheNodeSettings::new(budget)
+            })
+        } else {
+            None
+        };
         let handshake = Handshake {
             cluster_id: cluster_id.clone(),
             profile: profile.bits(),
@@ -258,19 +323,57 @@ impl ClusterBuilder {
                 let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
                 let membership = Arc::new(Membership::start(socket, clock.clone(), config).await?);
 
+                #[allow(unused_mut)]
+                let mut extensions: Vec<Box<dyn ControlExtension>> = Vec::new();
+                #[cfg(feature = "cache")]
+                if cache_settings.is_some() {
+                    extensions.push(Box::new(quorumfs_cache::CacheState::new()));
+                }
+
                 let router = GroupRouter::new();
                 let raft_server = router.serve(&transport)?.abort_handle();
                 let control = Control::start(
                     membership.clone(),
                     transport.clone(),
-                    clock,
+                    clock.clone(),
                     &router,
                     control_settings,
-                    Vec::new(),
+                    extensions,
                 )
                 .await
                 .inspect_err(|_| raft_server.abort())?;
+                let control = Arc::new(control);
+                #[cfg(feature = "cache")]
+                let cache = match cache_settings {
+                    Some(settings) => {
+                        let node = quorumfs_cache::CacheNode::start(
+                            control.clone(),
+                            membership.clone(),
+                            transport.clone(),
+                            clock,
+                            settings,
+                        );
+                        match node {
+                            Ok(node) => {
+                                // Ready to hold copies once the control group knows its
+                                // memory.
+                                node.registered().await;
+                                Some(node)
+                            }
+                            Err(e) => {
+                                control.abort();
+                                raft_server.abort();
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                #[cfg(not(feature = "cache"))]
+                drop(clock);
                 Ok::<_, Error>(Inner {
+                    #[cfg(feature = "cache")]
+                    cache,
                     control,
                     raft_server,
                     membership,
@@ -360,14 +463,28 @@ struct Node {
 
 #[derive(Debug)]
 struct Inner {
-    control: Control<QuicTransport>,
+    // Stops before the control group it uses.
+    #[cfg(feature = "cache")]
+    cache: Option<quorumfs_cache::CacheNode<QuicTransport>>,
+    control: Arc<Control<QuicTransport>>,
     raft_server: AbortHandle,
     membership: Arc<Membership>,
     transport: QuicTransport,
 }
 
+#[cfg(feature = "cache")]
+impl Inner {
+    fn cache_node(&self) -> &quorumfs_cache::CacheNode<QuicTransport> {
+        self.cache.as_ref().expect("checked by Cluster::cache_node")
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
+        #[cfg(feature = "cache")]
+        if let Some(cache) = &self.cache {
+            cache.abort();
+        }
         self.control.abort();
         self.raft_server.abort();
     }
@@ -450,6 +567,70 @@ impl Cluster {
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e)))??;
         Ok(Lease::new(lease, self.inner.host.clone()))
+    }
+
+    /// Open cache `name`, creating it with `config` if it doesn't exist yet. Every node
+    /// that calls this must pass the same settings: a cache that exists with other ones
+    /// fails it with [`Error::ConfigMismatch`].
+    ///
+    /// Creating fails with [`Error::NotEnoughReplicas`] if fewer nodes run the cache than
+    /// `replicas`, and with [`Error::NotEnoughCapacity`] if their `cache_memory` can't hold
+    /// `max_bytes × replicas` on top of the caches already there. Needs
+    /// [`Extension::Cache`], else [`Error::NotEnabled`].
+    #[cfg(feature = "cache")]
+    pub async fn cache(
+        &self,
+        name: &str,
+        config: crate::CacheConfig,
+    ) -> Result<crate::Cache, Error> {
+        let node = self.cache_node()?;
+        let owned = name.to_owned();
+        let handle = self
+            .on_runtime(async move { node.cache_node().create(&owned, config.spec).await })
+            .await??;
+        Ok(crate::Cache::new(handle, self.inner.host.clone()))
+    }
+
+    /// Open cache `name`, which must exist, else [`Error::NotFound`].
+    #[cfg(feature = "cache")]
+    pub async fn open_cache(&self, name: &str) -> Result<crate::Cache, Error> {
+        let node = self.cache_node()?;
+        let owned = name.to_owned();
+        let handle = self
+            .on_runtime(async move { node.cache_node().open(&owned).await })
+            .await??;
+        Ok(crate::Cache::new(handle, self.inner.host.clone()))
+    }
+
+    /// Delete cache `name` and every entry in it, on every node. Handles on it then fail
+    /// with [`Error::NotFound`].
+    #[cfg(feature = "cache")]
+    pub async fn delete_cache(&self, name: &str) -> Result<(), Error> {
+        let node = self.cache_node()?;
+        let owned = name.to_owned();
+        Ok(self
+            .on_runtime(async move { node.cache_node().delete(&owned).await })
+            .await??)
+    }
+
+    #[cfg(feature = "cache")]
+    fn cache_node(&self) -> Result<Arc<Inner>, Error> {
+        match self.inner.inner.cache {
+            Some(_) => Ok(self.inner.inner.clone()),
+            None => Err(Error::NotEnabled),
+        }
+    }
+
+    /// Run `f` on the node's runtime; dropping the returned future cancels it.
+    #[cfg(feature = "cache")]
+    async fn on_runtime<R: Send + 'static>(
+        &self,
+        f: impl Future<Output = R> + Send + 'static,
+    ) -> Result<R, Error> {
+        let mut task = AbortOnDrop(self.inner.host.handle.spawn(f));
+        (&mut task.0)
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
     }
 
     /// Leave the cluster. If this node is a control voter, another node takes its place

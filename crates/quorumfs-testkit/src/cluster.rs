@@ -3,7 +3,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use quorumfs_control::{Control, ControlSettings};
+use quorumfs_cache::{CacheNode, CacheNodeSettings, CacheState};
+use quorumfs_control::{Control, ControlExtension, ControlSettings};
 use quorumfs_membership::{
     Discovery, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile, ProtoRange,
 };
@@ -39,6 +40,9 @@ pub struct ClusterOptions {
     pub control: Option<ControlSettings>,
     /// The node that bootstraps the control group.
     pub bootstrap: usize,
+    /// Run the cache on every node with these settings; needs `control` and a profile
+    /// with the cache.
+    pub cache: Option<CacheNodeSettings>,
 }
 
 impl Default for ClusterOptions {
@@ -51,6 +55,7 @@ impl Default for ClusterOptions {
             cluster_id: "sim".into(),
             control: None,
             bootstrap: 0,
+            cache: None,
         }
     }
 }
@@ -68,6 +73,7 @@ pub struct SimNode {
     membership: Option<Arc<Membership>>,
     collector: Option<AbortHandle>,
     control: Option<Arc<Control<SimTransport>>>,
+    cache: Option<Arc<CacheNode<SimTransport>>>,
     raft_server: Option<AbortHandle>,
     starts: u64,
 }
@@ -108,6 +114,7 @@ impl SimCluster {
                     membership: None,
                     collector: None,
                     control: None,
+                    cache: None,
                     raft_server: None,
                     starts: 0,
                 }
@@ -185,11 +192,29 @@ impl SimCluster {
                 ..template.clone()
             };
             let clock: Arc<dyn quorumfs_transport::Clock> = node.clock.clone();
-            let control =
-                Control::start(membership, transport, clock, &router, settings, Vec::new())
-                    .await
-                    .expect("control starts");
-            node.control = Some(Arc::new(control));
+            let extensions: Vec<Box<dyn ControlExtension>> = if self.options.cache.is_some() {
+                vec![Box::new(CacheState::new())]
+            } else {
+                Vec::new()
+            };
+            let control = Control::start(
+                membership.clone(),
+                transport.clone(),
+                clock.clone(),
+                &router,
+                settings,
+                extensions,
+            )
+            .await
+            .expect("control starts");
+            let control = Arc::new(control);
+            node.control = Some(control.clone());
+            if let Some(cache) = &self.options.cache {
+                let service =
+                    CacheNode::start(control, membership, transport, clock, cache.clone())
+                        .expect("cache starts");
+                node.cache = Some(Arc::new(service));
+            }
         }
     }
 
@@ -222,6 +247,11 @@ impl SimCluster {
     /// cluster. Panics if it was killed or runs no control group.
     pub fn control_handle(&self, i: usize) -> Arc<Control<SimTransport>> {
         self.nodes[i].control.clone().expect("node runs control")
+    }
+
+    /// Host `i`'s cache service. Panics if it was killed or runs no cache.
+    pub fn cache(&self, i: usize) -> &Arc<CacheNode<SimTransport>> {
+        self.nodes[i].cache.as_ref().expect("node runs the cache")
     }
 
     /// Whether host `i`'s process is paused.
@@ -269,6 +299,9 @@ impl SimCluster {
     /// Crash host `i`'s process: no leave, no goodbye.
     pub fn kill(&mut self, i: usize) {
         let node = &mut self.nodes[i];
+        if let Some(c) = node.cache.take() {
+            c.abort();
+        }
         if let Some(c) = node.control.take() {
             c.abort();
         }

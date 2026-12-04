@@ -41,6 +41,8 @@ thiserror = "2"
 # Stream helpers for openraft's apply stream; openraft already depends on it.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = "0.1"
+# The cache's key-to-partition hash (DESIGN.md, Partitions and the partition table).
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Certificate generation: the dev-insecure feature and tests.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 
