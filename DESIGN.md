@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 3, 2026 · @PP · Revision 5 (see [Revision history](#revision-history))
+Dec 3, 2026 · @PP · Revision 6 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -341,15 +341,14 @@ The core handles each notification first, then passes it to each extension in th
 | `Idle` | No live peers visible. Emit `Isolated`. | Writes stop by themselves once a namespace loses Raft quorum or its leader loses the node lease. | Primaries stop serving once their node lease lapses. |
 | `Active` / `Rejoin` | Joined, or rejoined under a renewed identity. Re-register with the control group. | — | — |
 | `Defunct` | Declared down with no renewal available. Can't happen while `renew()` always returns `Some`; log it as a bug and restart the membership task. | — | — |
-| `ProbeFailed` | Metrics only; suspicion handles the rest. | — | — |
 
 ## Consensus with openraft
 
-The control group is one [openraft](https://docs.rs/openraft/latest/openraft/docs/getting_started/index.html) instance in every profile, and with the store, each namespace is another. Caches don't use Raft for their data. openraft gives election, log replication, membership changes and snapshot transfer. quorumfs targets the openraft 0.10 line, which introduces `RaftNetworkV2` and the `leader_id_adv` / `leader_id_std` modules. Pin the exact version in M0. If 0.10 is still in alpha then, expect API churn and keep openraft types inside `quorumfs-raft`. Trait and method names below follow 0.10; check them against the pinned version.
+The control group is one [openraft](https://docs.rs/openraft/latest/openraft/docs/getting_started/index.html) instance in every profile, and with the store, each namespace is another. Caches don't use Raft for their data. openraft gives election, log replication, membership changes and snapshot transfer. quorumfs pins openraft `=0.10.2`, which has `RaftNetworkV2` and the `leader_id_adv` / `leader_id_std` modules. Its default features are off, and only `serde` and `tokio-rt` are on, because the defaults pull in `clap`. openraft types stay inside `quorumfs-raft`, so an upgrade touches one crate. Trait and method names below were checked against 0.10.2 in M0.
 
 **Shared Raft plumbing** (`quorumfs-raft`, core): `MemLogStore`, the QUIC `RaftNetworkV2`, `GroupRouter`, snapshot streaming, and the node-ID rules. It is generic over the state machine; the control group and namespaces each supply their own.
 
-**Log store (`RaftLogStorage`).** `MemLogStore` is a `BTreeMap<u64, Entry>` plus the vote, all in memory. It implements the log reader, log state, append, truncate, purge and save-vote methods; callbacks fire right after the in-memory write. It tracks unpurged log bytes and triggers a snapshot (`raft.trigger().snapshot()`) at half its group's log cap. At the cap, new writes wait, up to their deadline, until the purge frees space. The control group's cap is fixed at 16 MiB; a namespace's is `max_log_bytes`.
+**Log store (`RaftLogStorage`).** `MemLogStore` is a `BTreeMap<u64, Entry>` plus the vote, all in memory. It implements `get_log_reader`, `get_log_state`, `append`, `truncate_after`, `purge` and `save_vote`; callbacks fire right after the in-memory write. It tracks unpurged log bytes and triggers a snapshot (`raft.trigger().snapshot()`) at half its group's log cap. At the cap, new writes wait, up to their deadline, until the purge frees space. The control group's cap is fixed at 16 MiB; a namespace's is `max_log_bytes`.
 
 **Network (`RaftNetworkV2`).** `append_entries`, `vote` and `full_snapshot` run over QUIC (quinn). Every message carries a `GroupId`: the control group, or a namespace id plus namespace epoch. One connection per peer pair serves all groups, and cache traffic too. A `GroupRouter` on the receiving side dispatches to the right `Raft` handle. It drops messages for any group, epoch or `RaftNodeId` that is not in this node's current assignment.
 
@@ -425,7 +424,7 @@ Core, every profile.
 Every node holds a node lease from the control group, renewed every `node_lease_ttl / 3`.
 
 - **Validity:** a node treats its lease as valid until `ttl − lease_margin` after it sent the last renewal that succeeded.
-- **Renewals are RPCs to the control leader, not log writes.** The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable()` per batch. Then it acknowledges them and records the receive time in volatile memory.
+- **Renewals are RPCs to the control leader, not log writes.** The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable(ReadPolicy::ReadIndex)` per batch. Then it acknowledges them and records the receive time in volatile memory.
 - **Leader changes:** a new control leader treats every lease as renewed at the moment it became leader, so it never judges a lease expired before its holder would.
 - **Eviction:** an evicted process's lease is never renewed again, and it must restart to rejoin.
 
@@ -533,7 +532,7 @@ pub struct Value { chunks: im::Vector<Bytes>, len: u64, version: Version }
 
 **Reads.**
 
-- `Linearizable`: `ensure_linearizable()` on the leader, or `read_log_id` from the leader plus wait-for-apply on a follower. Either way, the leader must hold a valid node lease.
+- `Linearizable`: `ensure_linearizable(ReadPolicy::ReadIndex)` on the leader, or `get_read_log_id(ReadPolicy::ReadIndex)` from the leader plus wait-for-apply on a follower. Either way, the leader must hold a valid node lease.
 - `Lease`: `ReadPolicy::LeaseRead`. This is only safe under the timing assumptions, so prefer `Linearizable` unless latency demands otherwise.
 - `Local`: read the local `NamespaceTree`, which may be stale.
 
@@ -895,14 +894,16 @@ quorumfs/
 | Dependency | Needed by | Used for |
 | --- | --- | --- |
 | `tokio` | core | Runtime, timers, channels |
-| `foca` 2 (`std`, `tracing`, `postcard-codec`), pinned in M0 | core | SWIM membership |
-| `openraft` 0.10 (`serde`), pinned in M0 | core | Raft for the control group and namespaces |
+| `foca` `=2.0.0` (default features off; `std`, `tracing`, `postcard-codec`) | core | SWIM membership |
+| `openraft` `=0.10.2` (default features off; `serde`, `tokio-rt`) | core | Raft for the control group and namespaces |
 | `quinn` + `rustls` | core | QUIC transport with mutual TLS |
 | `serde` + `postcard` | core | Wire and snapshot encoding |
 | `hmac` + `sha2` | core | Gossip authentication |
 | `bytes` | core | Shared buffers |
 | `hickory-resolver` | core | DNS discovery |
 | `tracing`, `metrics` | core | Observability |
+
+The workspace uses edition 2024 and an MSRV of Rust 1.88, the minimum both foca 2.0 and openraft 0.10 require. CI checks the MSRV.
 | `thiserror` | core | Error types |
 | `im` | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
 | `xxhash-rust` | `cache` | Key-to-partition hash |
@@ -925,10 +926,10 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M0 — Workspace skeleton**
 
-- [ ] Create the workspace and crate stubs from the layout above; MSRV and edition pinned; `kv`, `volumes`, `cache`, `k8s`, `mdns`, `dev-insecure` features declared, with empty default features.
-- [ ] CI: `cargo fmt --check`, `clippy -D warnings`, and `cargo test` for five feature sets: none, `--features cache`, `--features kv`, `--features volumes`, and `--all-features`.
-- [ ] Pin exact `foca` and `openraft` versions; check every trait and method name in this doc against them and update the doc.
-- [ ] Check that the crate name is available; publish it with 0.1.0, not as a placeholder.
+- [x] Create the workspace and crate stubs from the layout above; MSRV and edition pinned; `kv`, `volumes`, `cache`, `k8s`, `mdns`, `dev-insecure` features declared, with empty default features.
+- [x] CI: `cargo fmt --check`, `clippy -D warnings`, and `cargo test` for five feature sets: none, `--features cache`, `--features kv`, `--features volumes`, and `--all-features`.
+- [x] Pin exact `foca` and `openraft` versions; check every trait and method name in this doc against them and update the doc. (`foca =2.0.0`, `openraft =0.10.2`.)
+- [ ] Check that the crate name is available; publish it with 0.1.0, not as a placeholder. (All ten names were free on Dec 3, 2026; publishing waits for 0.1.0 and a license.)
 
 * Exit: CI green on an empty workspace in all five feature sets.
 
@@ -1166,6 +1167,11 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 6: M0 version pins**
+
+- **Pinned:** `foca =2.0.0` and `openraft =0.10.2`, both with default features off; edition 2024 and MSRV 1.88.
+- **API names checked against the pins:** Foca has no `ProbeFailed` notification, so its row is gone. `ensure_linearizable` and `get_read_log_id` (formerly `read_log_id`) take a read policy. The log store methods are named.
 
 **Revision 5: cache extension and composable profiles**
 

@@ -1,0 +1,17 @@
+[package]
+name = "quorumfs-membership"
+description = "SWIM membership for quorumfs, built on Foca."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+foca.workspace = true
+
+[features]
+k8s = []
+mdns = []
+
+[lints]
+workspace = true

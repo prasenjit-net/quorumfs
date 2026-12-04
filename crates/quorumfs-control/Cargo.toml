@@ -1,0 +1,14 @@
+[package]
+name = "quorumfs-control"
+description = "Control group, leases and the extension registry for quorumfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+quorumfs-raft.workspace = true
+quorumfs-membership.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "quorumfs-store"
+description = "Replicated namespaces for quorumfs, shared by the KV store and volumes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+quorumfs-control.workspace = true
+quorumfs-raft.workspace = true
+
+[lints]
+workspace = true

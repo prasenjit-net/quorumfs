@@ -1,0 +1,14 @@
+[package]
+name = "quorumfs-testkit"
+description = "Simulated cluster and history checkers for testing quorumfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+quorumfs-transport.workspace = true
+
+[lints]
+workspace = true

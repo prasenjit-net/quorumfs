@@ -1,0 +1,13 @@
+[package]
+name = "quorumfs-cache"
+description = "Partitioned in-memory cache for quorumfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+quorumfs-control.workspace = true
+
+[lints]
+workspace = true

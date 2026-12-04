@@ -1,0 +1,13 @@
+[package]
+name = "quorumfs-volume"
+description = "File API for quorumfs volumes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+quorumfs-store.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "quorumfs-kv"
+description = "Key-value API for quorumfs namespaces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+quorumfs-store.workspace = true
+
+[lints]
+workspace = true

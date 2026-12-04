@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/prasenjit-net/quorumfs"
+
+[workspace.dependencies]
+# Internal crates. Extensions depend on the core and never on each other (DESIGN.md, Crate layout).
+quorumfs-membership = { path = "crates/quorumfs-membership", version = "0.1.0" }
+quorumfs-transport = { path = "crates/quorumfs-transport", version = "0.1.0" }
+quorumfs-raft = { path = "crates/quorumfs-raft", version = "0.1.0" }
+quorumfs-control = { path = "crates/quorumfs-control", version = "0.1.0" }
+quorumfs-store = { path = "crates/quorumfs-store", version = "0.1.0" }
+quorumfs-kv = { path = "crates/quorumfs-kv", version = "0.1.0" }
+quorumfs-volume = { path = "crates/quorumfs-volume", version = "0.1.0" }
+quorumfs-cache = { path = "crates/quorumfs-cache", version = "0.1.0" }
+
+# Pinned exactly (M0): the design depends on their trait and method names.
+foca = { version = "=2.0.0", default-features = false, features = ["std", "tracing", "postcard-codec"] }
+# Default features would pull in clap; keep only what quorumfs uses.
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

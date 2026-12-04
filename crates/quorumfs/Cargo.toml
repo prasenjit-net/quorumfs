@@ -1,0 +1,32 @@
+[package]
+name = "quorumfs"
+description = "Embeddable clustering for Rust apps: membership, leader election with fencing tokens, and optional replicated KV, volumes and a distributed cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+quorumfs-control.workspace = true
+quorumfs-membership.workspace = true
+quorumfs-transport.workspace = true
+quorumfs-store = { workspace = true, optional = true }
+quorumfs-kv = { workspace = true, optional = true }
+quorumfs-volume = { workspace = true, optional = true }
+quorumfs-cache = { workspace = true, optional = true }
+
+[features]
+# Core only by default; each extension is opt-in (DESIGN.md, Profiles and extensions).
+default = []
+kv = ["dep:quorumfs-store", "dep:quorumfs-kv"]
+volumes = ["dep:quorumfs-store", "dep:quorumfs-volume"]
+cache = ["dep:quorumfs-cache"]
+k8s = ["quorumfs-membership/k8s"]
+mdns = ["quorumfs-membership/mdns"]
+dev-insecure = ["quorumfs-transport/dev-insecure"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

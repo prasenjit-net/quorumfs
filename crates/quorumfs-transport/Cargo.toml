@@ -1,0 +1,15 @@
+[package]
+name = "quorumfs-transport"
+description = "Transport trait and QUIC transport for quorumfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[features]
+dev-insecure = []
+
+[lints]
+workspace = true

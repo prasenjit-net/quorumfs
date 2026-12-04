@@ -1,0 +1,14 @@
+[package]
+name = "quorumfs-raft"
+description = "Shared Raft plumbing for quorumfs, built on openraft."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+openraft.workspace = true
+quorumfs-transport.workspace = true
+
+[lints]
+workspace = true
