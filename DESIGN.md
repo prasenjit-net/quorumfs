@@ -1,55 +1,55 @@
 # quorumfs — Design Doc
 
-Dec 1, 2026 · @PP · Revision 4 (see [Revision history](#revision-history))
+Dec 3, 2026 · @PP · Revision 5 (see [Revision history](#revision-history))
 
 ## Overview
 
-quorumfs is an embeddable Rust library made of three layers. Each layer builds on the one before it:
+quorumfs is an embeddable Rust library built as a clustering core with optional extensions. Every app gets the core, and adds any combination of the extensions it needs:
 
-1. **Clustering:** an app's instances discover each other, track membership, and elect named leaders with fencing tokens.
-2. **Key-value store:** replicated, RAM-backed key-value namespaces, with versions, compare-and-set, transactions, watches and fenced writes.
-3. **File system:** replicated, RAM-backed volumes with a small async file API. A volume is a namespace with file semantics on top of the same replicated state machine as the key-value store.
+- **Core (clustering):** an app's instances discover each other, track membership, and elect named leaders with fencing tokens. Always present.
+- **Key-value store (`kv`):** replicated, RAM-backed key-value namespaces, with versions, compare-and-set, transactions, watches and fenced writes.
+- **File system (`volumes`):** replicated, RAM-backed volumes with a small async file API.
+- **Cache (`cache`):** distributed in-memory caches, partitioned across nodes, with configurable replicas, TTLs, eviction and an optional near cache on every node.
 
-A cluster runs in exactly one mode, chosen when it is bootstrapped:
+The key-value store and the file system share one internal engine, the **store**: replicated namespaces, each one Raft group held whole on each of its replicas. A volume is a namespace with file semantics on top. The cache doesn't use the store: it splits keys into partitions spread across the cluster, and copies each write from a partition's primary to its backups without consensus per write.
 
-| Mode | Layers |
-| --- | --- |
-| **Clustering** | 1 |
-| **KV** | 1 + 2 |
-| **KV + volumes** | 1 + 2 + 3 |
+A cluster's **profile** is its set of extensions, chosen when it is bootstrapped. There are eight possible profiles, from the core only to all three extensions. Every node in a cluster runs the same profile, and a node configured with a different profile is refused when it tries to join. Cargo features compile in only the extensions an app uses.
 
-Every node in a cluster runs the same mode, and a node configured for a different mode is refused when it tries to join. Cargo features compile in only the layers an app needs.
+![The clustering core with three optional extensions, the store shared by kv and volumes, and example profiles](docs/diagrams/01-core-and-extensions.svg)
 
-![Three layers and three modes: which layers each mode compiles in, with its Cargo features, builder call and handles](docs/diagrams/01-layers-and-modes.svg)
+Nothing touches disk unless a snapshot sink is configured, and caches never do. Durability differs by extension:
 
-Nothing touches disk unless a snapshot sink is configured. A namespace (a KV store or a volume) keeps every acknowledged write as long as a majority of its current voters stays alive at every moment.
-
-- **Repair window:** after a failure, the namespace runs one replica short until repair finishes. Repair takes `replace_after` plus the time to stream a snapshot to the new replica, and a second failure inside that window can stall a 3-replica namespace.
-- **Total loss:** losing every replica at once, for example in a full cluster restart, loses the data unless a snapshot sink is configured.
+- **Namespaces (KV stores and volumes)** keep every acknowledged write as long as a majority of their current voters stays alive at every moment.
+  - **Repair window:** after a failure, the namespace runs one replica short until repair finishes. Repair takes `replace_after` plus the time to stream a snapshot to the new replica, and a second failure inside that window can stall a 3-replica namespace.
+  - **Total loss:** losing every replica at once, for example in a full cluster restart, loses the data unless a snapshot sink is configured.
+- **Caches** keep an acknowledged write as long as one in-sync copy of its partition stays alive, until the entry is overwritten, deleted, expired or evicted. A partition whose every copy is lost comes back empty.
 
 **Goals**
 
-- Modular: each layer works without the ones above it and adds nothing to apps that don't use it.
+- Modular: the core works alone, each extension works without the others, and nothing is added to apps that don't use it.
 - Embedded: a crate the app links, no external servers to run.
 - Discovery: nodes find each other from seeds (static list, DNS, Kubernetes API, mDNS) and gossip.
 - Leader election: named leases with fencing tokens that never go backwards, including across recovery.
 - Key-value store: get, put, delete, ordered scans, compare-and-set, multi-key transactions, watches and lease-fenced writes, per namespace.
 - File system: write, read, append, rename, delete, list, watch and conditional writes, per volume.
+- Cache: get, put with TTL, compare-and-set and delete on caches partitioned across nodes, with per-cache replica count and an optional per-cache near cache.
 - Replicated namespaces: per-namespace replica count, write-availability floor, memory cap and read consistency, callable from any node.
 - Recovery: a restarted node rejoins as a new member and receives snapshots from its peers. An operator can recover a namespace after majority loss without two copies of it accepting writes.
 - Rolling upgrades between adjacent versions.
 
 **Non-goals for v1**
 
-- Mixing modes in one cluster, or switching a running cluster from one mode to another.
-- A membership-only mode without the control group: leader election needs it. Apps that only want gossip can use Foca directly.
-- A public, stable plugin API for third-party replicated state machines or storage backends. The extension interfaces the store uses are internal in v1 (see [Open questions](#open-questions)).
-- Namespaces larger than one node's memory: each namespace is one Raft group, held whole on each of its replicas.
+- Nodes with different profiles in one cluster, or adding or removing an extension on a running cluster.
+- A membership-only build without the control group: leader election needs it. Apps that only want gossip can use Foca directly.
+- A public, stable plugin API for third-party extensions, replicated state machines or storage backends. The extension interfaces are internal in v1 (see [Open questions](#open-questions)).
+- Namespaces larger than one node's memory: each namespace is one Raft group, held whole on each of its replicas. Data that is larger and may be lost fits a cache instead.
 - Multi-version reads (reading a namespace as of an older revision), and scans that stay consistent across pages.
 - Full POSIX (offset writes, locks, permissions). FUSE may come later as an adapter.
 - Surviving loss of every replica at once without a snapshot sink.
-- Transactions across namespaces.
-- Large objects: one write is at most `max_write_bytes`.
+- Persisting caches: no snapshot sink and no disk backup for caches.
+- Read-through and write-through caching (see [Open questions](#open-questions)).
+- Transactions across namespaces, or between namespaces and caches.
+- Large objects: one write is at most `max_write_bytes`, and one cache entry at most `max_entry_bytes`.
 - Untrusted or Byzantine nodes.
 
 **Assumptions**
@@ -57,69 +57,75 @@ Nothing touches disk unless a snapshot sink is configured. A namespace (a KV sto
 - Nodes crash and restart; a restarted process has no state. Nodes are trusted.
 - The network can drop, delay, duplicate and reorder messages, and partition.
 - Timeouts use only monotonic clocks, whose rates differ between nodes by at most `max_clock_drift` (default 1%). Wall clocks are used only to pick incarnations and stamp gossip.
-- **Safe under any process pause:** Raft commits, `Linearizable` reads, Raft ID allocation, fencing-token order, fenced writes into a namespace, and retry de-duplication.
-- **Also assume no pause longer than `lease_margin`:** `Lease` reads, the rule that at most one node believes it holds a lease, and node-lease fencing. Fencing tokens keep external systems and fenced namespace writes safe when this assumption breaks.
+- **Safe under any process pause:** Raft commits, `Linearizable` reads, Raft ID allocation, fencing-token order, fenced writes into a namespace, retry de-duplication, and the order of cache partition epochs and versions.
+- **Also assume no pause longer than `lease_margin`:** `Lease` reads, the rule that at most one node believes it holds a lease, node-lease fencing, and the rule that at most one cache primary serves each partition. Fencing tokens keep external systems and fenced namespace writes safe when this assumption breaks.
 
-## Modes
+## Profiles and extensions
 
-| | Clustering | KV | KV + volumes |
-| --- | --- | --- | --- |
-| Cargo | `default-features = false` | `default-features = false, features = ["kv"]` | default (`volumes`, which implies `kv`) |
-| Builder | no `.store(…)` call | `.store(StoreOptions::kv(budget))` | `.store(StoreOptions::kv_and_volumes(budget))` |
-| Discovery, gossip, `cluster.events()` | ✓ | ✓ | ✓ |
-| Control group, node leases, `cluster.lead()` | ✓ | ✓ | ✓ |
-| `cluster.kv()`, KV API, snapshot sink | — | ✓ | ✓ |
-| `cluster.volume()`, file API | — | — | ✓ |
-| Extra crates and dependencies | — | `quorumfs-store`, `im` | `quorumfs-store`, `quorumfs-volume`, `im` |
+| | Core | `kv` | `volumes` | `cache` |
+| --- | --- | --- | --- | --- |
+| Cargo feature | always built | `kv` | `volumes` | `cache` |
+| Builder | — | `.with(Kv)` | `.with(Volumes)` | `.with(Cache)` |
+| Memory option | — | `.store_memory(bytes)` | `.store_memory(bytes)`, shared with `kv` | `.cache_memory(bytes)` |
+| Handles | `Cluster`, `Lease` | `Kv` | `Volume` | `Cache` |
+| Control extension | — | `Store` | `Store` | `Cache` |
+| Extra crates | — | `quorumfs-store`, `quorumfs-kv`, `im` | `quorumfs-store`, `quorumfs-volume`, `im` | `quorumfs-cache`, `xxhash-rust` |
 
-**Choosing the mode.**
+The core always includes discovery, gossip, `cluster.events()`, the control group, node leases and `cluster.lead()`.
 
-- **Selection is explicit, at run time:** the `.store(…)` call on the builder picks the mode, and omitting it means clustering mode.
-- **Features only make options available.** Cargo features are additive across the dependency graph, so another crate in the app's build may switch on `kv` or `volumes`; the mode never changes because of that.
-- **Compile only what you use:** build with only the features the mode needs, so that unused layers aren't compiled at all. CI checks the dependency trees (see [Testing strategy](#testing-strategy)).
+**Choosing extensions.**
 
-**Enforcing one mode per cluster.**
+- **Selection is explicit, at run time:** each `.with(…)` call on the builder adds an extension to the node's profile. With no `.with(…)` call, the node runs the core only.
+- **Features only make options available.** Cargo features are additive across the dependency graph, so another crate in the app's build may switch on `kv`, `volumes` or `cache`; the profile never changes because of that.
+- **Compile only what you use:** default features are empty, so a plain dependency builds the core only. Turn on the features the profile needs, and no others. CI checks the dependency trees (see [Testing strategy](#testing-strategy)).
+- **The store is shared, the APIs are not:** `kv` and `volumes` both use the store, and a node with both has one store memory budget for KV namespaces and volumes. Enabling `volumes` doesn't enable the KV API, and enabling `kv` doesn't enable volumes.
 
-- The bootstrap node records the mode in the control group next to `cluster_id`.
-- Every node advertises its mode in `NodeMeta` and in the first frame on each QUIC connection.
-- Gossip from a node in a different mode is dropped, as for a different `cluster_id`, and QUIC connections between modes are refused.
-- `join()` returns `ModeMismatch` when the seeds belong to a cluster in another mode. A `.bootstrap()` node that finds such a cluster also returns `ModeMismatch` instead of joining it.
-- No Raft traffic ever crosses modes.
+**Enforcing one profile per cluster.**
 
-KV mode and KV + volumes mode share the same namespace state machine. They are still separate modes, for two reasons:
+- The bootstrap node records the profile in the control group next to `cluster_id`.
+- Every node advertises its profile in `NodeMeta` and in the first frame on each QUIC connection.
+- Gossip from a node with a different profile is dropped, as for a different `cluster_id`, and QUIC connections between profiles are refused.
+- `join()` returns `ProfileMismatch` when the seeds belong to a cluster with another profile. A `.bootstrap()` node that finds such a cluster also returns `ProfileMismatch` instead of joining it.
+- No Raft or cache traffic ever crosses profiles.
+
+Profiles must match exactly, not just overlap, for two reasons:
 
 - Every node can serve every API its cluster offers.
-- A KV-mode cluster can never acquire volumes.
+- Every control voter applies every extension's control entries.
 
 **Feature flags** on the `quorumfs` facade crate:
 
 | Feature | Default | Adds |
 | --- | --- | --- |
-| `kv` | on (via `volumes`) | `quorumfs-store`: replicated namespaces, the KV API, `StoreOptions::kv`, snapshot sinks. |
-| `volumes` | on | `kv`, plus `quorumfs-volume`: the file API and `StoreOptions::kv_and_volumes`. |
+| `kv` | off | `quorumfs-store` and `quorumfs-kv`: replicated namespaces, the KV API, snapshot sinks. |
+| `volumes` | off | `quorumfs-store` and `quorumfs-volume`: replicated namespaces, the file API, snapshot sinks. |
+| `cache` | off | `quorumfs-cache`: partitioned caches, near caches, the cache API. |
 | `k8s` | off | Kubernetes API discovery (`kube`). |
 | `mdns` | off | LAN discovery (`mdns-sd`). |
 | `dev-insecure` | off | Self-signed TLS for local development. |
 
+The store has no feature of its own: `kv` and `volumes` each pull it in.
+
 ## Architecture
 
-![quorumfs node architecture: app, quorumfs API, file API, control group, namespace manager, openraft, QUIC transport and Foca](docs/diagrams/02-node-architecture.svg)
+![quorumfs node architecture: app, quorumfs API, control group with the store and cache extensions, openraft, QUIC transport and Foca](docs/diagrams/02-node-architecture.svg)
 
-Every app instance runs the core stack, top to bottom: app → quorumfs API → control group → openraft → transport (QUIC), with Foca alongside. The store modes add layers beside the control group:
+Every app instance runs the core stack, top to bottom: app → quorumfs API → control group → openraft → transport (QUIC), with Foca alongside. Each extension adds parts beside the control group:
 
-- **KV mode:** the namespace manager runs the Raft groups of the namespaces this node hosts, and the control leader places and repairs their replicas. The KV API talks to namespaces directly.
-- **KV + volumes mode:** the file API sits on top as a thin layer that turns file operations into namespace operations.
+- **Store (`kv` or `volumes`):** the namespace manager runs the Raft groups of the namespaces this node hosts, and the control leader places and repairs their replicas. The KV API and the file API are thin layers that turn calls into namespace operations.
+- **Cache (`cache`):** the partition manager holds this node's copies of cache partitions, as primary or backup, and streams writes from primaries to backups over QUIC. The control leader owns the partition table. A near cache, when configured, sits in front of it on every node.
 
 By default, quorumfs runs on its own tokio runtime (see [Runtime isolation](#runtime-isolation)).
 
-The boundary between the core and the store is one internal trait, `ControlExtension`. The control group is generic over it:
+The boundary between the core and each extension is one internal trait, `ControlExtension`. The control group holds a registry of the extensions in the cluster's profile:
 
-- `NoExtension` in clustering mode.
-- `Store` in both store modes.
+- none for the core only;
+- `Store` when `kv` or `volumes` is enabled;
+- `Cache` when `cache` is enabled.
 
-An extension adds its own state and entry types to the control state machine, receives membership notifications, and runs coordination duties on the control leader. The core never depends on store code, and the store never depends on volume code.
+An extension adds its own state and entry types to the control state machine, receives membership notifications, and runs coordination duties on the control leader. The core never depends on extension code, and no extension depends on another.
 
-**Write path** (store modes)
+**Write path** (KV namespaces and volumes)
 
 1. The app calls a write, such as `kv.put(key, value)` or `vol.write(path, bytes)`, on any node. The handle turns it into a `Command { client, seq, acked, fence, op }` with a fresh sequence number.
 2. If this node is not the namespace's Raft leader, the handle forwards the command to it. On a replica, the leader comes from local Raft metrics; elsewhere, from the namespace record. On a leader change or a timeout, the handle resends the same command (same `seq`) until the call's deadline.
@@ -131,17 +137,20 @@ If the deadline passes without a result, the call returns `Timeout`. For writes,
 
 ![Write path: a command is forwarded to the namespace leader, checked, replicated over QUIC, committed by a majority and applied on every replica](docs/diagrams/03-write-path.svg)
 
+Cache writes take a different path, without Raft: see [Cache](#cache).
+
 ## Public API sketch
 
 The app sees these handles:
 
-- In every mode: `Cluster` (membership, events, leases, operator calls) and `Lease` (leadership).
-- In store modes: `Kv` (key-value namespace).
-- In KV + volumes mode: `Volume` (files).
+- Always: `Cluster` (membership, events, leases, operator calls) and `Lease` (leadership).
+- With `kv`: `Kv` (key-value namespace).
+- With `volumes`: `Volume` (files).
+- With `cache`: `Cache` (partitioned cache).
 
 Everything is async on tokio, and handles can be used from any runtime. Names below are a starting point, not final.
 
-**Clustering** (every mode)
+**Clustering** (always)
 
 ```rust
 use quorumfs::{Cluster, Discovery, TlsConfig};
@@ -150,7 +159,7 @@ let cluster = Cluster::builder()
     .gossip_key(cluster_key)                       // HMAC key for gossip
     .tls(TlsConfig::from_pem(cert, key, ca)?)      // mTLS for QUIC
     .gossip_bind("0.0.0.0:7946")                   // Foca over UDP
-    .data_bind("0.0.0.0:7947")                     // Raft over QUIC
+    .data_bind("0.0.0.0:7947")                     // Raft and cache traffic over QUIC
     .discovery(Discovery::Dns("myapp.svc.cluster.local"))
     .tag("zone", "us-west-2a")
     .join().await?;                                // a new cluster: .bootstrap() on exactly one node
@@ -165,15 +174,25 @@ let health = cluster.health().await;               // joined, node lease held
 cluster.leave().await?;                            // hand off duties, then exit
 ```
 
-**Key-value store** (KV and KV + volumes modes; feature `kv`)
+**Choosing extensions** (each behind its feature)
 
 ```rust
-use quorumfs::{Compare, KvConfig, Op, ReadMode, StoreOptions};
+use quorumfs::{Cache, Kv, Volumes};
 
 let cluster = Cluster::builder()
-    // ... as above ...
-    .store(StoreOptions::kv(4 << 30))              // KV mode; memory budget for replicas
+    // ... core options as above ...
+    .with(Kv)                                      // each .with() adds an extension to the profile
+    .with(Volumes)
+    .with(Cache)
+    .store_memory(4 << 30)                         // required with Kv or Volumes; shared by both
+    .cache_memory(1 << 30)                         // required with Cache
     .join().await?;
+```
+
+**Key-value store** (feature `kv`)
+
+```rust
+use quorumfs::{Compare, KvConfig, Op, ReadMode};
 
 let kv = cluster.kv("config",                      // open, or create if missing
     KvConfig::new(64 << 20)                        // max_bytes is required
@@ -201,15 +220,10 @@ let mut resumed = kv.watch_from("feature/", last_revision).await?;
 let fresh = kv.get_with("feature/x", ReadMode::Local).await?;
 ```
 
-**File system** (KV + volumes mode; feature `volumes`)
+**File system** (feature `volumes`)
 
 ```rust
-use quorumfs::{StoreOptions, VolumeConfig};
-
-let cluster = Cluster::builder()
-    // ... as above ...
-    .store(StoreOptions::kv_and_volumes(4 << 30))  // KV + volumes mode; cluster.kv() works too
-    .join().await?;
+use quorumfs::VolumeConfig;
 
 let vol = cluster.volume("sessions",               // open, or create if missing
     VolumeConfig::new(512 << 20)                   // max_bytes is required
@@ -228,29 +242,57 @@ let mut events = vol.watch("users/").await?;       // Stream<Item = FsEvent>
 let fence = vol.leader().await?.fence;             // NamespaceFence, totally ordered
 ```
 
+**Cache** (feature `cache`)
+
+```rust
+use std::time::Duration;
+use quorumfs::{CacheConfig, CacheRead, NearCache};
+
+let cache = cluster.cache("web-sessions",                      // open, or create if missing
+    CacheConfig::new(512 << 20)                                // max_bytes, one copy, whole cluster: required
+        .replicas(2)                                           // a primary and one backup
+        .default_ttl(Duration::from_secs(900))
+        .near_cache(NearCache::new(16 << 20)                   // a local copy on every node
+            .max_staleness(Duration::from_secs(2))),
+).await?;
+
+let v = cache.put("session/42", bytes).await?;                         // -> CacheVersion
+cache.put_with_ttl("otp/42", code, Duration::from_secs(60)).await?;
+let hit = cache.get("session/42").await?;                             // Option<CacheEntry { value, version }>
+cache.put_if("session/42", Some(v), new_bytes).await?;                // Err(VersionMismatch { current }) if changed
+cache.put_if("lock/report", None, owner).await?;                      // create only if absent
+cache.delete("session/42").await?;
+let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip the near cache
+```
+
 **Operator calls** (not part of normal app flow):
 
-- Every mode: `cluster.force_recover_control(assert_dead)`.
-- Store modes: `cluster.force_recover(name)`, `cluster.restore_namespace(name, sink, snapshot_id)`, `cluster.delete_namespace(name)`. These work on KV namespaces and volumes alike.
+- Always: `cluster.force_recover_control(assert_dead)`.
+- With the store: `cluster.force_recover(name)`, `cluster.restore_namespace(name, sink, snapshot_id)`, `cluster.delete_namespace(name)`. These work on KV namespaces and volumes alike.
+- With the cache: `cluster.delete_cache(name)`.
 
 **Behavior and errors:**
 
-- Methods and types for a layer exist only with its feature, so code that calls them without it doesn't compile.
-- In a build with the feature, calling `cluster.kv()` on a clustering-mode cluster, or `cluster.volume()` on a KV-mode cluster, returns `ModeMismatch`.
+- Methods and types for an extension exist only with its feature, so code that calls them without it doesn't compile.
+- In a build with the feature, calling `cluster.kv()`, `cluster.volume()` or `cluster.cache()` on a cluster whose profile lacks that extension returns `NotEnabled`.
 - `ClusterEvent` and `Error` are `#[non_exhaustive]`, so enabling a feature doesn't break matches written without it.
 - Lease names starting with `quorumfs/` are reserved.
-- KV namespaces and volumes share one name space per cluster. Opening a name as the wrong kind, or with a different config, fails with `ConfigMismatch`. `cluster.volume()` and `cluster.kv()` open or create; `open_volume()` and `open_kv()` only open.
+- KV namespaces and volumes share one name space per cluster, and caches have their own. Opening a name as the wrong kind, or with a different config, fails with `ConfigMismatch`. `cluster.volume()`, `cluster.kv()` and `cluster.cache()` open or create; `open_volume()`, `open_kv()` and `open_cache()` only open.
 - Every namespace operation works from any node. A node that holds no replica forwards writes and `Linearizable`/`Lease` reads to the leader, sends `Local` reads to the closest replica (same zone first), and subscribes watches to a replica's stream.
+- Every cache operation works from any node: the handle sends each key to its partition's primary (see [Cache](#cache)).
 - `ReadMode`: `Linearizable` (leader confirms with a quorum), `Lease` (leader lease, no round trip; relies on the timing assumptions), `Local` (this replica, or the closest one if this node holds none; may be stale). Each namespace has a `default_read`, and `*_with` methods override it per call.
+- `CacheRead`: `Primary` (the partition's primary; never older than a completed write) and `Nearest` (the closest copy; may be stale). With a near cache, a plain `get` reads the near cache first.
 - Errors are typed:
-  - Every mode: `ModeMismatch`, `NoReplacementTarget`, `Timeout`, `Shutdown`.
-  - Store modes: `NotEnoughReplicas`, `QuotaExceeded`, `TooLarge`, `NotFound`, `ConfigMismatch`, `VersionMismatch { current }`, `Fenced`, `InvalidKey`.
+  - Always: `ProfileMismatch`, `NotEnabled`, `NoReplacementTarget`, `Timeout`, `Shutdown`.
+  - Store and cache: `NotEnoughReplicas`, `TooLarge`, `NotFound`, `ConfigMismatch`, `VersionMismatch { current }`, `InvalidKey`.
+  - Store: also `QuotaExceeded`, `Fenced`.
   - Volumes: also `InvalidPath`.
+  - Cache: also `NotEnoughCapacity`.
   - `Timeout` on a write means the outcome is unknown.
 
 ## Membership with Foca
 
-[Foca](https://docs.rs/foca) (SWIM with suspicion) answers one question: which nodes are alive. It is a state machine with no I/O; quorumfs owns the UDP socket, the timers and the event loop. Its view is eventually consistent, so it is a hint. Raft membership is the source of truth for group ownership, and node leases are the source of truth for fencing. Membership is part of the core and behaves the same in every mode.
+[Foca](https://docs.rs/foca) (SWIM with suspicion) answers one question: which nodes are alive. It is a state machine with no I/O; quorumfs owns the UDP socket, the timers and the event loop. Its view is eventually consistent, so it is a hint. Raft membership is the source of truth for group ownership, the partition table for cache ownership, and node leases for fencing. Membership is part of the core and behaves the same in every profile.
 
 **Identity: address, incarnation, renewal.** When a node is declared down, Foca calls `renew()` so the node can rejoin at once, and reports the new identity as `Rename`. A real restart is also reported as `Rename`. quorumfs must tell these apart: a renewed node still has all its RAM, while a restarted one has none. So the identity carries two counters:
 
@@ -283,33 +325,33 @@ A renewed identity always wins over the one it replaces, as Foca requires.
 
 - Features: `std`, `tracing`, `postcard-codec`.
 - Config: `Config::new_lan(cluster_size)`, re-applied with `set_config` as the cluster grows.
-- Join: `announce` to each seed from `Discovery` until the `Active` notification, then re-announce to seeds every 30 s to heal partitions. Gossip from a node with a different `cluster_id` or mode is dropped.
-- Gossip auth: Foca ships no authentication or encryption. Each datagram is sent as `(cluster_id, mode, sender, unix_ms, counter, payload, mac)`, where `mac` is HMAC-SHA256 over the other fields with the shared cluster key. Receivers drop a datagram with a bad MAC, a timestamp outside ±30 s, or a `(sender, counter)` already seen in that window. Gossip carries no stored data, so integrity is enough.
+- Join: `announce` to each seed from `Discovery` until the `Active` notification, then re-announce to seeds every 30 s to heal partitions. Gossip from a node with a different `cluster_id` or profile is dropped.
+- Gossip auth: Foca ships no authentication or encryption. Each datagram is sent as `(cluster_id, profile, sender, unix_ms, counter, payload, mac)`, where `mac` is HMAC-SHA256 over the other fields with the shared cluster key. Receivers drop a datagram with a bad MAC, a timestamp outside ±30 s, or a `(sender, counter)` already seen in that window. Gossip carries no stored data, so integrity is enough.
 
-**Node metadata broadcast.** Each node publishes a small `NodeMeta` via `add_broadcast`. Core fields: Raft address, zone tag, `cluster_id`, mode, supported protocol range and a version counter. In store modes, it also carries memory in use and the number of hosted namespaces. The `BroadcastHandler` keeps the newest version per node. Keep it under a few hundred bytes so it fits in a datagram. Placement reads memory reservations from the control group, not from `NodeMeta`; the usage figure is for observability.
+**Node metadata broadcast.** Each node publishes a small `NodeMeta` via `add_broadcast`. Core fields: Raft address, zone tag, `cluster_id`, profile, supported protocol range and a version counter. Each extension adds a section: the store adds store memory in use and the number of hosted namespaces; the cache adds cache memory in use and the number of partition copies held. The `BroadcastHandler` keeps the newest version per node. Keep it under a few hundred bytes so it fits in a datagram. Placement reads memory reservations from the control group, not from `NodeMeta`; the usage figures are for observability.
 
-The core handles each notification first, then passes it to the extension. The last column applies only in store modes.
+The core handles each notification first, then passes it to each extension in the profile.
 
-| Foca notification | Core action | Store modes action |
-| --- | --- | --- |
-| `MemberUp` | Mark the process alive; it becomes a candidate control voter. | Add to the replica candidate pool. If its `ProcessId` was waiting out a grace timer, cancel it. |
-| `MemberDown` | Start the `replace_after` timer for a control voter on that process. | Start the `replace_after` grace timer for its replicas. |
-| `Rename`, same incarnation | The same process renewed after a false suspicion. Cancel timers; replace nothing. | Same: cancel grace timers. |
-| `Rename`, new incarnation | The process restarted with empty RAM. Replace its control-voter seat now. | Treat its replicas as lost now; no grace period. |
-| `Idle` | No live peers visible. Emit `Isolated`. | Writes stop by themselves once a namespace loses Raft quorum or its leader loses the node lease. |
-| `Active` / `Rejoin` | Joined, or rejoined under a renewed identity. Re-register with the control group. | — |
-| `Defunct` | Declared down with no renewal available. Can't happen while `renew()` always returns `Some`; log it as a bug and restart the membership task. | — |
-| `ProbeFailed` | Metrics only; suspicion handles the rest. | — |
+| Foca notification | Core action | Store action | Cache action |
+| --- | --- | --- | --- |
+| `MemberUp` | Mark the process alive; it becomes a candidate control voter. | Add to the replica candidate pool. If its `ProcessId` was waiting out a grace timer, cancel it. | Add to the partition candidate pool; the control leader plans a rebalance. |
+| `MemberDown` | Start the `replace_after` timer for a control voter on that process. | Start the `replace_after` grace timer for its replicas. | Handles read its partitions from backups. Failover waits for its node lease to expire. |
+| `Rename`, same incarnation | The same process renewed after a false suspicion. Cancel timers; replace nothing. | Same: cancel grace timers. | Nothing: its partitions moved only if its node lease expired. |
+| `Rename`, new incarnation | The process restarted with empty RAM. Replace its control-voter seat now. | Treat its replicas as lost now; no grace period. | Its copies are empty: fail its partitions over now. |
+| `Idle` | No live peers visible. Emit `Isolated`. | Writes stop by themselves once a namespace loses Raft quorum or its leader loses the node lease. | Primaries stop serving once their node lease lapses. |
+| `Active` / `Rejoin` | Joined, or rejoined under a renewed identity. Re-register with the control group. | — | — |
+| `Defunct` | Declared down with no renewal available. Can't happen while `renew()` always returns `Some`; log it as a bug and restart the membership task. | — | — |
+| `ProbeFailed` | Metrics only; suspicion handles the rest. | — | — |
 
 ## Consensus with openraft
 
-The control group is one [openraft](https://docs.rs/openraft/latest/openraft/docs/getting_started/index.html) instance in every mode, and in store modes, each namespace is another. openraft gives election, log replication, membership changes and snapshot transfer. quorumfs targets the openraft 0.10 line, which introduces `RaftNetworkV2` and the `leader_id_adv` / `leader_id_std` modules. Pin the exact version in M0. If 0.10 is still in alpha then, expect API churn and keep openraft types inside `quorumfs-raft`. Trait and method names below follow 0.10; check them against the pinned version.
+The control group is one [openraft](https://docs.rs/openraft/latest/openraft/docs/getting_started/index.html) instance in every profile, and with the store, each namespace is another. Caches don't use Raft for their data. openraft gives election, log replication, membership changes and snapshot transfer. quorumfs targets the openraft 0.10 line, which introduces `RaftNetworkV2` and the `leader_id_adv` / `leader_id_std` modules. Pin the exact version in M0. If 0.10 is still in alpha then, expect API churn and keep openraft types inside `quorumfs-raft`. Trait and method names below follow 0.10; check them against the pinned version.
 
-**Shared Raft plumbing** (`quorumfs-raft`, every mode): `MemLogStore`, the QUIC `RaftNetworkV2`, `GroupRouter`, snapshot streaming, and the node-ID rules. It is generic over the state machine; the control group and namespaces each supply their own.
+**Shared Raft plumbing** (`quorumfs-raft`, core): `MemLogStore`, the QUIC `RaftNetworkV2`, `GroupRouter`, snapshot streaming, and the node-ID rules. It is generic over the state machine; the control group and namespaces each supply their own.
 
 **Log store (`RaftLogStorage`).** `MemLogStore` is a `BTreeMap<u64, Entry>` plus the vote, all in memory. It implements the log reader, log state, append, truncate, purge and save-vote methods; callbacks fire right after the in-memory write. It tracks unpurged log bytes and triggers a snapshot (`raft.trigger().snapshot()`) at half its group's log cap. At the cap, new writes wait, up to their deadline, until the purge frees space. The control group's cap is fixed at 16 MiB; a namespace's is `max_log_bytes`.
 
-**Network (`RaftNetworkV2`).** `append_entries`, `vote` and `full_snapshot` run over QUIC (quinn). Every message carries a `GroupId`: the control group, or a namespace id plus namespace epoch. One connection per peer pair serves all groups. A `GroupRouter` on the receiving side dispatches to the right `Raft` handle. It drops messages for any group, epoch or `RaftNodeId` that is not in this node's current assignment.
+**Network (`RaftNetworkV2`).** `append_entries`, `vote` and `full_snapshot` run over QUIC (quinn). Every message carries a `GroupId`: the control group, or a namespace id plus namespace epoch. One connection per peer pair serves all groups, and cache traffic too. A `GroupRouter` on the receiving side dispatches to the right `Raft` handle. It drops messages for any group, epoch or `RaftNodeId` that is not in this node's current assignment.
 
 **Snapshots.** A state machine builds a snapshot as an in-memory handle with no serialization, so snapshotting often costs little. Serialization happens only when a snapshot is streamed to a peer or to a sink. The transport writes a header (format version, group, epoch, last log id, membership) and then the state machine's records, on one QUIC stream. The receiver rebuilds state as records arrive, so neither side holds a second serialized copy. In 0.10, the network implementation chooses the snapshot data type: quorumfs uses the handle and streams it in `full_snapshot`. A node installs at most one snapshot at a time.
 
@@ -326,54 +368,57 @@ The control group is one [openraft](https://docs.rs/openraft/latest/openraft/doc
 
 ## Runtime isolation
 
-quorumfs is linked into an app whose own load can stall a shared executor. A missed heartbeat window becomes an election, and with many groups, a storm of them. By default, `Cluster` starts its own multi-thread tokio runtime on dedicated threads (`Runtime::Dedicated { threads: 2 }`) for Foca, Raft and the transport. The public API hands work to it over channels, so it can be called from any runtime. `Runtime::Shared(handle)` uses the app's runtime instead, for apps that can guarantee it is never blocked. This applies in every mode: clustering-mode apps still need lease renewals and control heartbeats on time.
+quorumfs is linked into an app whose own load can stall a shared executor. A missed heartbeat window becomes an election, and with many groups, a storm of them. By default, `Cluster` starts its own multi-thread tokio runtime on dedicated threads (`Runtime::Dedicated { threads: 2 }`) for Foca, Raft, cache replication and the transport. The public API hands work to it over channels, so it can be called from any runtime. `Runtime::Shared(handle)` uses the app's runtime instead, for apps that can guarantee it is never blocked. This applies in every profile: core-only apps still need lease renewals and control heartbeats on time.
 
 An in-process library can't prevent whole-process pauses: VM stalls, `SIGSTOP`, or GC in an FFI host. [Assumptions](#overview) lists what such pauses can break.
 
 ## Control group
 
-A Raft group with 3 voters, spread across zones, in every mode. Its leader repairs its own voter set: when a voter's process is lost (after `replace_after`, or immediately on restart), the leader adds a learner on another live node and swaps it in, as described for namespaces below.
+A Raft group with 3 voters, spread across zones, in every profile. Its leader repairs its own voter set: when a voter's process is lost (after `replace_after`, or immediately on restart), the leader adds a learner on another live node and swaps it in, as described for namespaces below.
 
-**State machine.** `ControlState<E: ControlExtension>` holds:
+**State machine.** `ControlState` holds:
 
-- the mode, `cluster_id` and `cluster_epoch`;
+- the profile, `cluster_id` and `cluster_epoch`;
 - `ProcessId → RaftNodeId`, and evicted processes;
 - leases: `name → { holder: ProcessId, token: FencingToken, ttl }`;
 - `active_proto` (see [Compatibility and upgrades](#compatibility-and-upgrades));
-- `E::State`, the extension's state.
+- one state section per extension in the profile, keyed by its `ExtId`.
 
-Entries are `ControlEntry<E::Entry>`: core entries such as `AllocateId`, `GrantLease`, `ReleaseLease`, `Evict`, `SetProto`, plus `Ext(E::Entry)`.
+Entries are `ControlEntry`: core entries such as `AllocateId`, `GrantLease`, `ReleaseLease`, `Evict`, `SetProto`, plus `Ext { id: ExtId, payload: Bytes }`. Each extension encodes and decodes its own payloads, so adding an extension never changes how the core's entries, or another extension's, are encoded.
 
-- **Clustering mode:** `E = NoExtension`. Its state and entry types are empty, and no store code is linked.
-- **Both store modes:** `E = Store`, with namespace records and memory reservations as state.
+- **Extension IDs:** fixed and never reused: `1 = Store`, `2 = Cache`.
+- **Registry:** a node builds its registry from its profile at startup, and apply routes each `Ext` entry to its extension. Every node runs the same profile, so no node can propose an entry for an extension the profile lacks. Apply stops the node with an error if it ever meets one, because skipping it would let replicas diverge.
+- **Snapshots:** the control snapshot holds the core state, then one section per extension: `(ExtId, format version, bytes)`.
+- **Core only:** the registry is empty and no extension code is linked.
 
-Every node in a cluster runs the same mode, so every voter applies the same entry types identically. Control logs from different modes are not compatible, which is one reason mode mismatches are refused at join.
+Every node in a cluster runs the same profile, so every voter applies the same entries identically. Control logs from different profiles are not compatible, which is one reason profile mismatches are refused at join.
 
 **`ControlExtension` (internal trait).** An extension supplies:
 
-- its state, entry type and deterministic apply;
+- its `ExtId`, state, entry type and deterministic apply;
+- its snapshot section;
 - handlers for membership notifications;
 - the coordination work that the control leader runs;
 - a `NodeMeta` section;
 - a hook into `leave()`.
 
-Extension entries carry their own preconditions, such as an expected record version or a budget check. Apply rejects any entry whose preconditions no longer hold. An entry proposed by a leader that has since been deposed can still commit under the next leader, and these checks keep such an entry from acting on stale decisions. `Store` is the only implementation in v1; the trait isn't public until the open question about plugins is settled.
+Extension entries carry their own preconditions, such as an expected record version, an expected partition epoch, or a budget check. Apply rejects any entry whose preconditions no longer hold. An entry proposed by a leader that has since been deposed can still commit under the next leader, and these checks keep such an entry from acting on stale decisions. `Store` and `Cache` are the only implementations in v1; the trait isn't public until the open question about plugins is settled.
 
-**Bootstrap.** A new cluster starts when `.bootstrap()` is called on exactly one node, which also fixes the cluster's mode. That node first listens for one gossip round:
+**Bootstrap.** A new cluster starts when `.bootstrap()` is called on exactly one node, which also fixes the cluster's profile. That node first listens for one gossip round:
 
-- If an existing cluster in the same mode is visible, the node joins it.
-- If an existing cluster in another mode is visible, the node returns `ModeMismatch`.
-- Otherwise, it generates a `cluster_id`, records the mode, sets `cluster_epoch = 1`, and takes Raft ID `1 << 48` (later IDs use log indexes above 0). It then initializes a one-voter control group and grows it to 3 voters as nodes join.
+- If an existing cluster with the same profile is visible, the node joins it.
+- If an existing cluster with another profile is visible, the node returns `ProfileMismatch`.
+- Otherwise, it generates a `cluster_id`, records the profile, sets `cluster_epoch = 1`, and takes Raft ID `1 << 48` (later IDs use log indexes above 0). It then initializes a one-voter control group and grows it to 3 voters as nodes join.
 
 Nodes without `.bootstrap()` never initialize a group; they wait for the control group to assign them an ID. Deriving the bootstrapper automatically was rejected: two nodes partitioned at startup could both pick themselves.
 
-**Recovering the control group.** If the control group loses its majority, an operator calls `cluster.force_recover_control(assert_dead)` on a surviving control voter, naming the lost voters' `ProcessId`s. The call fails if any of them is visible in gossip. Otherwise, it starts a new one-voter control group from the survivor's state with `cluster_epoch + 1` and grows it back to 3. IDs and tokens carry the epoch in their top bits, so nothing allocated after recovery can collide with, or sort below, anything allocated before. The new leader waits a full node-lease and lease TTL before treating any lease as expired. Entries committed only on the lost majority, such as a lease grant, may be gone, and the result says so. In store modes, namespace records are then reconciled (see [Namespace coordination](#namespace-coordination)).
+**Recovering the control group.** If the control group loses its majority, an operator calls `cluster.force_recover_control(assert_dead)` on a surviving control voter, naming the lost voters' `ProcessId`s. The call fails if any of them is visible in gossip. Otherwise, it starts a new one-voter control group from the survivor's state with `cluster_epoch + 1` and grows it back to 3. IDs, tokens and partition epochs carry the cluster epoch in their top bits, so nothing allocated after recovery can collide with, or sort below, anything allocated before. The new leader waits a full node-lease and lease TTL before treating any lease as expired. Entries committed only on the lost majority, such as a lease grant, may be gone, and the result says so. Each extension then reconciles its state with what nodes actually hold: namespace records (see [Namespace coordination](#namespace-coordination)) and the cache partition table (see [Failover and rebalancing](#failover-and-rebalancing)).
 
 > **Operator responsibility:** only call this when the named voters are known to be gone, for example because their processes were terminated. If they are merely partitioned, two control groups will exist.
 
 ## Leadership and fencing
 
-Core, every mode.
+Core, every profile.
 
 ### Node leases
 
@@ -387,7 +432,8 @@ Every node holds a node lease from the control group, renewed every `node_lease_
 What depends on the node lease:
 
 - Every lease the node holds: losing the node lease ends them.
-- In store modes, namespace leaders: they serve writes and `Linearizable` reads only while holding a valid node lease, which lets `force_recover` fence voters it can't reach. The cost is that namespace writes depend on reaching the control group at least once per `ttl`.
+- With the store, namespace leaders: they serve writes and `Linearizable` reads only while holding a valid node lease, which lets `force_recover` fence voters it can't reach. The cost is that namespace writes depend on reaching the control group at least once per `ttl`.
+- With the cache, partition primaries: they serve writes and `Primary` reads only while holding a valid node lease, which lets the control leader fail a partition over once that lease has expired. Cache writes have the same dependency on the control group.
 
 ### Leases
 
@@ -406,16 +452,16 @@ App-level leaders are leases in the control group, and each grant carries a fenc
 **Using the token.**
 
 - **External systems:** pass `lease.fencing_token()` with every write, and have the system reject any token lower than the highest it has seen. `FencingToken` is a `u64`, so most stores can compare it natively.
-- **quorumfs namespaces:** in store modes, quorumfs does this check itself. `kv.put_fenced(&lease, …)`, `Op`s in a fenced transaction, and `vol.write_fenced(&lease, …)` are rejected with `Fenced` once a newer holder of the same lease has written to that namespace (see [Fenced writes](#fenced-writes)).
+- **quorumfs namespaces:** with the store, quorumfs does this check itself. `kv.put_fenced(&lease, …)`, `Op`s in a fenced transaction, and `vol.write_fenced(&lease, …)` are rejected with `Fenced` once a newer holder of the same lease has written to that namespace (see [Fenced writes](#fenced-writes)). Caches don't check tokens in v1.
 - **Across recovery:** tokens strictly increase across grants and across control-group recovery.
 
 ![Fencing token layout (cluster epoch and log index), and a timeline in which a paused holder's stale write is rejected as Fenced](docs/diagrams/05-leases-and-fencing.svg)
 
 ## Replicated namespaces
 
-Everything from here to [Cluster config and operations](#cluster-config-and-operations) applies only in store modes. A **namespace** is one Raft group holding an ordered map from keys to values. Each KV store is a namespace of kind `Kv`, and each volume is a namespace of kind `Volume`. Both run the same state machine; the kind only changes the key rules and which API can open it.
+Everything from here to [Cache](#cache) applies only with the store, that is, with `kv` or `volumes`. A **namespace** is one Raft group holding an ordered map from keys to values. Each KV store is a namespace of kind `Kv`, and each volume is a namespace of kind `Volume`. Both run the same state machine; the kind only changes the key rules and which API can open it.
 
-![Example 6-node cluster across 3 zones: control group voters and KV and volume replicas, with a write forwarded to a namespace leader](docs/diagrams/04-cluster-topology.svg)
+![Example 6-node cluster across 3 zones: control group voters, KV and volume replicas, and cache partitions, with a write forwarded to a namespace leader](docs/diagrams/04-cluster-topology.svg)
 
 ### Namespace state machine
 
@@ -506,7 +552,7 @@ The control leader runs placement, repair, `leave()` hand-offs, `force_recover`,
 
 **Store entries** (`Store::Entry`), each applied only if its preconditions still hold:
 
-- `CreateNamespace`: rejected if the name exists, or if `kind = Volume` in KV mode.
+- `CreateNamespace`: rejected if the name exists, or if the profile lacks the kind's extension (a `Kv` namespace without `kv`, or a `Volume` without `volumes`).
 - `DeleteNamespace`.
 - `Reserve { node, bytes, record_version }`: applies only if the reservation fits and the record is unchanged.
 - `SetVoters { name, voters, record_version }`.
@@ -579,7 +625,7 @@ Survivors shut down their old Raft instances, and `GroupRouter` drops traffic fo
 
 ![force_recover in five steps, when it is refused, and the namespace before and after recovery](docs/diagrams/07-force-recover.svg)
 
-**Memory budget.** Each node's budget comes from `StoreOptions::kv(memory_budget)` or `StoreOptions::kv_and_volumes(memory_budget)`, and is shared by all namespaces the node hosts, of either kind.
+**Memory budget.** Each node's store budget comes from `store_memory`, and is shared by all namespaces the node hosts, of either kind. It is separate from the cache budget, so a cache never evicts to make room for a namespace, or the other way round.
 
 - **Per replica:** at placement, the control leader reserves `max_bytes + max_log_bytes` against the target's budget.
 - **Snapshot headroom:** each node also keeps headroom equal to its largest hosted `max_bytes`, for its one in-flight snapshot install. A lagging follower briefly holds both its old map and the incoming one.
@@ -599,7 +645,7 @@ The term alone is not a fence, because `leader_id_adv` allows more than one lead
 
 ## Key-value store
 
-KV and KV + volumes modes. The `Kv` handle turns calls into namespace commands.
+Feature `kv`. The `Kv` handle (crate `quorumfs-kv`) turns calls into namespace commands.
 
 **Keys and values.**
 
@@ -635,7 +681,7 @@ KV and KV + volumes modes. The `Kv` handle turns calls into namespace commands.
 
 ## File system (volumes)
 
-KV + volumes mode only. A volume is a namespace of kind `Volume`. `quorumfs-volume` is a thin layer that checks paths and turns file calls into namespace commands.
+Feature `volumes`. A volume is a namespace of kind `Volume`. `quorumfs-volume` is a thin layer over the store that checks paths and turns file calls into namespace commands. It doesn't depend on `quorumfs-kv`.
 
 | File call | Namespace command |
 | --- | --- |
@@ -657,41 +703,131 @@ KV + volumes mode only. A volume is a namespace of kind `Volume`. `quorumfs-volu
 - **Larger writes:** the default `max_write_bytes` is larger.
 - **File-shaped results and events:** results and events use file types.
 
-Everything else is shared with the KV store: replication, repair, recovery, quotas, read modes, conditional and fenced writes.
+Everything else is shared with KV namespaces through the store: replication, repair, recovery, quotas, read modes, conditional and fenced writes.
+
+## Cache
+
+Feature `cache`. A cache is a named, in-memory map from keys to values, partitioned across the cluster. Unlike a namespace, a cache isn't one Raft group held whole on each replica: its keys are split into partitions, each partition has copies on a few nodes, and writes are copied from a partition's primary to its backups without consensus. A cache can therefore grow with the cluster. In exchange, an entry may expire, be evicted, or vanish when every copy of its partition is lost.
+
+Keys follow the KV rules: 1 to 1,024 arbitrary bytes, otherwise `InvalidKey`.
+
+![Cache partitions: keys hash to partitions, the control group's partition table names each partition's primary and backups, and near caches sit on every node](docs/diagrams/10-cache-partitions.svg)
+
+### Partitions and the partition table
+
+- **Partitions:** every cache in a cluster uses the same `cache_partitions` partitions (default 256, fixed at bootstrap). A key's partition is `xxh3_64(key) mod cache_partitions`. The hash and its seed are part of the protocol, so every node and every version maps keys the same way.
+- **Partition table:** the control group holds one table for all caches: `partition → { epoch, copies: [ProcessId], in_sync: [ProcessId] }`. `copies[0]` is the primary. A cache with `replicas = r` uses the first `r` copies, and the table keeps as many copies as the largest `replicas` of any cache.
+- **One stream per partition:** a primary streams a partition's writes, for every cache, to the partition's backups. A backup in position `i` receives only the caches whose `replicas` is above `i`.
+- **Epochs:** every table change for a partition increments its epoch. Epochs carry `cluster_epoch` in their top bits, like tokens, so they never go backwards, including across control-group recovery.
+- **Placement:** the control leader assigns primaries and backups evenly across nodes, spreads a partition's copies across `spread_by` values (zones) when possible, and keeps every node within its cache budget.
+- **Distribution:** the control leader pushes each committed table change to every node. A request sent with a stale table reaches a node that isn't the primary, which answers `NotOwner { epoch }`; the handle refreshes its table and resends.
+
+### Writes and reads
+
+1. The handle hashes the key, finds the partition's primary in its table, and sends the command there, or handles it locally if this node is the primary. Cache commands carry `(client, seq)` like namespace commands.
+2. The primary checks that it holds a valid node lease and the partition's current epoch, and that the key and value fit `max_entry_bytes`. It applies the command to its copy, assigns the next version, and streams the change to the partition's in-sync backups.
+3. Once every in-sync backup has acknowledged, the write becomes visible to reads and the call returns its `CacheVersion`. The primary then sends invalidations to the near caches that hold the key.
+
+- **Retries apply once:** the session table of recent results per client is part of the partition's replicated state, so a resent `put_if` or `delete` takes effect once, even across a failover.
+- **Versions:** a `CacheVersion` is `(partition epoch, sequence)`, compared lexicographically, and the sequence restarts with each new epoch. A key's versions therefore only grow, across failovers too. `put_if(key, None, value)` creates only if absent.
+- **Slow backups:** if a backup doesn't acknowledge within `backup_timeout`, the primary proposes `ShrinkInSync { partition, epoch, process }` and waits for it to commit before acknowledging writes without that backup. Only in-sync copies can be promoted, so dropping a backup can never lose an acknowledged write. A backup that catches up rejoins with `ExpandInSync`.
+- **Reads:** `CacheRead::Primary` reads the primary, which returns only acknowledged writes; within the timing assumptions it never returns a value older than a completed write. `CacheRead::Nearest` reads the closest copy (same zone first), which may be stale. While a partition's primary is unreachable, primary reads fall back to an in-sync backup.
+- **TTL and eviction:** the primary decides both, and streams expiries and evictions to backups like deletes. TTLs travel as remaining durations, so no wall clock is involved. Each copy of a partition holds at most its share of the cache's `max_bytes` (`max_bytes / cache_partitions`), and the primary evicts approximately least-recently-used entries to stay under it. A full cache evicts; it never fails a write with `QuotaExceeded`.
+
+![Cache write path through the primary and in-sync backups, near-cache invalidation, and failover when a primary's node lease expires](docs/diagrams/11-cache-write-and-failover.svg)
+
+### Near cache
+
+A cache created with `near_cache(NearCache::new(max_bytes).max_staleness(d))` keeps a local copy of recently read entries on every node, so repeat reads skip the network. Whether a cache has a near cache, and its size and staleness, are fixed when the cache is created.
+
+- **Filling:** a `get` that misses the near cache reads the primary and keeps the result locally.
+- **Invalidation:** a node subscribes to the primaries of the partitions it holds near entries for. Each primary sends key invalidations after it acknowledges writes and deletes, and after expiries and evictions. A node drops all near entries of a partition when the partition's epoch changes or its subscription breaks.
+- **Bounded staleness:** invalidations are best-effort, so every near entry also expires `max_staleness` after it was read from the primary. A near read is never older than that.
+- **Own writes:** a node's own write or delete updates or drops its near entry before the call returns, so a node always reads its own writes.
+- **Bypass:** `get_with(key, CacheRead::Primary)` skips the near cache.
+- **Memory:** every node reserves the near cache's `max_bytes` from its cache budget when the cache is created.
+
+### Failover and rebalancing
+
+The control leader runs these. Every table change is a control-group entry whose precondition is the partition's expected epoch, so a deposed leader's stale change can't apply.
+
+- **Primary lost:** when the primary's process restarts (`Rename` with a new incarnation), or the control leader judges its node lease expired and then waits `node_lease_ttl × max_clock_drift` more, the leader promotes an in-sync backup, bumps the epoch and commits the new table. By then the old primary has stopped serving, because its node lease has lapsed. The leader prefers the backup with the highest version, which may also hold writes that were never acknowledged. Writes to the partition wait, up to their deadline, until the promotion. Primary reads fall back to backups meanwhile.
+- **Backup lost:** the primary drops it from the in-sync set, as for a slow backup. The control leader then assigns a new backup, which copies the partition from the primary, follows its live writes, and joins the in-sync set.
+- **No copy left:** with `replicas = 1`, or when no in-sync backup survives, the control leader assigns a new, empty primary. The partition's entries are lost, in every cache.
+- **Node joins:** the control leader moves partitions to it a few at a time until placement is even. A moving partition gets the new node as an extra copy, which copies the partition, follows its live writes, joins the in-sync set, and then replaces the old copy with one table change.
+- **`leave()`:** the node hands each of its partition copies off the same way before it exits, so no partition runs a copy short.
+- **Control-group recovery:** every node reports the partitions it holds with their epochs and versions, and the new control leader rebuilds the table from the highest epoch per partition before it makes any other change.
+
+### Cache config and failure semantics
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `max_bytes` | `u64` | required (`CacheConfig::new`) | Cap on keys plus values for one copy of the cache, across the cluster. Each copy of a partition holds at most `max_bytes / cache_partitions` and evicts to stay under it. Fixed at creation. |
+| `replicas` | `u8` | 2 | Copies of each partition: a primary plus `replicas − 1` backups. `1` means no backup. Creation fails with `NotEnoughReplicas` if fewer nodes can hold a copy. |
+| `default_ttl` | `Option<Duration>` | `None` | TTL for puts that don't set one. `None` keeps entries until they are deleted or evicted. |
+| `max_entry_bytes` | `u64` | 1 MiB | Largest key plus value; larger ones fail with `TooLarge`. |
+| `near_cache` | `Option<NearCache>` | `None` | A local copy on every node, with its own `max_bytes` and `max_staleness`. Fixed at creation. |
+| `default_read` | `CacheRead` | `Primary` | Read mode when the caller doesn't pass one. |
+| `spread_by` | `Option<String>` | `Some("zone")` | Node tag that a partition's copies are spread across when possible. |
+| `backup_timeout` | `Duration` | 1 s | How long a primary waits for a backup before removing it from the in-sync set. |
+
+**Memory budget.** Each node's cache budget comes from `cache_memory`, and is shared by all caches. When a cache is created, the control leader reserves on every node the near cache's `max_bytes`, plus `max_bytes / cache_partitions` for each partition copy the node holds for that cache. Creation fails with `NotEnoughCapacity` if any node's reservations would pass its budget. Rebalancing moves reservations along with the copies, and never moves a copy to a node it wouldn't fit.
+
+**Guarantees.**
+
+- **Durability:** an acknowledged write survives the loss of all but one in-sync copy of its partition, until it is overwritten, deleted, expired or evicted.
+- **Primary reads:** linearizable per key, within the timing assumptions.
+- **Other reads:** `Nearest` reads may be stale; near-cache reads are never older than `max_staleness`.
+- **Not provided:** no transactions, scans, watches or fenced writes on caches in v1. Caches never go to disk.
+
+**What survives what**
+
+| Event | Outcome |
+| --- | --- |
+| A backup dies | Writes to its partitions pause for up to `backup_timeout`, then continue on the remaining copies. A new backup is filled from the primary. |
+| A primary dies | Writes to its partitions wait until its node lease expires (about `node_lease_ttl`), then an in-sync backup is promoted. Reads are served from backups meanwhile. A restart fails over at once. |
+| Every copy of a partition dies | That partition's entries are lost, in every cache. A new, empty primary is assigned. |
+| A node leaves with `leave()` | Its partition copies are handed off first; nothing is lost. |
+| A network partition | Primaries on the side without the control group lose their node leases and stop serving; the side with it promotes backups. |
+| Control group loses its majority | Caches keep serving until node leases expire, then stop cluster-wide until `force_recover_control`. No failover or rebalancing meanwhile. |
+| Full cluster restart | Every cache is lost with the control group. Bootstrap a new cluster; `cluster.cache()` recreates each cache, empty. |
 
 ## Cluster config and operations
 
-| Field | Mode | Default | Meaning |
+| Field | Applies | Default | Meaning |
 | --- | --- | --- | --- |
-| `node_lease_ttl` | every | 10 s | Node lease length; renewed every `ttl / 3`. |
-| `lease_margin` | every | 2 s | Safety margin for node leases and leases. Must be at least `2 × ttl × max_clock_drift` plus the longest pause to tolerate. |
-| `max_clock_drift` | every | 1% | Assumed bound on monotonic clock-rate difference. |
-| `leave_timeout` | every | 5 min | How long `leave()` waits for a replacement target. |
-| `runtime` | every | `Dedicated { threads: 2 }` | See [Runtime isolation](#runtime-isolation). |
-| `StoreOptions` memory budget | store modes | required | Bytes this node may reserve for namespace replicas. |
+| `node_lease_ttl` | always | 10 s | Node lease length; renewed every `ttl / 3`. |
+| `lease_margin` | always | 2 s | Safety margin for node leases and leases. Must be at least `2 × ttl × max_clock_drift` plus the longest pause to tolerate. |
+| `max_clock_drift` | always | 1% | Assumed bound on monotonic clock-rate difference. |
+| `leave_timeout` | always | 5 min | How long `leave()` waits for a replacement target. |
+| `runtime` | always | `Dedicated { threads: 2 }` | See [Runtime isolation](#runtime-isolation). |
+| `store_memory` | `kv` or `volumes` | required | Bytes this node may reserve for namespace replicas. |
+| `cache_memory` | `cache` | required | Bytes this node may reserve for cache partitions and near caches. |
+| `cache_partitions` | `cache` | 256 | Partitions shared by every cache. Fixed at bootstrap. |
 
 **`cluster.leave()`** runs these steps:
 
 1. If this node is a control voter, the control leader adds a replacement voter and removes this node. If this node is the control leader, it transfers leadership first.
-2. In store modes, for each hosted namespace:
+2. With the store, for each hosted namespace:
    1. If this node is the leader, transfer leadership.
    2. Ask the control leader for a replacement. The namespace leader adds it as a learner, then promotes it and removes this node.
    3. Wait until the full replica count is restored.
-3. Release held leases and the node lease, then leave Foca.
+3. With the cache, for each partition copy this node holds: the control leader assigns a replacement, which copies the partition and joins the in-sync set; then a table change removes this node, moving the primary role first if this node holds it.
+4. Release held leases and the node lease, then leave Foca.
 
-Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoReplacementTarget` unless `LeaveOptions { shrink: true }` is set.
+Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoReplacementTarget` unless `LeaveOptions { shrink: true }` is set. With shrink, namespaces and partitions run one copy short until the node returns.
 
-**Correlated failures are the main risk.** Deploys, node pools and power events kill many nodes at once. Kubernetes guidance, for every mode:
+**Correlated failures are the main risk.** Deploys, node pools and power events kill many nodes at once. Kubernetes guidance, for every profile:
 
 - Use a `preStop` hook that calls `leave()`. Because `leave()` blocks until hand-off finishes, the rollout can't move on while this node's duties are still being transferred.
-- Set `terminationGracePeriodSeconds` above the time `leave()` needs: seconds in clustering mode, or the time to stream this node's largest namespaces in store modes. If the grace period kills `leave()`, the exit counts as a crash.
+- Set `terminationGracePeriodSeconds` above the time `leave()` needs: seconds for the core only, or the time to stream this node's largest namespaces and its cache partitions. If the grace period kills `leave()`, the exit counts as a crash.
 - Make the readiness probe `cluster.health()`: ready once joined and holding a node lease, so the next `leave()` has a target.
 - Use a PodDisruptionBudget with `maxUnavailable: 1`.
-- In store modes, run at least `replicas + 1` pods, or use `maxSurge: 1` so the rollout adds a spare. `health()` also reports the cluster's under-replicated namespace count for alerts and rollout tooling.
-- Spread pods across zones, so control voters and `spread_by` replicas land in different zones.
-- Every pod in one cluster must use the same mode. Apps that need different modes run separate clusters, each with its own `cluster_id`, seeds and ports.
+- With the store or the cache, run at least `replicas + 1` pods for the largest `replicas` in use, or use `maxSurge: 1` so the rollout adds a spare. `health()` also reports the cluster's under-replicated namespaces and partitions for alerts and rollout tooling.
+- Spread pods across zones, so control voters, `spread_by` replicas and partition copies land in different zones.
+- Every pod in one cluster must use the same profile. Apps that need different profiles run separate clusters, each with its own `cluster_id`, seeds and ports.
 
-**Clustering-mode failure summary.**
+**Core failure summary.**
 
 | Event | Outcome |
 | --- | --- |
@@ -704,83 +840,97 @@ Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoRep
 
 Wire and log encodings use postcard, which is not self-describing, so compatibility is explicit:
 
-- **Version negotiation:** every node advertises a supported range `[min_proto, max_proto]` and its mode in `NodeMeta` and in the first frame on each QUIC connection. Peers with no overlapping version, or a different mode, refuse to connect.
-- **Activating new versions:** the control group records `active_proto`. It is raised by a Raft write only after every member supports the new version. No node proposes a `StoreOp` variant, `Compare` variant, control or extension entry, or message newer than `active_proto`.
-- **Encoding rules:** enum variants are append-only. Never add fields to an existing message or entry; add a new variant or message instead.
-- **Snapshot formats:** snapshot streams and sink snapshots start with a format version, and readers support the current and previous formats.
-- **Supported upgrades:** rolling upgrades between adjacent minor versions (N ↔ N+1) within a mode. Features new in N+1 activate only once no N node remains.
+- **Version negotiation:** every node advertises a supported range `[min_proto, max_proto]` and its profile in `NodeMeta` and in the first frame on each QUIC connection. Peers with no overlapping version, or a different profile, refuse to connect.
+- **Activating new versions:** the control group records `active_proto`. It is raised by a Raft write only after every member supports the new version. No node proposes a `StoreOp` variant, `Compare` variant, control or extension entry, cache message, or other message newer than `active_proto`.
+- **Encoding rules:** enum variants are append-only. Never add fields to an existing message or entry; add a new variant or message instead. Extension entries are tagged by their fixed `ExtId`, so each extension evolves its own encoding independently.
+- **Partition hash:** the key-to-partition hash and its seed never change within a major version; changing them would move every cache key.
+- **Snapshot formats:** snapshot streams and sink snapshots start with a format version, and readers support the current and previous formats. Control snapshots version each extension section separately.
+- **Supported upgrades:** rolling upgrades between adjacent minor versions (N ↔ N+1) within a profile. Features new in N+1 activate only once no N node remains.
 
-**Changing mode.** A cluster's mode can't change in place. To move an app to a mode with more layers, bootstrap a new cluster in that mode, with a new `cluster_id` and ports, and move the app over. Lease tokens start over there, so external systems that check tokens must accept the new cluster's tokens; resetting their high-water mark is the app's decision. To keep KV data, export it with a snapshot sink and restore it into the new cluster with `restore_namespace`.
+**Changing profile.** A cluster's profile can't change in place. To add or remove an extension, bootstrap a new cluster with the new profile, a new `cluster_id` and new ports, and move the app over. Lease tokens start over there, so external systems that check tokens must accept the new cluster's tokens; resetting their high-water mark is the app's decision. To keep KV data or volumes, export them with a snapshot sink and restore them into the new cluster with `restore_namespace`. Caches start empty in the new cluster.
 
 ## Security
 
 - **Transport:** QUIC uses mutual TLS. Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. A self-signed mode exists only behind the `dev-insecure` feature.
-- **Gossip:** authenticated with HMAC and replay protection, as described under Foca. `cluster_id` and mode keep clusters that share a network apart.
-- **Operator calls:** `force_recover*`, `restore_namespace` and `delete_namespace` are Rust calls inside the app. quorumfs exposes no remote admin endpoint, so access control is the app's job.
-- **Data access:** any node in the cluster can read and write every namespace; there is no per-namespace access control in v1.
+- **Gossip:** authenticated with HMAC and replay protection, as described under Foca. `cluster_id` and profile keep clusters that share a network apart.
+- **Operator calls:** `force_recover*`, `restore_namespace`, `delete_namespace` and `delete_cache` are Rust calls inside the app. quorumfs exposes no remote admin endpoint, so access control is the app's job.
+- **Data access:** any node in the cluster can read and write every namespace and every cache; there is no per-namespace or per-cache access control in v1.
 
 ## Crate layout and dependencies
 
-A Cargo workspace with one public facade crate and internal crates per layer, so each layer can be tested alone. The dependency direction is strict and follows the layers: `quorumfs-volume` → `quorumfs-store` → `quorumfs-control`. Nothing depends on a crate above it, and the facade pulls in `quorumfs-store` only with `kv` and `quorumfs-volume` only with `volumes`.
+A Cargo workspace with one public facade crate and internal crates per part, so each can be tested alone. Extensions depend on the core and never on each other:
+
+- `quorumfs-kv` → `quorumfs-store` → `quorumfs-control`
+- `quorumfs-volume` → `quorumfs-store` → `quorumfs-control`
+- `quorumfs-cache` → `quorumfs-control`
+
+Nothing depends on a crate above it, and the facade pulls in each extension crate only with its feature.
 
 ```text
 quorumfs/
 ├── Cargo.toml                 # workspace
 ├── crates/
-│   ├── quorumfs/              # public facade: Cluster, Lease, errors, runtime; Kv behind `kv`; Volume behind `volumes`
+│   ├── quorumfs/              # public facade: Cluster, Lease, errors, runtime; Kv behind `kv`,
+│   │                          #   Volume behind `volumes`, Cache behind `cache`
 │   ├── quorumfs-membership/   # Foca runtime, NodeId, NodeMeta, gossip auth, discovery providers
-│   ├── quorumfs-transport/    # Transport trait; QUIC pool, framing, version/mode handshake, GroupId routing
+│   ├── quorumfs-transport/    # Transport trait; QUIC pool, framing, version/profile handshake, routing
 │   ├── quorumfs-raft/         # MemLogStore, RaftNetworkV2, GroupRouter, snapshot streaming (generic)
-│   ├── quorumfs-control/      # ControlState<E>, IDs, node leases, leases, ControlExtension, NoExtension
+│   ├── quorumfs-control/      # ControlState, extension registry, ControlExtension, IDs, node leases, leases
 │   ├── quorumfs-store/        # Store extension, NamespaceTree, sessions, fences, namespace manager,
-│   │                          #   placement/repair/recovery, forwarding, watches, sinks, Kv API
+│   │                          #   placement/repair/recovery, forwarding, watches, sinks
+│   ├── quorumfs-kv/           # KV API over store namespaces: keys, transactions, KvEvent
 │   ├── quorumfs-volume/       # file API over store namespaces: path rules, FileContent, FsEvent
+│   ├── quorumfs-cache/        # Cache extension, partition table, partition manager, in-sync replication,
+│   │                          #   failover, rebalancing, eviction, near cache, Cache API
 │   └── quorumfs-testkit/      # simulated cluster and network, fault injection, history checkers
 └── examples/
-    ├── leader-job.rs          # clustering mode (--no-default-features)
-    ├── config-store.rs        # KV mode (--no-default-features --features kv)
-    └── three-nodes.rs         # KV + volumes mode (default features)
+    ├── leader-job.rs          # core only (default features)
+    ├── session-cache.rs       # cache (--features cache)
+    ├── config-store.rs        # kv (--features kv)
+    └── three-nodes.rs         # kv + volumes + cache (--all-features)
 ```
 
-![Crate dependency graph grouped by feature flag, with external crates and the testkit](docs/diagrams/08-crates-and-features.svg)
+![Crate dependency graph: the core crates, the store shared by quorumfs-kv and quorumfs-volume, and quorumfs-cache directly on the core](docs/diagrams/08-crates-and-features.svg)
 
 | Dependency | Needed by | Used for |
 | --- | --- | --- |
-| `tokio` | every mode | Runtime, timers, channels |
-| `foca` 2 (`std`, `tracing`, `postcard-codec`), pinned in M0 | every mode | SWIM membership |
-| `openraft` 0.10 (`serde`), pinned in M0 | every mode | Raft for the control group and namespaces |
-| `quinn` + `rustls` | every mode | QUIC transport with mutual TLS |
-| `serde` + `postcard` | every mode | Wire and snapshot encoding |
-| `hmac` + `sha2` | every mode | Gossip authentication |
-| `bytes` | every mode | Shared buffers |
-| `hickory-resolver` | every mode | DNS discovery |
-| `tracing`, `metrics` | every mode | Observability |
-| `thiserror` | every mode | Error types |
-| `im` | `kv` feature | Persistent maps and chunk vectors for cheap snapshots |
+| `tokio` | core | Runtime, timers, channels |
+| `foca` 2 (`std`, `tracing`, `postcard-codec`), pinned in M0 | core | SWIM membership |
+| `openraft` 0.10 (`serde`), pinned in M0 | core | Raft for the control group and namespaces |
+| `quinn` + `rustls` | core | QUIC transport with mutual TLS |
+| `serde` + `postcard` | core | Wire and snapshot encoding |
+| `hmac` + `sha2` | core | Gossip authentication |
+| `bytes` | core | Shared buffers |
+| `hickory-resolver` | core | DNS discovery |
+| `tracing`, `metrics` | core | Observability |
+| `thiserror` | core | Error types |
+| `im` | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
+| `xxhash-rust` | `cache` | Key-to-partition hash |
 | `kube` | `k8s` feature | Kubernetes discovery |
 | `mdns-sd` | `mdns` feature | LAN discovery |
 | `proptest`, `turmoil` | dev | Property tests, simulated network |
 
 ## Milestones
 
-Ten phases, each ending in a test that proves it before the next one starts. Each mode is complete before work on the next layer begins:
+Twelve phases, each ending in a test that proves it before the next one starts. Each part is complete before work on the next begins:
 
-- clustering mode after M3;
-- KV mode after M6;
-- KV + volumes mode after M7.
+- the core after M3;
+- the cache after M5;
+- the key-value store after M8;
+- volumes after M9.
 
-Hand Claude Code one milestone at a time, with this doc in the repo as `docs/DESIGN.md`.
+Hand Claude Code one milestone at a time, with this doc in the repo.
 
-![Milestones M0 to M9 with their exit tests, and where each mode is complete](docs/diagrams/09-milestones.svg)
+![Milestones M0 to M11 with their exit tests, and where the core and each extension are complete](docs/diagrams/09-milestones.svg)
 
 **M0 — Workspace skeleton**
 
-- [ ] Create the workspace and crate stubs from the layout above; MSRV and edition pinned; `kv`, `volumes`, `k8s`, `mdns`, `dev-insecure` features declared, with `volumes` implying `kv`.
-- [ ] CI: `cargo fmt --check`, `clippy -D warnings`, and `cargo test` for three feature sets: `--no-default-features`, `--no-default-features --features kv`, and `--all-features`.
+- [ ] Create the workspace and crate stubs from the layout above; MSRV and edition pinned; `kv`, `volumes`, `cache`, `k8s`, `mdns`, `dev-insecure` features declared, with empty default features.
+- [ ] CI: `cargo fmt --check`, `clippy -D warnings`, and `cargo test` for five feature sets: none, `--features cache`, `--features kv`, `--features volumes`, and `--all-features`.
 - [ ] Pin exact `foca` and `openraft` versions; check every trait and method name in this doc against them and update the doc.
 - [ ] Check that the crate name is available; publish it with 0.1.0, not as a placeholder.
 
-* Exit: CI green on an empty workspace in all three feature sets.
+* Exit: CI green on an empty workspace in all five feature sets.
 
 **M1 — Testkit and membership**
 
@@ -788,15 +938,15 @@ Hand Claude Code one milestone at a time, with this doc in the repo as `docs/DES
 - [ ] Dedicated runtime and channel-based API plumbing.
 - [ ] `NodeId` with incarnation and renewal, seed query for `seen`, Foca runtime task over UDP, `DelayQueue` timers, gossip HMAC with replay window.
 - [ ] Static and DNS discovery; periodic re-announce to seeds.
-- [ ] `NodeMeta` broadcast with mode, and the `cluster.events()` stream.
+- [ ] `NodeMeta` broadcast with profile, and the `cluster.events()` stream.
 
 * Exit: 5 simulated nodes converge; a killed node is reported down; a restarted node produces `Rename` with a new incarnation, even after its wall clock steps backwards; a node paused past suspicion produces `Rename` with the same incarnation.
 
 **M2 — Control group**
 
 - [ ] `quorumfs-raft`: `MemLogStore` (passes openraft's storage test suite), QUIC `RaftNetworkV2`, `GroupRouter`, streamed snapshots.
-- [ ] `ControlState<E>` with `NoExtension`; explicit bootstrap recording `cluster_id`, mode and `cluster_epoch`; Raft ID allocation; `ProcessId → RaftNodeId` map.
-- [ ] Mode and version checks in gossip and the QUIC handshake; `ModeMismatch` from `join()` and `.bootstrap()`.
+- [ ] `ControlState` with the extension registry: `Ext { id, payload }` entries and per-extension snapshot sections; explicit bootstrap recording `cluster_id`, profile and `cluster_epoch`; Raft ID allocation; `ProcessId → RaftNodeId` map.
+- [ ] Profile and version checks in gossip and the QUIC handshake; `ProfileMismatch` from `join()` and `.bootstrap()`.
 - [ ] Control-voter self-repair; control part of `leave()`; node leases.
 
 * Exit:
@@ -804,9 +954,10 @@ Hand Claude Code one milestone at a time, with this doc in the repo as `docs/DES
   - Under random kills, one node at a time, Raft IDs stay unique and the voter set repairs itself.
   - Node leases survive control-leader changes.
   - A second `.bootstrap()` node started into an existing cluster joins it.
-  - Nodes in each pair of different modes refuse each other, with no Raft traffic exchanged.
+  - Nodes with different profiles refuse each other, with no Raft traffic exchanged.
+  - Two test extensions registered together apply and snapshot their entries, and neither changes the encoding of the core's entries or the other's.
 
-**M3 — Leases and fencing (clustering mode complete)**
+**M3 — Leases and fencing (core complete)**
 
 - [ ] `lead()`, compare-and-set grants, batched leader-confirmed renewal, `lost()`, `release()`, epoch-prefixed tokens, reserved `quorumfs/` names.
 - [ ] `health()`; the `leader-job` example.
@@ -814,13 +965,41 @@ Hand Claude Code one milestone at a time, with this doc in the repo as `docs/DES
 * Exit:
   - Under partitions and control-leader changes, tokens strictly increase and no two grants share a token.
   - With drift and pauses within the assumptions, no holder believes it holds a lease after the control leader would grant it to someone else.
-  - `leader-job` runs with `--no-default-features`, and the dependency tree contains no `quorumfs-store`, `quorumfs-volume` or `im`.
+  - `leader-job` runs with default features, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `im`.
 
-**M4 — One replicated namespace**
+**M4 — Cache partitions and replication**
+
+- [ ] The `Cache` control extension: cache records and lifecycle (open or create, `ConfigMismatch`, `delete_cache`), the partition table with epochs, placement with zone spread, cache memory reservations.
+- [ ] Key hashing, routing with `NotOwner` refresh, sending commands from any node.
+- [ ] Primary-to-backup streaming with in-sync sets, `ShrinkInSync` and `ExpandInSync`, versions, retries applied once.
+- [ ] Failover on restart or node-lease expiry; TTLs and approximate-LRU eviction decided by the primary.
+- [ ] Cache API: `get`, `put`, `put_with_ttl`, `put_if`, `delete`, read modes.
+
+* Exit:
+  - 256 partitions are spread evenly, and no two copies of a partition share a zone when zones allow.
+  - With `replicas = 2`, killing primaries one at a time while clients write and retry loses no acknowledged write and applies no command twice.
+  - A paused former primary never serves a write after its partition has failed over.
+  - A slow backup leaves the in-sync set and is never promoted while out of sync.
+  - No copy holds more than its share of `max_bytes`, and no node reserves more than its cache budget.
+
+**M5 — Cache complete**
+
+- [ ] Rebalancing when nodes join; partition hand-off in `leave()`.
+- [ ] Near cache: invalidation subscriptions, `max_staleness`, own-write handling.
+- [ ] The `session-cache` example.
+
+* Exit:
+  - Adding nodes moves partitions until placement is even, with writes continuing and none lost.
+  - A rolling restart with `leave()` loses no acknowledged write.
+  - Primary reads pass a per-key linearizability check under faults.
+  - Near reads are never older than `max_staleness`, even with invalidations dropped, and a node always reads its own writes.
+  - `session-cache` runs with `--features cache`, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `im`.
+
+**M6 — One replicated namespace**
 
 - [ ] `Command`, `StoreOp` (`Put`, `Append`, `Delete`, `Move`), session table, versions, `NamespaceTree` with chunked values and O(1) snapshots.
 - [ ] The `Store` control extension: namespace records and lifecycle (open or create, `ConfigMismatch`, `delete_namespace`), memory reservations with preconditions, placement with zone spread.
-- [ ] `StoreOptions::kv`; basic `Kv` API (`get`, `put`, `delete`, `scan`); forwarding from nodes that hold no replica.
+- [ ] `.with(Kv)` and `store_memory`; basic `Kv` API (`get`, `put`, `delete`, `scan`); forwarding from nodes that hold no replica.
 
 * Exit:
   - A 3-replica namespace is placed on 3 distinct nodes across zones.
@@ -830,7 +1009,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo as `docs/DES
   - Concurrent placements never exceed a budget.
   - Every node can read and write every namespace.
 
-**M5 — Repair, leave and recovery**
+**M7 — Repair, leave and recovery**
 
 - [ ] Foca events → grace timer, or immediate on restart → add learner → promote and remove.
 - [ ] Namespace part of `leave()`, with `leave_timeout` and `shrink`.
@@ -843,7 +1022,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo as `docs/DES
   - `force_recover` is refused for a partitioned minority while the majority is alive.
   - After real majority loss, old voters stop acknowledging before the new group accepts writes.
 
-**M6 — Key-value store complete (KV mode complete)**
+**M8 — Key-value store complete**
 
 - [ ] `put_if`, `delete_if`, `append`, `range`, `txn` with `Compare`, fence table with `put_fenced` and fenced transactions, `watch`/`watch_from` with `Resync`, read modes, quotas, size limits, key rules, typed errors.
 - [ ] The `config-store` example.
@@ -852,68 +1031,73 @@ Hand Claude Code one milestone at a time, with this doc in the repo as `docs/DES
   - A proptest of random command sequences, including transactions and retries, matches a model.
   - The linearizability checker passes on KV histories under faults.
   - A paused former lease holder's fenced writes are rejected after a new holder writes.
-  - `config-store` runs with `--no-default-features --features kv`, and the dependency tree contains no `quorumfs-volume`.
+  - `config-store` runs with `--features kv`, and the dependency tree contains no `quorumfs-volume` or `quorumfs-cache`.
 
-**M7 — File system (KV + volumes mode complete)**
+**M9 — File system (volumes complete)**
 
-- [ ] `StoreOptions::kv_and_volumes`; `Volume` namespaces with path rules checked in apply; `write`, `write_if`, `write_fenced`, `append`, `rename`, `delete`, `read`, `list`, `watch`; `FileContent`, `FsEvent`.
+- [ ] `.with(Volumes)`; `Volume` namespaces with path rules checked in apply; `write`, `write_if`, `write_fenced`, `append`, `rename`, `delete`, `read`, `list`, `watch`; `FileContent`, `FsEvent`.
 
 * Exit:
   - A proptest of random file operations matches a model `BTreeMap`.
   - The linearizability checker passes on whole-volume histories under faults.
-  - A KV-mode cluster rejects volume creation.
-  - KV namespaces and volumes coexist in one KV + volumes cluster, sharing one memory budget.
+  - A cluster without `volumes` rejects volume creation, and one without `kv` rejects KV namespaces.
+  - KV namespaces and volumes coexist in one cluster with both, sharing one store budget.
+  - A `--features volumes` build contains no `quorumfs-kv` or `quorumfs-cache`.
 
-**M8 — Durability, upgrades and security**
+**M10 — Durability, upgrades and security**
 
 - [ ] Snapshot sink trait with a directory implementation, covering namespaces and namespace records; `restore_namespace`; restore after bootstrap.
-- [ ] `force_recover_control()` with namespace-record reconciliation.
-- [ ] Protocol ranges, `active_proto`, versioned snapshot formats.
+- [ ] `force_recover_control()` with namespace-record and partition-table reconciliation.
+- [ ] Protocol ranges, `active_proto`, versioned snapshot formats and extension sections.
 - [ ] Mutual TLS on QUIC.
 
 * Exit:
-  - A full cluster restart restores from the sink, losing only writes after the last snapshot.
-  - Control-group majority loss is recovered with no reuse of Raft IDs or tokens, in every mode.
-  - A mixed N / N+1 cluster passes the chaos suite in each mode.
+  - A full cluster restart restores namespaces from the sink, losing only writes after the last snapshot.
+  - Control-group majority loss is recovered with no reuse of Raft IDs, tokens or partition epochs, in every tested profile.
+  - A mixed N / N+1 cluster passes the chaos suite in every tested profile.
 
-**M9 — Hardening and 0.1.0**
+**M11 — Hardening and 0.1.0**
 
-- [ ] `metrics`: under-replicated seconds, repair duration, elections, lease renewals, memory reserved vs used, rejected fenced writes.
+- [ ] `metrics`: under-replicated seconds, repair duration, elections, lease renewals, memory reserved vs used, rejected fenced writes, cache hit ratio, near-cache hit ratio, evictions, failovers, in-sync shrinks.
 - [ ] Election stability with the dedicated runtime while the app's runtime is saturated.
-- [ ] Rustdoc for the public API, with a "choosing a mode" page; three examples; README.
+- [ ] Rustdoc for the public API, with a "choosing extensions" page; four examples; README.
 
-* Exit: chaos suite green in every mode; publish 0.1.0.
+* Exit: chaos suite green in every tested profile; publish 0.1.0.
 
 ## Testing strategy
 
-Correctness is proven by invariants checked over recorded histories in a simulated, fault-injected cluster, not by happy-path tests alone. Every layer is tested in every mode that includes it.
+Correctness is proven by invariants checked over recorded histories in a simulated, fault-injected cluster, not by happy-path tests alone. With three independent extensions there are eight profiles; the **tested profiles** are the core alone, each extension alone, and all three together. Every part is tested in every tested profile that includes it.
 
 **Layers**
 
 - Unit and property:
   - `NodeId` conflict ordering.
-  - Control-entry apply, including lease compare-and-set and store preconditions, against a model.
+  - Control-entry apply, including lease compare-and-set and extension preconditions, against a model.
+  - The extension registry: each extension's entries round-trip, and adding an extension leaves the core's and other extensions' encodings unchanged.
   - `NamespaceTree::apply` against a model ordered map with proptest, covering every `StoreOp`, transactions, fences, quotas, resent commands, and key and path rules.
-- Storage conformance: openraft's storage test suite on `MemLogStore` with `ControlState<NoExtension>`, `ControlState<Store>` and `NamespaceTree`.
+  - A cache partition copy against a model map with proptest, covering every cache command, TTLs, eviction, resent commands and version order.
+  - The key-to-partition hash against pinned test vectors.
+- Storage conformance: openraft's storage test suite on `MemLogStore` with `ControlState` holding no extension, `Store`, `Cache`, and both, and with `NamespaceTree`.
 - Determinism: control and namespace state hashes are compared at equal applied indexes throughout every simulation run.
-- Simulation: `quorumfs-testkit` runs N nodes in one process, all in the same mode. All traffic goes through the `Transport` trait's seeded simulation, with controllable clocks (drift, pauses). Use `turmoil` for the UDP gossip path where it fits. Running quinn itself under turmoil would need a custom `AsyncUdpSocket`, so QUIC is covered by a smaller set of real-network integration tests instead.
+- Simulation: `quorumfs-testkit` runs N nodes in one process, all with the same profile. All traffic goes through the `Transport` trait's seeded simulation, with controllable clocks (drift, pauses). Use `turmoil` for the UDP gossip path where it fits. Running quinn itself under turmoil would need a custom `AsyncUdpSocket`, so QUIC is covered by a smaller set of real-network integration tests instead.
 - History checking: every client op is logged with start time, end time and result.
   - Lease histories are checked for token order and overlap.
   - Namespace histories, both KV and volumes, are checked for linearizability over the whole namespace as one map, covering every operation, transactions included. The model applies each resent command once.
-- Build checks: CI asserts that the clustering build has no `quorumfs-store`, `quorumfs-volume` or `im` in its dependency tree, and that the KV build has no `quorumfs-volume`.
+  - Cache histories are checked per key: primary reads and acknowledged writes for linearizability, and near-cache reads for staleness of at most `max_staleness`. The model allows entries to disappear only through expiry, eviction, or the loss of every copy of their partition.
+- Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `im`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `im`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`.
 
 **Fault scenarios**
 
-- Every mode:
-  - Start a node in each other mode against a running cluster, and a `.bootstrap()` node next to a cluster in another mode (expect `ModeMismatch` and no Raft traffic).
+- Every tested profile:
+  - Start a node with each other tested profile against a running cluster, and a `.bootstrap()` node next to a cluster with another profile (expect `ProfileMismatch` and no Raft traffic).
   - Restart a node on the same address (expect `Rename` with a new incarnation), including with its wall clock stepped backwards.
-  - Pause a node past Foca's suspicion timeout (expect `Rename` with the same incarnation and no replacement before `replace_after`).
+  - Pause a node past Foca's suspicion timeout (expect `Rename` with the same incarnation, and no replacement or failover before its timers or node lease run out).
   - Kill or pause the lease holder; partition it away; kill the control leader during a grant.
   - Control group majority loss, then `force_recover_control()`.
   - Rolling restart of every node with `leave()`.
   - Saturate the app's runtime.
   - Mixed-version cluster during a rolling upgrade.
-- Store modes:
+- With the store:
   - Kill the leader mid-write and mid-transaction while clients retry.
   - Partition a minority; partition the leader away from a majority.
   - Pause a lease holder, grant the lease elsewhere, then let the old holder issue fenced writes (expect `Fenced`).
@@ -924,14 +1108,23 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - Fill a namespace to `max_bytes`; exceed `max_log_bytes` with a slow follower.
   - Slow snapshot transfer while writes continue.
   - Watches across leader changes and replica replacement (expect no gaps except `Resync`).
+- With the cache:
+  - Kill a primary mid-write while clients retry; kill a backup; restart a node holding primaries.
+  - Pause a primary past its node lease, let its partitions fail over, then wake it (expect it to serve nothing).
+  - Slow a backup past `backup_timeout` (expect `ShrinkInSync`, then `ExpandInSync` once it catches up).
+  - Partition a minority holding primaries away from the control group.
+  - Add nodes, and remove them with `leave()`, under load.
+  - Fill a cache past `max_bytes` (expect eviction, never `QuotaExceeded`); TTLs across a failover.
+  - Drop invalidation messages (expect near reads still within `max_staleness`).
+  - Kill the control leader mid-rebalance.
 
 **Invariants**
 
-- A cluster never contains nodes of different modes, and no Raft message crosses modes.
+- A cluster never contains nodes with different profiles, and no Raft or cache message crosses profiles.
 - A Raft node ID is never assigned twice, including across control-group recovery.
 - Lease tokens strictly increase, including across control-group recovery, and no two grants share one.
-- Replicas with the same applied index have identical state, in every group and every mode.
-- In store modes:
+- Replicas with the same applied index have identical state, in every group and every profile.
+- With the store:
   - No acknowledged write is lost while a majority of a namespace's voters stays alive.
   - `Linearizable` reads never return a value older than a completed write.
   - A resent command takes effect at most once.
@@ -939,28 +1132,49 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - A fenced write with a token lower than one already recorded never applies.
   - A node's reservations never exceed its memory budget.
   - After `force_recover` completes, the old group acknowledges no further writes (within the timing assumptions).
+- With the cache:
+  - Partition epochs strictly increase, including across control-group recovery.
+  - At most one node serves writes for a partition at a time (within the timing assumptions).
+  - An acknowledged write is on every in-sync copy of its partition, and only an in-sync copy is ever promoted.
+  - A key's versions strictly increase, and a resent cache command takes effect at most once.
+  - A node's cache reservations never exceed its cache budget, and no copy holds more than its share of `max_bytes`.
+  - A near read is never older than `max_staleness`.
 
 ## Open questions
 
-- [ ] Plugins: stabilize `ControlExtension` and the namespace state-machine interface, so apps can supply their own replicated state machines next to KV and volumes?
+- [ ] Plugins: stabilize `ControlExtension` and the extension registry, so apps can supply their own extensions next to KV, volumes and cache?
+- [ ] Enable an extension on a running cluster: record it with a control entry once every node supports it, the way `active_proto` is raised, instead of moving to a new cluster?
+- [ ] Read-through and write-through caches: a cache API that loads misses from, and writes changes through to, a KV namespace or an app-supplied loader and writer, set per cache.
 - [ ] Pluggable storage backends for namespaces (for example, a disk-backed engine for KV), behind a `NamespaceStorage` trait?
 - [ ] Large KV namespaces: split a namespace into key ranges across several Raft groups, to go beyond one node's memory?
 - [ ] Keys bound to a lease (removed when the lease is lost), for service registries?
 - [ ] Multi-version reads and consistent multi-page scans?
-- [ ] Per-namespace access control?
-- [ ] In store modes, a per-node opt-out of hosting replicas, for nodes short on memory?
-- [ ] An in-place migration to a mode with more layers that keeps leases, tokens and data, instead of a new cluster?
+- [ ] Per-namespace and per-cache access control?
+- [ ] A per-node opt-out of hosting namespace replicas or cache partitions, for nodes short on memory?
+- [ ] Cache: fenced writes with lease tokens, as namespaces have?
+- [ ] Cache: watches, or invalidation by key prefix? Keys are hashed, so prefix operations touch every partition.
+- [ ] Cache: eviction policies beyond approximate LRU, such as W-TinyLFU?
+- [ ] Cache: changing `cache_partitions` on a running cluster?
 - [ ] Control group size: fixed 3, or 5 once the cluster has 5+ nodes in 3+ zones?
 - [ ] Large files: chunk a value across several log entries to lift `max_write_bytes`?
 - [ ] An async replication mode for higher write throughput, accepting loss of recent writes?
 - [ ] Many namespaces: when per-group heartbeats get too costly, coalesce them per node pair, or move to an engine built for multi-raft?
-- [ ] Live reconfiguration: changing `replicas` or `max_bytes` on an existing namespace, as a log entry so apply stays deterministic.
+- [ ] Live reconfiguration: changing `replicas` or `max_bytes` on an existing namespace or cache, as a control entry so apply stays deterministic.
 - [ ] Let a namespace opt out of node leases, so it keeps accepting writes while the control group is down, at the price of no `force_recover`?
 - [ ] Automatic bootstrap (for example `bootstrap_expect(n)`) as a convenience over explicit `.bootstrap()`, and how to make it partition-safe.
 - [ ] Snapshot sink targets beyond a local directory (S3 and others) and their format.
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 5: cache extension and composable profiles**
+
+- **Profiles replace modes:** the clustering core is always present, and `kv`, `volumes` and `cache` are independent extensions added with `.with(…)` in any combination. A cluster's profile is fixed at bootstrap; nodes with a different profile get `ProfileMismatch` (formerly `ModeMismatch`), and calling an API whose extension isn't in the profile returns `NotEnabled`.
+- **Cache extension:** partitioned in-memory caches with one partition table in the control group, primary-to-backup replication with in-sync sets, configurable replicas, TTLs, approximate-LRU eviction, failover on node-lease expiry, and an optional near cache per cache with bounded staleness. Caches never go to disk.
+- **Extension registry:** the control group holds one state and snapshot section per extension, and extension entries are tagged with a fixed `ExtId`, so extensions compose without changing each other's encodings.
+- **Crates and features:** `quorumfs-kv` is split out of `quorumfs-store`, so `volumes` no longer brings in the KV API, and `quorumfs-cache` is new. Default features are now empty (core only). Memory is set with `store_memory` and `cache_memory` instead of `StoreOptions`.
+- **Milestones:** now twelve, with the core complete at M3, the cache at M5, KV at M8 and volumes at M9. CI checks five feature sets.
+- **Open questions:** read-through and write-through caching, enabling an extension on a running cluster, and several cache follow-ups.
 
 **Revision 4: key-value store layer**
 

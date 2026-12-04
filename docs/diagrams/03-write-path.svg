@@ -26,7 +26,7 @@
   </defs>
   <rect width="1200" height="990" fill="#ffffff"/>
 
-  <text x="40" y="48" class="h1">Write path (store modes)</text>
+  <text x="40" y="48" class="h1">Write path · KV namespaces and volumes</text>
   <text x="40" y="74" class="sub"><tspan class="m">kv.put</tspan> or <tspan class="m">vol.write</tspan> called on any node. KV namespaces and volumes take exactly the same path.</text>
 
   <!-- lifeline heads -->

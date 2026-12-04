@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900">
+  <title>quorumfs — cache write path and failover</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:16px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .b{font-size:13px}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .mx{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:11.5px}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .badge{font-size:12px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .cache{fill:#8b1a5e}.amb{fill:#8a4a08}
+    .halo{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/></marker>
+    <marker id="ahc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#bf3989"/></marker>
+  </defs>
+  <rect width="1200" height="900" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Cache write path and failover</text>
+  <text x="40" y="74" class="sub">One hop to the partition's primary, a copy to each in-sync backup, no Raft. Failover waits until the old primary's node lease has run out.</text>
+
+  <!-- heads -->
+  <rect x="50" y="100" width="220" height="56" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="160" y="124" class="bb c">Any node</text><text x="160" y="143" class="xs c">app + Cache handle + near cache</text>
+  <rect x="390" y="100" width="220" height="56" rx="10" fill="#fcebf4" stroke="#bf3989" stroke-width="1.5"/>
+  <text x="500" y="124" class="bb c">Primary of P17</text><text x="500" y="143" class="xs c">node 3 · zone b</text>
+  <rect x="690" y="100" width="220" height="56" rx="10" fill="#fdf5f9" stroke="#bf3989"/>
+  <text x="800" y="124" class="bb c">In-sync backup</text><text x="800" y="143" class="xs c">node 5 · zone c</text>
+  <rect x="950" y="100" width="220" height="56" rx="10" fill="#ffffff" stroke="#bf3989" stroke-dasharray="5 3"/>
+  <text x="1060" y="124" class="bb c">Other nodes' near caches</text><text x="1060" y="143" class="xs c">holding session/42</text>
+
+  <g stroke="#aeb6bf" stroke-width="1.2" stroke-dasharray="5 5">
+    <line x1="160" y1="156" x2="160" y2="600"/>
+    <line x1="500" y1="156" x2="500" y2="600"/>
+    <line x1="800" y1="156" x2="800" y2="600"/>
+    <line x1="1060" y1="156" x2="1060" y2="600"/>
+  </g>
+
+  <!-- 1 route -->
+  <rect x="40" y="172" width="290" height="80" rx="10" fill="#ffffff" stroke="#1f2328" stroke-width="1.2"/>
+  <circle cx="60" cy="192" r="11" fill="#1f2328"/><text x="60" y="196" class="badge">1</text>
+  <text x="80" y="197" class="bb">Route the key</text>
+  <text x="58" y="220" class="mx">P17 = xxh3_64(key) mod 256</text>
+  <text x="58" y="239" class="mx">primary = table[P17].copies[0]</text>
+
+  <text x="330" y="276" class="m c halo">put("session/42", v)</text>
+  <line x1="160" y1="286" x2="498" y2="286" stroke="#1f2328" stroke-width="1.6" marker-end="url(#ah)"/>
+  <text x="330" y="304" class="xs c halo">same (client, seq) on every retry</text>
+
+  <!-- 2 checks -->
+  <rect x="375" y="318" width="250" height="114" rx="10" fill="#ffffff" stroke="#bf3989" stroke-width="1.5"/>
+  <circle cx="395" cy="338" r="11" fill="#1f2328"/><text x="395" y="342" class="badge">2</text>
+  <text x="415" y="343" class="bb">Primary checks, applies</text>
+  <text x="393" y="366" class="s">✓ holds a valid node lease</text>
+  <text x="393" y="385" class="s">✓ current epoch for P17</text>
+  <text x="393" y="404" class="s">✓ fits max_entry_bytes</text>
+  <text x="393" y="423" class="s">apply · version = (epoch, seq)</text>
+
+  <!-- slow backup note -->
+  <rect x="870" y="318" width="300" height="100" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="888" y="342" class="bb">A backup goes quiet?</text>
+  <text x="888" y="363" class="s">After backup_timeout the primary commits</text>
+  <text x="888" y="381" class="s"><tspan class="m">ShrinkInSync</tspan>, then acks without it.</text>
+  <text x="888" y="399" class="s">Only in-sync copies can be promoted.</text>
+
+  <!-- 3 stream -->
+  <circle cx="540" cy="452" r="11" fill="#1f2328"/><text x="540" y="456" class="badge">3</text>
+  <text x="660" y="456" class="b c halo">stream the change</text>
+  <line x1="500" y1="468" x2="798" y2="468" stroke="#bf3989" stroke-width="1.8" marker-end="url(#ahc)"/>
+  <line x1="800" y1="494" x2="502" y2="494" stroke="#bf3989" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#ahc)"/>
+  <text x="650" y="488" class="xs c halo">ack</text>
+
+  <!-- 4 visible + return -->
+  <circle cx="480" cy="520" r="11" fill="#1f2328"/><text x="480" y="524" class="badge">4</text>
+  <text x="330" y="524" class="b c halo">every in-sync copy has it → visible</text>
+  <line x1="500" y1="538" x2="162" y2="538" stroke="#1f2328" stroke-width="1.6" stroke-dasharray="7 4" marker-end="url(#ah)"/>
+  <text x="330" y="556" class="m c halo">Ok(CacheVersion)</text>
+  <text x="160" y="574" class="xs c halo">own near entry updated</text>
+
+  <!-- 5 invalidate -->
+  <circle cx="830" cy="566" r="11" fill="#bf3989"/><text x="830" y="570" class="badge">5</text>
+  <text x="940" y="570" class="b c halo cache">invalidate session/42</text>
+  <line x1="500" y1="584" x2="1058" y2="584" stroke="#bf3989" stroke-width="1.6" stroke-dasharray="2 4" marker-end="url(#ahc)"/>
+  <text x="1160" y="612" class="xs e">best-effort; entries also expire after max_staleness</text>
+
+  <!-- ===== failover ===== -->
+  <line x1="40" y1="630" x2="1160" y2="630" stroke="#d0d7de"/>
+  <text x="40" y="660" class="h">Failover when node 3, the primary of P17, dies</text>
+
+  <text x="306" y="688" class="xs">node 3 dies (MemberDown)</text>
+  <text x="766" y="688" class="xs">control leader promotes node 5</text>
+  <rect x="40" y="696" width="260" height="36" rx="6" fill="#fcebf4" stroke="#bf3989"/>
+  <text x="170" y="719" class="s c cache">node 3 primary · epoch 1:9</text>
+  <rect x="300" y="696" width="460" height="36" fill="#fff8e6" stroke="#d9730d"/>
+  <text x="530" y="719" class="s c amb">writes to P17 wait · reads served by node 5</text>
+  <rect x="760" y="696" width="400" height="36" rx="6" fill="#fcebf4" stroke="#bf3989"/>
+  <text x="960" y="719" class="s c cache">node 5 primary · epoch 1:10 · new backup fills</text>
+  <g stroke="#1f2328" stroke-width="1.5"><line x1="300" y1="676" x2="300" y2="738"/><line x1="760" y1="676" x2="760" y2="738"/></g>
+  <path d="M 300 742 L 300 750 L 760 750 L 760 742" fill="none" stroke="#57606a" stroke-width="1.3"/>
+  <text x="530" y="768" class="xs c">until node 3's node lease has expired, plus a clock-drift allowance: by then node 3 has stopped serving</text>
+
+  <g transform="translate(40,786)">
+    <rect width="360" height="96" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="18" y="26" class="bb">Restart instead of crash</text>
+    <text x="18" y="48" class="s">Rename with a new incarnation: node 3's copies</text>
+    <text x="18" y="66" class="s">are empty, so node 5 is promoted at once.</text>
+  </g>
+  <g transform="translate(420,786)">
+    <rect width="360" height="96" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="18" y="26" class="bb">After promotion</text>
+    <text x="18" y="48" class="s">A new backup copies P17 from node 5, follows its</text>
+    <text x="18" y="66" class="s">live writes, then joins the in-sync set.</text>
+  </g>
+  <g transform="translate(800,786)">
+    <rect width="360" height="96" rx="10" fill="#fdecec" stroke="#e7b3b8"/>
+    <text x="18" y="26" class="bb">replicas = 1</text>
+    <text x="18" y="48" class="s">No backup to promote: a new, empty primary is</text>
+    <text x="18" y="66" class="s">assigned, and P17's entries are lost.</text>
+  </g>
+</svg>

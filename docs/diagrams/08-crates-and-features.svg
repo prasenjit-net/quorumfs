@@ -1,10 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="810" viewBox="0 0 1200 810">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="830" viewBox="0 0 1200 830">
   <title>quorumfs — crates and feature flags</title>
   <style>
     text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
     .h1{font-size:26px;font-weight:700}
     .sub{font-size:14px;fill:#57606a}
-    .h{font-size:15px;font-weight:600}
     .bb{font-size:13px;font-weight:600}
     .s{font-size:12px;fill:#424a53}
     .xs{font-size:11px;fill:#57606a}
@@ -13,44 +12,57 @@
     .pill{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:11px;fill:#424a53}
     .band{font-size:11px;font-weight:700;letter-spacing:.06em}
     .c{text-anchor:middle}.e{text-anchor:end}
-    .core{fill:#1e3a8a}.kv{fill:#0b5d47}.vol{fill:#8a4a08}
+    .core{fill:#1e3a8a}.kv{fill:#0b5d47}.vol{fill:#8a4a08}.cache{fill:#8b1a5e}.store{fill:#2b4560}
   </style>
   <defs>
     <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/></marker>
   </defs>
-  <rect width="1200" height="810" fill="#ffffff"/>
+  <rect width="1200" height="830" fill="#ffffff"/>
 
   <text x="40" y="48" class="h1">Crates and feature flags</text>
-  <text x="40" y="74" class="sub">Dependencies point down only: quorumfs-volume → quorumfs-store → quorumfs-control. Nothing depends on a crate above it.</text>
+  <text x="40" y="74" class="sub">Extensions depend on the core, never on each other. kv and volumes share quorumfs-store; quorumfs-cache sits directly on the core.</text>
 
   <!-- bands -->
-  <rect x="40" y="196" width="1120" height="96" rx="12" fill="#fdf0e1" opacity=".55"/>
-  <text x="56" y="218" class="band vol">FEATURE volumes</text>
-  <text x="56" y="236" class="xs">default · implies kv</text>
-  <rect x="40" y="300" width="1120" height="96" rx="12" fill="#e3f5ef" opacity=".6"/>
-  <text x="56" y="322" class="band kv">FEATURE kv</text>
-  <text x="56" y="340" class="xs">KV and KV + volumes modes</text>
-  <rect x="40" y="404" width="1120" height="316" rx="12" fill="#e8eefc" opacity=".5"/>
-  <text x="56" y="426" class="band core">EVERY MODE (CORE)</text>
-  <text x="56" y="444" class="xs">clustering builds stop here</text>
+  <rect x="40" y="186" width="1120" height="200" rx="12" fill="#f6f8fa"/>
+  <text x="56" y="208" class="band" style="fill:#57606a">EXTENSIONS</text>
+  <text x="56" y="336" class="xs">store: pulled in</text>
+  <text x="56" y="352" class="xs">by kv or volumes</text>
+  <rect x="40" y="402" width="1120" height="328" rx="12" fill="#e8eefc" opacity=".5"/>
+  <text x="56" y="424" class="band core">CORE · EVERY PROFILE</text>
+  <text x="56" y="442" class="xs">core-only builds stop here</text>
 
   <!-- facade -->
-  <rect x="420" y="104" width="360" height="66" rx="12" fill="#1f2328"/>
-  <text x="600" y="132" class="crate c" style="fill:#ffffff">quorumfs</text>
-  <text x="600" y="153" class="xs c" style="fill:#d0d7de">public facade: Cluster, Lease · Kv · Volume · errors</text>
+  <rect x="420" y="104" width="360" height="60" rx="12" fill="#1f2328"/>
+  <text x="600" y="130" class="crate c" style="fill:#ffffff">quorumfs</text>
+  <text x="600" y="150" class="xs c" style="fill:#d0d7de">public facade: Cluster, Lease · Kv · Volume · Cache · errors</text>
 
-  <!-- crates -->
-  <rect x="440" y="216" width="320" height="56" rx="10" fill="#ffffff" stroke="#d9730d" stroke-width="1.8"/>
-  <text x="600" y="240" class="crate c vol">quorumfs-volume</text>
-  <text x="600" y="259" class="xs c">file API: path rules, FileContent, FsEvent</text>
+  <!-- extension crates -->
+  <rect x="120" y="214" width="280" height="56" rx="10" fill="#ffffff" stroke="#0f8a6a" stroke-width="1.8"/>
+  <text x="260" y="238" class="crate c kv">quorumfs-kv</text>
+  <text x="260" y="257" class="xs c">KV API: keys, transactions, KvEvent</text>
 
-  <rect x="440" y="320" width="320" height="56" rx="10" fill="#ffffff" stroke="#0f8a6a" stroke-width="1.8"/>
-  <text x="600" y="344" class="crate c kv">quorumfs-store</text>
-  <text x="600" y="363" class="xs c">Store extension, NamespaceTree, repair, Kv API</text>
+  <rect x="440" y="214" width="280" height="56" rx="10" fill="#ffffff" stroke="#d9730d" stroke-width="1.8"/>
+  <text x="580" y="238" class="crate c vol">quorumfs-volume</text>
+  <text x="580" y="257" class="xs c">file API: path rules, FileContent, FsEvent</text>
 
-  <rect x="440" y="424" width="320" height="56" rx="10" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.8"/>
-  <text x="600" y="448" class="crate c core">quorumfs-control</text>
-  <text x="600" y="467" class="xs c">ControlState&lt;E&gt;, Raft IDs, node leases, leases</text>
+  <rect x="280" y="314" width="280" height="56" rx="10" fill="#ffffff" stroke="#4c6a8a" stroke-width="1.8"/>
+  <text x="420" y="338" class="crate c store">quorumfs-store</text>
+  <text x="420" y="357" class="xs c">Store extension, NamespaceTree, repair</text>
+  <rect x="228" y="331" width="40" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="248" y="346" class="pill c">im</text>
+  <line x1="268" y1="342" x2="280" y2="342" stroke="#8c959f" stroke-dasharray="3 3"/>
+
+  <rect x="800" y="214" width="280" height="156" rx="10" fill="#ffffff" stroke="#bf3989" stroke-width="1.8"/>
+  <text x="940" y="238" class="crate c cache">quorumfs-cache</text>
+  <text x="818" y="264" class="s">Cache extension (ExtId 2)</text>
+  <text x="818" y="283" class="s">partition table, in-sync streams</text>
+  <text x="818" y="302" class="s">failover, rebalancing</text>
+  <text x="818" y="321" class="s">eviction, near cache, Cache API</text>
+  <rect x="818" y="336" width="96" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="866" y="351" class="pill c">xxhash-rust</text>
+
+  <!-- core crates -->
+  <rect x="480" y="424" width="320" height="56" rx="10" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.8"/>
+  <text x="640" y="448" class="crate c core">quorumfs-control</text>
+  <text x="640" y="467" class="xs c">ControlState, extension registry, IDs, leases</text>
 
   <rect x="300" y="540" width="280" height="56" rx="10" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.8"/>
   <text x="440" y="564" class="crate c core">quorumfs-raft</text>
@@ -66,23 +78,26 @@
 
   <!-- edges -->
   <g stroke="#1f2328" stroke-width="1.6" fill="none">
-    <line x1="600" y1="170" x2="600" y2="214" marker-end="url(#ah)"/>
-    <path d="M 780 128 L 830 128 L 830 348 L 762 348" marker-end="url(#ah)"/>
-    <path d="M 780 152 L 860 152 L 860 452 L 762 452" marker-end="url(#ah)"/>
-    <line x1="600" y1="272" x2="600" y2="318" marker-end="url(#ah)"/>
-    <line x1="600" y1="376" x2="600" y2="422" marker-end="url(#ah)"/>
-    <path d="M 520 480 L 520 510 L 460 510 L 460 538" marker-end="url(#ah)"/>
-    <path d="M 680 480 L 680 510 L 760 510 L 760 538" marker-end="url(#ah)"/>
-    <path d="M 440 362 L 330 362 L 330 538" marker-end="url(#ah)"/>
-    <line x1="440" y1="596" x2="440" y2="642" marker-end="url(#ah)"/>
+    <path d="M 470 164 V 180 H 260 V 212" marker-end="url(#ah)"/>
+    <path d="M 580 164 V 212" marker-end="url(#ah)"/>
+    <path d="M 730 164 V 180 H 940 V 212" marker-end="url(#ah)"/>
+    <path d="M 780 134 H 1130 V 452 H 802" marker-end="url(#ah)"/>
+    <path d="M 260 270 V 292 H 380 V 312" marker-end="url(#ah)"/>
+    <path d="M 580 270 V 292 H 460 V 312" marker-end="url(#ah)"/>
+    <path d="M 520 370 V 394 H 600 V 422" marker-end="url(#ah)"/>
+    <path d="M 340 370 V 538" marker-end="url(#ah)"/>
+    <path d="M 940 370 V 394 H 720 V 422" marker-end="url(#ah)"/>
+    <path d="M 560 480 V 510 H 480 V 538" marker-end="url(#ah)"/>
+    <path d="M 720 480 V 510 H 780 V 538" marker-end="url(#ah)"/>
+    <path d="M 440 596 V 642" marker-end="url(#ah)"/>
   </g>
-  <text x="608" y="196" class="xs">if volumes</text>
-  <text x="822" y="250" class="xs e">if kv</text>
-  <text x="868" y="300" class="xs">always</text>
+  <text x="360" y="175" class="xs c">if kv</text>
+  <text x="588" y="198" class="xs">if volumes</text>
+  <text x="840" y="175" class="xs c">if cache</text>
+  <text x="1136" y="300" class="xs">always</text>
 
   <!-- external crates -->
   <g>
-    <rect x="370" y="324" width="52" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="396" y="339" class="pill c">im</text><line x1="422" y1="335" x2="440" y2="335" stroke="#8c959f" stroke-dasharray="3 3"/>
     <rect x="168" y="557" width="116" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="226" y="572" class="pill c">openraft 0.10</text>
     <line x1="284" y1="568" x2="300" y2="568" stroke="#8c959f" stroke-dasharray="3 3"/>
     <rect x="168" y="661" width="116" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="226" y="676" class="pill c">quinn + rustls</text>
@@ -95,17 +110,17 @@
   </g>
 
   <!-- testkit -->
-  <rect x="950" y="430" width="190" height="170" rx="12" fill="#ffffff" stroke="#57606a" stroke-width="1.4" stroke-dasharray="6 4"/>
-  <text x="966" y="456" class="crate" style="font-size:13px">quorumfs-testkit</text>
-  <text x="966" y="474" class="xs">dev-only</text>
-  <text x="966" y="500" class="s">simulated cluster and</text>
-  <text x="966" y="518" class="s">network, clocks with</text>
-  <text x="966" y="536" class="s">drift and pauses, fault</text>
-  <text x="966" y="554" class="s">injection, history</text>
-  <text x="966" y="572" class="s">checkers</text>
+  <rect x="960" y="540" width="180" height="160" rx="12" fill="#ffffff" stroke="#57606a" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <text x="976" y="566" class="crate" style="font-size:13px">quorumfs-testkit</text>
+  <text x="976" y="584" class="xs">dev-only</text>
+  <text x="976" y="610" class="s">simulated cluster and</text>
+  <text x="976" y="628" class="s">network, clocks with</text>
+  <text x="976" y="646" class="s">drift and pauses, fault</text>
+  <text x="976" y="664" class="s">injection, history</text>
+  <text x="976" y="682" class="s">checkers</text>
 
   <!-- footer -->
-  <rect x="40" y="736" width="1120" height="56" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="58" y="759" class="s"><tspan class="bb">Every mode:</tspan> tokio · serde + postcard · bytes · tracing · metrics · thiserror.   <tspan class="bb">Other features:</tspan> <tspan class="m">k8s</tspan>, <tspan class="m">mdns</tspan>, <tspan class="m">dev-insecure</tspan> (self-signed TLS).</text>
-  <text x="58" y="780" class="s"><tspan class="bb">CI checks:</tspan> the clustering build has no quorumfs-store, quorumfs-volume or im; the KV build has no quorumfs-volume.</text>
+  <rect x="40" y="748" width="1120" height="62" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="58" y="772" class="s"><tspan class="bb">Core deps:</tspan> tokio · serde + postcard · bytes · tracing · metrics · thiserror. <tspan class="bb">Default features:</tspan> none (core only). <tspan class="bb">Others:</tspan> <tspan class="m">k8s</tspan>, <tspan class="m">mdns</tspan>, <tspan class="m">dev-insecure</tspan>.</text>
+  <text x="58" y="794" class="s"><tspan class="bb">CI checks:</tspan> core build has no extension crate or im · cache build has no store, kv, volume or im · kv build has no volume or cache · volumes build has no kv or cache.</text>
 </svg>

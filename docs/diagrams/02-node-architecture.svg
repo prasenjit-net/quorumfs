@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="910" viewBox="0 0 1200 910">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="934" viewBox="0 0 1200 934">
   <title>quorumfs — node architecture</title>
   <style>
     text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
@@ -8,29 +8,32 @@
     .bb{font-size:13px;font-weight:600}
     .s{font-size:12px;fill:#424a53}
     .xs{font-size:11px;fill:#57606a}
-    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:11px}
     .mx{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:11px;fill:#57606a}
     .chip{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:14px;font-weight:700}
     .c{text-anchor:middle}.e{text-anchor:end}
-    .core{fill:#1e3a8a}.kv{fill:#0b5d47}.vol{fill:#8a4a08}.foca{fill:#5b2daf}
-    .halo{paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round}
+    .core{fill:#1e3a8a}.kv{fill:#0b5d47}.vol{fill:#8a4a08}.foca{fill:#5b2daf}.cache{fill:#8b1a5e}.store{fill:#2b4560}
+    .halo{paint-order:stroke;stroke:#fafbfc;stroke-width:5px;stroke-linejoin:round}
   </style>
   <defs>
     <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
     </marker>
   </defs>
-  <rect width="1200" height="910" fill="#ffffff"/>
+  <rect width="1200" height="934" fill="#ffffff"/>
 
   <text x="40" y="48" class="h1">quorumfs — node architecture</text>
-  <text x="40" y="74" class="sub">What runs inside every app instance. Colored parts exist only in the modes that include them.</text>
+  <text x="40" y="74" class="sub">What runs inside every app instance. Colored parts exist only when the cluster's profile includes their extension.</text>
 
   <!-- legend -->
-  <rect x="740" y="30" width="14" height="14" rx="3" fill="#e8eefc" stroke="#3b5bdb"/><text x="762" y="42" class="s">core · every mode</text>
-  <rect x="740" y="54" width="14" height="14" rx="3" fill="#e3f5ef" stroke="#0f8a6a"/><text x="762" y="66" class="s">KV and KV + volumes modes</text>
-  <rect x="950" y="30" width="14" height="14" rx="3" fill="#fdf0e1" stroke="#d9730d"/><text x="972" y="42" class="s">KV + volumes mode only</text>
-  <rect x="950" y="54" width="14" height="14" rx="3" fill="#f3eefc" stroke="#8250df"/><text x="972" y="66" class="s">membership (Foca)</text>
+  <rect x="40" y="92" width="14" height="14" rx="3" fill="#e8eefc" stroke="#3b5bdb"/><text x="62" y="104" class="s">core · every profile</text>
+  <rect x="210" y="92" width="14" height="14" rx="3" fill="#e6edf5" stroke="#4c6a8a"/><text x="232" y="104" class="s">store · kv or volumes</text>
+  <rect x="385" y="92" width="14" height="14" rx="3" fill="#e3f5ef" stroke="#0f8a6a"/><text x="407" y="104" class="s">kv</text>
+  <rect x="450" y="92" width="14" height="14" rx="3" fill="#fdf0e1" stroke="#d9730d"/><text x="472" y="104" class="s">volumes</text>
+  <rect x="550" y="92" width="14" height="14" rx="3" fill="#fcebf4" stroke="#bf3989"/><text x="572" y="104" class="s">cache</text>
+  <rect x="630" y="92" width="14" height="14" rx="3" fill="#f3eefc" stroke="#8250df"/><text x="652" y="104" class="s">membership (Foca)</text>
 
+  <g transform="translate(0,24)">
   <!-- process frame -->
   <rect x="40" y="96" width="1120" height="724" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="60" y="120" class="xs">APP INSTANCE — ONE PROCESS</text>
@@ -45,20 +48,24 @@
   <text x="92" y="256" class="h">quorumfs API</text>
   <text x="92" y="276" class="mx">crate: quorumfs</text>
 
-  <rect x="290" y="236" width="180" height="52" rx="10" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.5"/>
-  <text x="380" y="259" class="chip c core">Cluster</text><text x="380" y="277" class="xs c">membership · events · ops</text>
-  <rect x="490" y="236" width="180" height="52" rx="10" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.5"/>
-  <text x="580" y="259" class="chip c core">Lease</text><text x="580" y="277" class="xs c">leadership · fencing token</text>
-  <rect x="700" y="236" width="170" height="52" rx="10" fill="#e3f5ef" stroke="#0f8a6a" stroke-width="1.5"/>
-  <text x="785" y="259" class="chip c kv">Kv</text><text x="785" y="277" class="xs c">key-value namespace</text>
-  <rect x="890" y="236" width="230" height="52" rx="10" fill="#fdf0e1" stroke="#d9730d" stroke-width="1.5"/>
-  <text x="1005" y="259" class="chip c vol">Volume</text><text x="1005" y="277" class="xs c">files in a volume</text>
+  <rect x="290" y="236" width="130" height="52" rx="10" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.5"/>
+  <text x="355" y="259" class="chip c core">Cluster</text><text x="355" y="277" class="xs c">membership · ops</text>
+  <rect x="430" y="236" width="130" height="52" rx="10" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.5"/>
+  <text x="495" y="259" class="chip c core">Lease</text><text x="495" y="277" class="xs c">leadership · tokens</text>
+  <rect x="580" y="236" width="145" height="52" rx="10" fill="#e3f5ef" stroke="#0f8a6a" stroke-width="1.5"/>
+  <text x="652" y="259" class="chip c kv">Kv</text><text x="652" y="277" class="xs c">key-value</text>
+  <rect x="735" y="236" width="145" height="52" rx="10" fill="#fdf0e1" stroke="#d9730d" stroke-width="1.5"/>
+  <text x="807" y="259" class="chip c vol">Volume</text><text x="807" y="277" class="xs c">files</text>
+  <rect x="900" y="236" width="220" height="52" rx="10" fill="#fcebf4" stroke="#bf3989" stroke-width="1.5"/>
+  <text x="1010" y="259" class="chip c cache">Cache</text><text x="1010" y="277" class="xs c">partitioned cache</text>
 
-  <!-- file API -->
-  <line x1="1005" y1="288" x2="1005" y2="328" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
-  <rect x="890" y="330" width="230" height="62" rx="10" fill="#fdf0e1" stroke="#d9730d" stroke-width="1.5"/>
-  <text x="908" y="355" class="bb vol">File API</text><text x="972" y="355" class="mx">quorumfs-volume</text>
-  <text x="908" y="377" class="s">file ops → namespace ops</text>
+  <!-- thin API layers -->
+  <rect x="580" y="330" width="145" height="62" rx="10" fill="#e3f5ef" stroke="#0f8a6a" stroke-width="1.5"/>
+  <text x="596" y="355" class="bb kv">KV API</text><text x="596" y="376" class="mx">quorumfs-kv</text>
+  <rect x="735" y="330" width="145" height="62" rx="10" fill="#fdf0e1" stroke="#d9730d" stroke-width="1.5"/>
+  <text x="751" y="355" class="bb vol">File API</text><text x="751" y="376" class="mx">quorumfs-volume</text>
+  <rect x="900" y="330" width="220" height="62" rx="10" fill="#fcebf4" stroke="#bf3989" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="916" y="355" class="bb cache">Near cache · optional</text><text x="916" y="376" class="s">local copies, bounded staleness</text>
 
   <text x="86" y="404" class="xs">calls cross into the runtime over channels</text>
 
@@ -67,10 +74,16 @@
   <text x="86" y="442" class="xs" font-weight="600">QUORUMFS RUNTIME · OWN TOKIO THREADS</text>
 
   <!-- arrows API -> runtime parts -->
-  <line x1="380" y1="288" x2="380" y2="458" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
-  <line x1="580" y1="288" x2="580" y2="458" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
-  <line x1="785" y1="288" x2="785" y2="458" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
-  <line x1="1005" y1="392" x2="1005" y2="458" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <g stroke="#57606a" stroke-width="1.5">
+    <line x1="355" y1="288" x2="355" y2="458" marker-end="url(#ah)"/>
+    <line x1="495" y1="288" x2="495" y2="458" marker-end="url(#ah)"/>
+    <line x1="652" y1="288" x2="652" y2="328" marker-end="url(#ah)"/>
+    <line x1="652" y1="392" x2="652" y2="458" marker-end="url(#ah)"/>
+    <line x1="807" y1="288" x2="807" y2="328" marker-end="url(#ah)"/>
+    <line x1="807" y1="392" x2="807" y2="458" marker-end="url(#ah)"/>
+    <line x1="1010" y1="288" x2="1010" y2="328" marker-end="url(#ah)"/>
+    <line x1="1010" y1="392" x2="1010" y2="458" marker-end="url(#ah)"/>
+  </g>
 
   <!-- Foca -->
   <rect x="90" y="460" width="160" height="310" rx="12" fill="#f3eefc" stroke="#8250df" stroke-width="1.5"/>
@@ -87,50 +100,66 @@
   <text x="269" y="512" class="xs c">events</text>
 
   <!-- Control group -->
-  <rect x="290" y="460" width="380" height="120" rx="12" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.5"/>
-  <text x="310" y="488" class="h core">Control group</text>
-  <text x="656" y="488" class="mx e">quorumfs-control</text>
-  <text x="310" y="510" class="m">ControlState&lt;E: ControlExtension&gt;</text>
-  <text x="310" y="532" class="s">3 voters across zones · one Raft group</text>
-  <text x="310" y="551" class="s">Raft IDs · node leases · leases + tokens</text>
-  <text x="310" y="570" class="s">E = NoExtension in clustering mode</text>
+  <rect x="290" y="460" width="270" height="120" rx="12" fill="#e8eefc" stroke="#3b5bdb" stroke-width="1.5"/>
+  <text x="308" y="488" class="h core">Control group</text>
+  <text x="308" y="510" class="m">ControlState + registry</text>
+  <text x="308" y="532" class="s">3 voters across zones · Raft</text>
+  <text x="308" y="551" class="s">IDs · node leases · leases</text>
+  <text x="308" y="570" class="mx">quorumfs-control</text>
 
-  <!-- extension plug -->
-  <line x1="670" y1="520" x2="700" y2="520" stroke="#0f8a6a" stroke-width="2"/>
-  <circle cx="685" cy="520" r="4" fill="#0f8a6a"/>
+  <!-- Store -->
+  <rect x="580" y="460" width="300" height="120" rx="12" fill="#e6edf5" stroke="#4c6a8a" stroke-width="1.5"/>
+  <text x="598" y="488" class="h store">Store · namespaces</text>
+  <text x="866" y="488" class="mx e">quorumfs-store</text>
+  <text x="598" y="510" class="m">ExtId 1 · Store extension</text>
+  <text x="598" y="532" class="s">one Raft group per hosted namespace</text>
+  <text x="598" y="551" class="s">NamespaceTree · sessions · fences</text>
+  <text x="598" y="570" class="s">placement · repair · watches</text>
 
-  <!-- Namespace manager -->
-  <rect x="700" y="460" width="420" height="120" rx="12" fill="#e3f5ef" stroke="#0f8a6a" stroke-width="1.5"/>
-  <text x="720" y="488" class="h kv">Namespace manager</text>
-  <text x="1106" y="488" class="mx e">quorumfs-store</text>
-  <text x="720" y="510" class="m">impl ControlExtension for Store</text>
-  <text x="720" y="532" class="s">one Raft group per hosted namespace (KV or volume)</text>
-  <text x="720" y="551" class="s">NamespaceTree: im::OrdMap + session + fence tables</text>
-  <text x="720" y="570" class="s">placement · repair · forwarding · watches</text>
+  <!-- Cache -->
+  <rect x="900" y="460" width="220" height="120" rx="12" fill="#fcebf4" stroke="#bf3989" stroke-width="1.5"/>
+  <text x="918" y="488" class="h cache">Cache</text>
+  <text x="1106" y="488" class="mx e">quorumfs-cache</text>
+  <text x="918" y="510" class="m">ExtId 2 · Cache extension</text>
+  <text x="918" y="532" class="s">partition copies held here</text>
+  <text x="918" y="551" class="s">primary → in-sync backups</text>
+  <text x="918" y="570" class="s">TTL · LRU eviction</text>
 
-  <line x1="480" y1="580" x2="480" y2="608" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
-  <line x1="910" y1="580" x2="910" y2="608" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <!-- extension registry bus -->
+  <path d="M 540 580 V 597 H 1010 V 580 M 730 597 V 580" fill="none" stroke="#3b5bdb" stroke-width="2"/>
+  <circle cx="540" cy="580" r="4" fill="#3b5bdb"/><circle cx="730" cy="580" r="4" fill="#3b5bdb"/><circle cx="1010" cy="580" r="4" fill="#3b5bdb"/>
+  <text x="892" y="614" class="xs core">extension registry</text>
+
+  <!-- to openraft -->
+  <line x1="420" y1="580" x2="420" y2="620" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <line x1="640" y1="586" x2="640" y2="608" stroke="#fafbfc" stroke-width="7"/>
+  <line x1="640" y1="580" x2="640" y2="620" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
 
   <!-- openraft -->
-  <rect x="290" y="610" width="830" height="66" rx="12" fill="#eef1f4" stroke="#6e7781" stroke-width="1.5"/>
-  <text x="310" y="636"><tspan class="h">openraft 0.10</tspan><tspan class="s">  +  shared Raft plumbing</tspan></text>
-  <text x="1106" y="636" class="mx e">quorumfs-raft</text>
-  <text x="310" y="658" class="s">MemLogStore (log in RAM) · RaftNetworkV2 over QUIC · GroupRouter (GroupId → group) · streamed snapshots</text>
+  <rect x="290" y="622" width="590" height="62" rx="12" fill="#f3f4f6" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="308" y="647"><tspan class="h">openraft 0.10</tspan><tspan class="s">  +  shared Raft plumbing</tspan></text>
+  <text x="866" y="647" class="mx e">quorumfs-raft</text>
+  <text x="308" y="669" class="s">MemLogStore (log in RAM) · RaftNetworkV2 · GroupRouter · streamed snapshots</text>
 
-  <line x1="705" y1="676" x2="705" y2="702" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+  <line x1="585" y1="684" x2="585" y2="710" stroke="#57606a" stroke-width="1.5" marker-end="url(#ah)"/>
+
+  <!-- cache streams bypass Raft -->
+  <line x1="1060" y1="580" x2="1060" y2="710" stroke="#bf3989" stroke-width="1.5" marker-end="url(#ah)"/>
+  <text x="1052" y="660" class="xs e cache">partition streams, no Raft</text>
 
   <!-- transport -->
-  <rect x="290" y="704" width="830" height="66" rx="12" fill="#eef1f4" stroke="#6e7781" stroke-width="1.5"/>
-  <text x="310" y="730" class="h">Transport · QUIC</text>
-  <text x="1106" y="730" class="mx e">quorumfs-transport</text>
-  <text x="310" y="752" class="s">quinn + rustls, mutual TLS · one connection per peer pair carries every group · version and mode handshake</text>
+  <rect x="290" y="712" width="830" height="58" rx="12" fill="#f3f4f6" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="308" y="737" class="h">Transport · QUIC</text>
+  <text x="1106" y="737" class="mx e">quorumfs-transport</text>
+  <text x="308" y="757" class="s">quinn + rustls, mutual TLS · one connection per peer pair carries every Raft group and cache stream · version and profile handshake</text>
 
   <!-- network -->
   <line x1="170" y1="772" x2="170" y2="844" stroke="#8250df" stroke-width="1.5" marker-start="url(#ah)" marker-end="url(#ah)"/>
   <text x="180" y="812" class="xs">UDP :7946 · gossip</text>
   <line x1="705" y1="772" x2="705" y2="844" stroke="#57606a" stroke-width="1.5" marker-start="url(#ah)" marker-end="url(#ah)"/>
-  <text x="715" y="812" class="xs">QUIC :7947 · Raft, forwarded requests, snapshots</text>
+  <text x="715" y="812" class="xs">QUIC :7947 · Raft, cache streams, forwarded requests, snapshots</text>
 
   <rect x="40" y="846" width="1120" height="44" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-dasharray="5 4"/>
-  <text x="600" y="873" class="s c">Other nodes in the same cluster (same <tspan class="m">cluster_id</tspan> and mode)</text>
+  <text x="600" y="873" class="s c">Other nodes in the same cluster (same <tspan class="m">cluster_id</tspan> and profile)</text>
+  </g>
 </svg>
