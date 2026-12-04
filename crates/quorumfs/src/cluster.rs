@@ -502,9 +502,9 @@ impl Health {
 /// How [`Cluster::leave_with`] hands off this node's duties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeaveOptions {
-    /// Leave even if no node can take over: the control group and cache partitions (and
-    /// later, namespaces) run one copy short until a node returns, and one more failure
-    /// can stall them.
+    /// Leave even if no node can take over: the control group, cache partitions and
+    /// namespaces run one copy short until a node returns, and one more failure can stall
+    /// them.
     pub shrink: bool,
 }
 
@@ -752,6 +752,28 @@ impl Cluster {
             .await??)
     }
 
+    /// Start namespace `name` again from its most up-to-date surviving replica, after a
+    /// majority of its replicas was lost at once and the namespace stalled. An explicit
+    /// operator call; it needs the control group's majority.
+    ///
+    /// The lost replicas' processes are evicted: they never serve again, and must restart
+    /// to rejoin. Once their node leases have run out, the namespace starts again under a
+    /// new epoch from the survivor's state, and repair adds replicas back. Writes the lost
+    /// replicas held that the survivor doesn't are gone: the result says from which
+    /// revision on that may be.
+    ///
+    /// Fails with [`Error::RecoveryRefused`] while a majority of the replicas holds node
+    /// leases (the namespace isn't stalled; this node may be cut off from it), or while
+    /// none does.
+    #[cfg(feature = "kv")]
+    pub async fn force_recover(&self, name: &str) -> Result<crate::Recovery, Error> {
+        let node = self.store_node()?;
+        let owned = name.to_owned();
+        Ok(self
+            .on_runtime(async move { node.store_node().force_recover(&owned).await })
+            .await??)
+    }
+
     #[cfg(feature = "kv")]
     fn store_node(&self) -> Result<Arc<Inner>, Error> {
         match self.inner.inner.store {
@@ -773,7 +795,7 @@ impl Cluster {
     }
 
     /// Leave the cluster. With the cache, this node's partition copies move to other nodes
-    /// first. If this node is a control voter, another node takes its place next (a leader
+    /// first; with the store, its namespace replicas do. If this node is a control voter, another node takes its place next (a leader
     /// hands its leadership over before that); then the node lease ends, and the node tells
     /// a few peers it is leaving and stops gossiping.
     ///
@@ -805,14 +827,21 @@ impl Cluster {
                         Err(e) => return Err(e.into()),
                     }
                 }
+                #[cfg(feature = "kv")]
+                if let Some(store) = &inner.store {
+                    match store.drain(options.shrink, timeout).await {
+                        Ok(()) => {}
+                        // Leave anyway: its replicas are replaced once it is gone.
+                        Err(_) if options.shrink => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 inner.control.leave(options.shrink, timeout).await?;
                 inner.membership.leave().await?;
                 #[cfg(feature = "cache")]
                 if let Some(cache) = &inner.cache {
                     cache.abort();
                 }
-                // Namespace hand-off before leaving comes with replica repair (M7): until
-                // then, a leaving node's namespaces run one replica short.
                 #[cfg(feature = "kv")]
                 if let Some(store) = &inner.store {
                     store.abort();

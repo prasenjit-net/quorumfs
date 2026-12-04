@@ -568,6 +568,11 @@ impl<T: Transport> Control<T> {
         self.inner.group.read(|s| s.lease(name).cloned())
     }
 
+    /// How long a node lease lasts after a renewal.
+    pub fn node_lease_ttl(&self) -> Duration {
+        self.inner.settings.node_lease_ttl
+    }
+
     /// On the leader, whether `process`'s node lease has expired; `None` elsewhere.
     pub fn node_lease_expired(&self, process: &ProcessId) -> Option<bool> {
         self.inner.lease_expired(process)

@@ -15,14 +15,15 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! Status: milestone M6. The core is complete (membership, the control group, node
+//! Status: milestone M7. The core is complete (membership, the control group, node
 //! leases, and leases with fencing tokens), and so is the cache, enabled with
 //! `.with(Extension::Cache)` and the `cache` feature: partitions, replication, failover,
-//! rebalancing, hand-off on `leave()`, and near caches. The key-value store has its first
-//! part, enabled with `.with(Extension::Kv)` and the `kv` feature: replicated namespaces
-//! placed across zones, with `get`, `put`, `append`, `delete` and `scan` from any node.
-//! Replica repair, `leave()` hand-off and the rest of the KV API come next, then volumes
-//! (see `DESIGN.md` in the repository).
+//! rebalancing, hand-off on `leave()`, and near caches. The key-value store, enabled with
+//! `.with(Extension::Kv)` and the `kv` feature, has replicated namespaces placed across
+//! zones, with `get`, `put`, `append`, `delete` and `scan` from any node; lost replicas are
+//! replaced, `leave()` hands replicas off, and `force_recover` restarts a namespace that
+//! lost its majority. The rest of the KV API comes next, then volumes (see `DESIGN.md` in
+//! the repository).
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -68,7 +69,7 @@ pub use cluster::{
 pub use error::Error;
 pub use event::{ClusterEvent, Events};
 #[cfg(feature = "kv")]
-pub use kv::{Kv, KvConfig, KvEntry, KvPage, ReadMode, Version};
+pub use kv::{Kv, KvConfig, KvEntry, KvPage, ReadMode, Recovery, Version};
 pub use lease::{FencingToken, Lease};
 pub use quorumfs_membership::{Discovery, Extension, Member, NodeId, NodeMeta, ProcessId, Profile};
 pub use quorumfs_transport::TlsConfig;

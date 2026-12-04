@@ -14,7 +14,10 @@ use tokio::task::JoinHandle;
 
 use crate::network::{GroupRouter, RaftNetwork};
 use crate::state_machine::GroupStore;
-use crate::{Command, GroupConfig, GroupId, MemLogStore, RaftNodeId, StateMachine};
+use crate::{
+    Command, GroupConfig, GroupId, LogId, MemLogStore, RaftNodeId, Snapshot, SnapshotMeta,
+    StateMachine, StoredMembership, Vote,
+};
 
 type Raft<S> = openraft::Raft<GroupConfig, GroupStore<S>>;
 
@@ -122,6 +125,11 @@ pub struct GroupStatus {
     pub addrs: BTreeMap<RaftNodeId, SocketAddr>,
     /// The index of the last applied entry.
     pub applied: Option<u64>,
+    /// The index of the last entry in this node's log, committed or not.
+    pub last_log: Option<u64>,
+    /// Whether the membership is settled: one voter set, not a joint one, and committed.
+    /// A membership change is in progress otherwise.
+    pub settled: bool,
     /// Set once the group has stopped, with the reason.
     pub stopped: Option<String>,
 }
@@ -141,6 +149,10 @@ impl GroupStatus {
                 .filter_map(|(id, node)| Some((*id, node.addr.parse().ok()?)))
                 .collect(),
             applied: m.last_applied.map(|id| id.index),
+            last_log: m.last_log_index,
+            settled: membership.get_joint_config().len() <= 1
+                && m.membership_config.log_id().map(|id| id.index)
+                    <= m.last_applied.map(|id| id.index),
             stopped: m.running_state.as_ref().err().map(|e| e.to_string()),
         }
     }
@@ -270,6 +282,54 @@ impl<S: StateMachine> Group<S> {
         Ok(())
     }
 
+    /// Make this replica, of a group no node has initialized, the group's only voter,
+    /// holding `snapshot` as the state at log index `index`. For starting a group again
+    /// from a survivor's state: its next entries follow on from `index`.
+    pub async fn seed(
+        &self,
+        addr: SocketAddr,
+        index: u64,
+        snapshot: S::Snapshot,
+    ) -> Result<(), GroupError> {
+        // As `initialize` does: this node's vote committed for leader (term 0, itself), and
+        // the state as if that leader had written it. Then an election, at term 1, makes it
+        // the leader for real: openraft takes the committed vote for leadership without one.
+        let leader = openraft::vote::leader_id_adv::LeaderId {
+            term: 0,
+            node_id: self.id,
+        };
+        let log_id = LogId::new(leader, index);
+        let membership = openraft::Membership::new(
+            vec![BTreeSet::from([self.id])],
+            BTreeMap::from([(self.id, BasicNode::new(addr.to_string()))]),
+        )
+        .map_err(|e| GroupError::Membership(e.to_string()))?;
+        let meta = SnapshotMeta {
+            last_log_id: Some(log_id),
+            last_membership: StoredMembership::new(Some(log_id), membership),
+        };
+        let vote = Vote::new_committed(0, self.id);
+        let response = self
+            .raft
+            .install_full_snapshot(vote, Snapshot { meta, snapshot })
+            .await?;
+        if response.vote != vote {
+            return Err(GroupError::Membership(format!(
+                "seeding refused: this replica has voted {}",
+                response.vote
+            )));
+        }
+        self.raft.trigger().elect(false).await?;
+        Ok(())
+    }
+
+    /// The commands in this node's log after the last applied entry, with their indexes:
+    /// appended, but not known to be committed.
+    pub fn unapplied(&self) -> Vec<(u64, Vec<u8>)> {
+        let applied = self.store.applied_index();
+        self.log.normal_after(applied)
+    }
+
     /// Remove non-voting members.
     pub async fn remove_learners(&self, learners: BTreeSet<RaftNodeId>) -> Result<(), GroupError> {
         self.raft
@@ -314,6 +374,11 @@ impl<S: StateMachine> Group<S> {
     /// [`ensure_leader`](Self::ensure_leader) first for that.
     pub fn read<R>(&self, f: impl FnOnce(&S) -> R) -> R {
         self.store.read(f)
+    }
+
+    /// The index of the last entry applied here.
+    pub fn applied_index(&self) -> Option<u64> {
+        self.store.applied_index()
     }
 
     /// Bytes held by this node's unpurged log entries.

@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use quorumfs::{Cluster, ClusterBuilder, Discovery, Error, Extension, KvConfig, ReadMode, Version};
+use quorumfs::{
+    Cluster, ClusterBuilder, Discovery, Error, Extension, KvConfig, LeaveOptions, ReadMode, Version,
+};
 use quorumfs_testkit::TestCa;
 
 const KEY: &[u8] = b"test-gossip-key-of-32-bytes.....";
@@ -129,4 +131,44 @@ async fn kv_calls_need_the_extension() {
         .bootstrap()
         .await;
     assert!(matches!(missing, Err(Error::Config(_))), "{missing:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_nodes_hand_their_replicas_off() {
+    let ca = TestCa::new();
+    let node = |zone: &str| builder(&ca, zone).leave_timeout(Duration::from_secs(60));
+    let a = node("a").bootstrap().await.unwrap();
+    let seeds = Discovery::Static(vec![a.local_node().addr]);
+    let mut others = Vec::new();
+    for zone in ["b", "c", "a"] {
+        others.push(node(zone).discovery(seeds.clone()).join().await.unwrap());
+    }
+    let (b, c, d) = (&others[0], &others[1], &others[2]);
+
+    let config = KvConfig::new(4 << 20);
+    let on_a = tokio::time::timeout(Duration::from_secs(30), a.kv("data", config))
+        .await
+        .expect("created in time")
+        .unwrap();
+    for i in 0..20 {
+        on_a.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+    }
+    // A healthy namespace isn't recovered.
+    let refused = b.force_recover("data").await;
+    assert!(
+        matches!(refused, Err(Error::RecoveryRefused(_))),
+        "{refused:?}"
+    );
+
+    // Four nodes, three replicas: a replica d holds moves to the spare node first.
+    d.leave().await.unwrap();
+    let on_b = b.open_kv("data").await.unwrap();
+    for i in 0..20 {
+        let got = on_b.get(format!("k{i}")).await.unwrap().unwrap();
+        assert_eq!(got.value, format!("v{i}"));
+    }
+    // Now each node holds a replica: c leaves only with shrink.
+    c.leave_with(LeaveOptions { shrink: true }).await.unwrap();
+    on_b.put("after", "both left").await.unwrap();
+    assert_eq!(on_a.get("after").await.unwrap().unwrap().value, "both left");
 }

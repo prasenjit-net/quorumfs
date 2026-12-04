@@ -1,14 +1,16 @@
 //! Store traffic: commands and reads to namespace replicas, and requests to the control
 //! leader. Encoded with postcard; variants are append-only.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
 use quorumfs_membership::ProcessId;
+use quorumfs_raft::RaftNodeId;
 use quorumfs_transport::ServiceId;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{NamespaceKind, NamespaceSpec, ReadMode, StoreError, Version};
+use crate::config::{NamespaceKind, NamespaceSpec, ReadMode, Recovery, StoreError, Version};
 use crate::state::{StoreEntryReply, StoreTable};
 use crate::tree::StoreReply;
 
@@ -39,6 +41,8 @@ pub(crate) enum Request {
         limit: u32,
         mode: ReadMode,
     },
+    /// How far this node's replica of a namespace got: for picking a survivor.
+    Survivor { ns: u64, epoch: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +59,20 @@ pub(crate) enum LeaderRequest {
     Delete {
         name: String,
     },
+    /// From a namespace's leader: its group's voters, after a membership change.
+    Finish {
+        name: String,
+        version: u64,
+        voters: BTreeSet<RaftNodeId>,
+    },
+    Drain {
+        process: ProcessId,
+        shrink: bool,
+        draining: bool,
+    },
+    Recover {
+        name: String,
+    },
 }
 
 /// The control leader's answer to a [`LeaderRequest`].
@@ -63,6 +81,8 @@ pub(crate) enum LeaderReply {
     Entry(StoreEntryReply),
     /// Too few nodes have room for the namespace's replicas.
     NotEnoughReplicas,
+    Recovered(Recovery),
+    RecoveryRefused(String),
 }
 
 /// One entry of a scanned page.
@@ -79,7 +99,7 @@ pub struct ScanEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Response {
     Table(Option<Box<StoreTable>>),
-    Leader(LeaderReply),
+    Leader(Box<LeaderReply>),
     /// Not the leader (of the control group, or of the namespace); ask `leader`, if known.
     NotLeader {
         leader: Option<SocketAddr>,
@@ -100,9 +120,25 @@ pub(crate) enum Response {
     Unavailable(String),
     /// Refused for good.
     Failed(StoreError),
+    /// A replica's progress: the last entry in its log, and the last it applied.
+    Survivor {
+        last_log: Option<u64>,
+        applied: Option<u64>,
+    },
 }
 
 impl Request {
+    /// Address the request to the namespace's group at `epoch`.
+    pub(crate) fn set_epoch(&mut self, to: u64) {
+        match self {
+            Request::Write { epoch, .. }
+            | Request::Get { epoch, .. }
+            | Request::Scan { epoch, .. }
+            | Request::Survivor { epoch, .. } => *epoch = to,
+            Request::Table { .. } | Request::Leader(_) => {}
+        }
+    }
+
     pub(crate) fn encode(&self) -> Bytes {
         Bytes::from(postcard::to_stdvec(self).expect("store requests encode"))
     }

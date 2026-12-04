@@ -7,8 +7,9 @@
 //! - [`StoreState`]: the store's part of the control group. Namespace records, node
 //!   budgets and the reservations replicas hold.
 //! - [`StoreNode`]: a node's store service. It hosts the replicas placed on the node,
-//!   routes commands and reads to a node that can serve them, and runs placement while
-//!   the node leads the control group.
+//!   routes commands and reads to a node that can serve them, and makes membership
+//!   changes to the groups it leads. While the node leads the control group, it places
+//!   namespaces, replaces lost replicas and runs forced recovery.
 //! - [`Namespace`]: a handle on one namespace, for the KV and volume APIs.
 //!
 //! Internal crate: use the `quorumfs` crate with the `kv` or `volumes` feature.
@@ -21,12 +22,13 @@ mod tree;
 mod wire;
 
 pub use config::{
-    MAX_KEY_BYTES, MAX_WRITE_BYTES, NamespaceKind, NamespaceSpec, ReadMode, StoreError, Version,
+    MAX_KEY_BYTES, MAX_WRITE_BYTES, NamespaceKind, NamespaceSpec, ReadMode, Recovery, StoreError,
+    Version,
 };
 pub use node::{Namespace, ScanPage, StoreNode, StoreNodeSettings};
-pub use placement::{Candidate, place};
+pub use placement::{Candidate, place, replacement};
 pub use state::{
-    NamespaceRecord, StoreEntry, StoreEntryReply, StoreRefusal, StoreState, StoreTable,
+    NamespaceRecord, StoreEntry, StoreEntryReply, StoreRefusal, StoreState, StoreTable, VoterChange,
 };
 pub use tree::{
     ClientId, Command, MAX_CHUNKS, NamespaceTree, Outcome, Refusal, StoreOp, StoreReply,

@@ -87,6 +87,11 @@ pub enum Error {
     #[cfg(feature = "kv")]
     #[error("fenced by a newer lease holder")]
     Fenced,
+    /// `force_recover` was refused: a majority of the namespace's replicas is alive (the
+    /// caller may be cut off from them), or none is.
+    #[cfg(feature = "kv")]
+    #[error("recovery refused: {0}")]
+    RecoveryRefused(String),
     /// A socket or runtime error.
     #[error(transparent)]
     Io(#[from] std::io::Error),

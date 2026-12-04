@@ -9,6 +9,7 @@ use quorumfs_store::NamespaceSpec;
 use quorumfs_transport::QuicTransport;
 
 pub use quorumfs_kv::{KvEntry, KvPage, ReadMode, Version};
+pub use quorumfs_store::Recovery;
 
 use crate::Error;
 use crate::lease::AbortOnDrop;
@@ -62,6 +63,14 @@ impl KvConfig {
         self.spec.spread_by = tag;
         self
     }
+
+    /// How long a replica's node may go without a node lease before the replica is
+    /// replaced on another node. A replica whose process restarted is replaced at once.
+    /// Default 30 s.
+    pub fn replace_after(mut self, grace: std::time::Duration) -> Self {
+        self.spec.replace_after = grace;
+        self
+    }
 }
 
 impl From<KvError> for Error {
@@ -78,6 +87,8 @@ impl From<KvError> for Error {
             KvError::Timeout => Error::Timeout,
             KvError::Shutdown => Error::Shutdown,
             KvError::Config(msg) => Error::Config(msg),
+            KvError::NoReplacementTarget => Error::NoReplacementTarget,
+            KvError::RecoveryRefused(why) => Error::RecoveryRefused(why),
             other => Error::Config(other.to_string()),
         }
     }

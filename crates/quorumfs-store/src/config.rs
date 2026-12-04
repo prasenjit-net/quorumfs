@@ -1,5 +1,7 @@
 //! Namespace settings, versions, read modes and errors.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 /// Which API a namespace belongs to. Both kinds run the same state machine; the kind fixes
@@ -63,11 +65,14 @@ pub struct NamespaceSpec {
     pub default_read: ReadMode,
     /// Node tag the replicas are spread across when possible.
     pub spread_by: Option<String>,
+    /// How long a replica's node may go without a node lease before the replica is
+    /// replaced. A replica whose process restarted is replaced at once.
+    pub replace_after: Duration,
 }
 
 impl NamespaceSpec {
     /// Defaults for a namespace of `kind` holding up to `max_bytes`: 3 replicas spread by
-    /// `zone`, linearizable reads, writes up to 1 MiB (KV) or 8 MiB (volumes), and a log of
+    /// `zone`, replaced after 30 s without a node lease, linearizable reads, writes up to 1 MiB (KV) or 8 MiB (volumes), and a log of
     /// `max_bytes / 4`, at least 16 MiB.
     pub fn new(kind: NamespaceKind, max_bytes: u64) -> Self {
         Self {
@@ -80,6 +85,7 @@ impl NamespaceSpec {
             max_log_bytes: (max_bytes / 4).max(MIN_LOG_BYTES),
             default_read: ReadMode::Linearizable,
             spread_by: Some("zone".into()),
+            replace_after: Duration::from_secs(30),
         }
     }
 
@@ -106,6 +112,19 @@ impl NamespaceSpec {
     pub fn reservation(&self) -> u64 {
         self.max_bytes.saturating_add(self.max_log_bytes)
     }
+}
+
+/// What [`force_recover`](crate::StoreNode::force_recover) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    /// The namespace's new epoch.
+    pub epoch: u64,
+    /// The revision the namespace starts again from: the survivor's state, including the
+    /// writes in its log that it hadn't seen committed. Writes after it are gone.
+    pub revision: u64,
+    /// The last revision the survivor knew to be committed. Writes acknowledged after it
+    /// may be gone; writes acknowledged up to it are kept.
+    pub committed: u64,
 }
 
 /// Why a store call failed.
@@ -145,4 +164,11 @@ pub enum StoreError {
     /// The settings are invalid.
     #[error("invalid settings: {0}")]
     Config(String),
+    /// No node could take over this node's replicas before it leaves.
+    #[error("no node could take over this node's replicas")]
+    NoReplacementTarget,
+    /// `force_recover` was refused: a majority of the namespace's replicas is alive, or
+    /// none is.
+    #[error("recovery refused: {0}")]
+    RecoveryRefused(String),
 }

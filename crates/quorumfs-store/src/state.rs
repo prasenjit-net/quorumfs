@@ -27,8 +27,30 @@ pub struct NamespaceRecord {
     pub epoch: u64,
     /// The replicas: each voter's Raft node id in the namespace's group, and its process.
     pub voters: BTreeMap<RaftNodeId, ProcessId>,
+    /// A change of voters in progress, if any: one at a time.
+    pub change: Option<VoterChange>,
+    /// Set from creation until the first change of voters: the lowest-id voter then
+    /// initializes the group. A replica added later never does.
+    pub fresh: bool,
+    /// After forced recovery: the voter that starts the new group from the survivor's
+    /// state.
+    pub seed: Option<RaftNodeId>,
     /// Bumped by every change to the record.
     pub version: u64,
+}
+
+/// A change of a namespace's voters: add a replica, remove one, or replace one with
+/// another. The control leader records it; the namespace's leader makes it in the Raft
+/// group, then reports the group's voters back ([`StoreEntry::FinishChange`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoterChange {
+    /// The replica to add: its new Raft node id and its process.
+    pub add: Option<(RaftNodeId, ProcessId)>,
+    /// The voter to remove.
+    pub remove: Option<RaftNodeId>,
+    /// The control leader gave up on `add`: its node died or is leaving. The namespace's
+    /// leader drops it, unless it is a voter already.
+    pub abandoned: bool,
 }
 
 impl NamespaceRecord {
@@ -44,6 +66,49 @@ impl NamespaceRecord {
     pub fn is_voter(&self, process: &ProcessId) -> bool {
         self.voters.values().any(|p| p == process)
     }
+
+    /// The replica being added, unless the change was abandoned.
+    pub fn joining(&self) -> Option<(RaftNodeId, ProcessId)> {
+        self.change
+            .as_ref()
+            .filter(|c| !c.abandoned)
+            .and_then(|c| c.add)
+    }
+
+    /// The Raft node id `process` should run a replica as: a voter's, or the joining
+    /// replica's.
+    pub fn member_id(&self, process: &ProcessId) -> Option<RaftNodeId> {
+        self.replica_of(process).or_else(|| {
+            self.joining()
+                .filter(|(_, p)| p == process)
+                .map(|(id, _)| id)
+        })
+    }
+
+    /// Whether `process` has memory reserved for this namespace: it is a voter, or the
+    /// replica being added (even if abandoned, until the change finishes).
+    pub fn reserves_on(&self, process: &ProcessId) -> bool {
+        self.is_voter(process)
+            || self
+                .change
+                .as_ref()
+                .and_then(|c| c.add)
+                .is_some_and(|(_, p)| p == *process)
+    }
+
+    /// The voters the change in progress leads to.
+    pub fn target_voters(&self) -> BTreeSet<RaftNodeId> {
+        let mut voters: BTreeSet<RaftNodeId> = self.voters.keys().copied().collect();
+        if let Some(change) = self.change.as_ref().filter(|c| !c.abandoned) {
+            if let Some(remove) = change.remove {
+                voters.remove(&remove);
+            }
+            if let Some((id, _)) = change.add {
+                voters.insert(id);
+            }
+        }
+        voters
+    }
 }
 
 /// The store's whole replicated state. Nodes that aren't control voters fetch a copy from
@@ -58,6 +123,9 @@ pub struct StoreTable {
     pub namespaces: BTreeMap<String, NamespaceRecord>,
     /// The next replica id's counter.
     pub next_replica: u64,
+    /// Nodes handing their replicas off before they leave, and whether each may leave
+    /// without a replacement (`shrink`). They take no new replicas.
+    pub draining: BTreeMap<ProcessId, bool>,
 }
 
 impl StoreTable {
@@ -69,12 +137,13 @@ impl StoreTable {
             .map(|(n, r)| (n.as_str(), r))
     }
 
-    /// The namespaces `process` holds a replica of.
+    /// The namespaces with memory reserved on `process`: it holds a replica of them, or
+    /// is being added to them.
     pub fn hosted_by<'a>(
         &'a self,
         process: &'a ProcessId,
     ) -> impl Iterator<Item = &'a NamespaceRecord> + 'a {
-        self.namespaces.values().filter(|r| r.is_voter(process))
+        self.namespaces.values().filter(|r| r.reserves_on(process))
     }
 
     /// Bytes reserved on `process`: each replica's data and log, plus headroom for one
@@ -141,6 +210,58 @@ pub enum StoreEntry {
         /// The name.
         name: String,
     },
+    /// Start a change of namespace `name`'s voters: add a replica on `add`, remove voter
+    /// `remove`, or both. Applies only if the record is still at `version`, no change is in
+    /// progress, and `add` has room; reserves `add`'s memory.
+    BeginChange {
+        /// The namespace.
+        name: String,
+        /// The record version the change was planned against.
+        version: u64,
+        /// The process to add a replica on.
+        add: Option<ProcessId>,
+        /// The voter to remove.
+        remove: Option<RaftNodeId>,
+    },
+    /// Give up on adding the change's replica: its node died or is leaving.
+    AbandonChange {
+        /// The namespace.
+        name: String,
+        /// The record version the decision was made against.
+        version: u64,
+    },
+    /// The namespace's leader reports its group's voters, once a membership change has
+    /// committed (or to correct the record): they become the record's voters, and the
+    /// change in progress ends. Applies only if the record is still at `version` and
+    /// every voter is a recorded voter or the replica being added.
+    FinishChange {
+        /// The namespace.
+        name: String,
+        /// The record version the leader saw.
+        version: u64,
+        /// The group's voters.
+        voters: BTreeSet<RaftNodeId>,
+    },
+    /// Mark `process` as handing its replicas off before it leaves, or clear the mark.
+    Drain {
+        /// The process.
+        process: ProcessId,
+        /// Whether it may leave without a replacement.
+        shrink: bool,
+        /// Set or clear.
+        draining: bool,
+    },
+    /// Start namespace `name` again from `survivor`'s replica, after it lost a majority:
+    /// a new epoch, with the survivor as the only voter under a new Raft node id. Repair
+    /// then adds replicas back.
+    Recover {
+        /// The namespace.
+        name: String,
+        /// The record version the recovery was planned against.
+        version: u64,
+        /// The replica's process whose state the new group starts from.
+        survivor: ProcessId,
+    },
 }
 
 impl StoreEntry {
@@ -167,6 +288,8 @@ pub enum StoreRefusal {
     /// The placement no longer fits: a process has no budget or no room left, or the
     /// placement doesn't name `replicas` distinct processes. Plan again and retry.
     Placement,
+    /// The record changed since the entry was planned, or the entry doesn't fit it.
+    Stale,
 }
 
 /// What applying a [`StoreEntry`] returned.
@@ -180,6 +303,8 @@ pub enum StoreEntryReply {
     Opened(NamespaceRecord),
     /// Refused.
     Refused(StoreRefusal),
+    /// The namespace's record, as changed.
+    Updated(NamespaceRecord),
 }
 
 impl StoreEntryReply {
@@ -241,9 +366,7 @@ impl StoreState {
         }
         let mut voters = BTreeMap::new();
         for process in placement {
-            self.state.next_replica += 1;
-            let id = replica_id(ctx.cluster_epoch, self.state.next_replica);
-            voters.insert(id, process);
+            voters.insert(self.next_replica_id(ctx), process);
         }
         let record = NamespaceRecord {
             id: ctx.unique_id(),
@@ -251,10 +374,125 @@ impl StoreState {
             spec,
             epoch: 1,
             voters,
+            change: None,
+            fresh: true,
+            seed: None,
             version: ctx.unique_id(),
         };
         self.state.namespaces.insert(name, record.clone());
         StoreEntryReply::Created(record)
+    }
+}
+
+impl StoreState {
+    fn next_replica_id(&mut self, ctx: &ApplyContext) -> RaftNodeId {
+        self.state.next_replica += 1;
+        replica_id(ctx.cluster_epoch, self.state.next_replica)
+    }
+
+    /// The record of `name` if it is still at `version`.
+    fn record_at(
+        &mut self,
+        name: &str,
+        version: u64,
+    ) -> Result<&mut NamespaceRecord, StoreRefusal> {
+        match self.state.namespaces.get_mut(name) {
+            None => Err(StoreRefusal::NotFound),
+            Some(r) if r.version != version => Err(StoreRefusal::Stale),
+            Some(r) => Ok(r),
+        }
+    }
+
+    fn begin_change(
+        &mut self,
+        ctx: &ApplyContext,
+        name: &str,
+        version: u64,
+        add: Option<ProcessId>,
+        remove: Option<RaftNodeId>,
+    ) -> Result<NamespaceRecord, StoreRefusal> {
+        let record = self.record_at(name, version)?;
+        if record.change.is_some()
+            || (add.is_none() && remove.is_none())
+            || remove.is_some_and(|r| !record.voters.contains_key(&r))
+            || add.is_some_and(|p| record.reserves_on(&p))
+        {
+            return Err(StoreRefusal::Stale);
+        }
+        let spec = record.spec.clone();
+        if add.is_some_and(|p| !self.state.fits(&p, &spec)) {
+            return Err(StoreRefusal::Placement);
+        }
+        let add = add.map(|p| (self.next_replica_id(ctx), p));
+        let record = self.state.namespaces.get_mut(name).expect("checked above");
+        record.change = Some(VoterChange {
+            add,
+            remove,
+            abandoned: false,
+        });
+        record.version = ctx.unique_id();
+        Ok(record.clone())
+    }
+
+    fn finish_change(
+        &mut self,
+        ctx: &ApplyContext,
+        name: &str,
+        version: u64,
+        voters: BTreeSet<RaftNodeId>,
+    ) -> Result<NamespaceRecord, StoreRefusal> {
+        let record = self.record_at(name, version)?;
+        let added = record.change.as_ref().and_then(|c| c.add);
+        let mapped: Option<BTreeMap<RaftNodeId, ProcessId>> = voters
+            .iter()
+            .map(|id| {
+                record
+                    .voters
+                    .get(id)
+                    .copied()
+                    .or(added.filter(|(a, _)| a == id).map(|(_, p)| p))
+                    .map(|p| (*id, p))
+            })
+            .collect();
+        match mapped {
+            Some(mapped) if !mapped.is_empty() => {
+                record.voters = mapped;
+                record.change = None;
+                record.fresh = false;
+                record.version = ctx.unique_id();
+                Ok(record.clone())
+            }
+            _ => Err(StoreRefusal::Stale),
+        }
+    }
+
+    fn recover(
+        &mut self,
+        ctx: &ApplyContext,
+        name: &str,
+        version: u64,
+        survivor: ProcessId,
+    ) -> Result<NamespaceRecord, StoreRefusal> {
+        let record = self.record_at(name, version)?;
+        if !record.is_voter(&survivor) {
+            return Err(StoreRefusal::Stale);
+        }
+        let id = self.next_replica_id(ctx);
+        let record = self.state.namespaces.get_mut(name).expect("checked above");
+        record.epoch += 1;
+        record.voters = BTreeMap::from([(id, survivor)]);
+        record.change = None;
+        record.fresh = false;
+        record.seed = Some(id);
+        record.version = ctx.unique_id();
+        Ok(record.clone())
+    }
+}
+
+fn updated(result: Result<NamespaceRecord, StoreRefusal>) -> StoreEntryReply {
+    match result {
+        Ok(record) => StoreEntryReply::Updated(record),
+        Err(refusal) => StoreEntryReply::Refused(refusal),
     }
 }
 
@@ -280,6 +518,7 @@ impl ControlExtension for StoreState {
             StoreEntry::Forget { process } => {
                 if self.state.hosted_by(&process).next().is_none() {
                     self.state.budgets.remove(&process);
+                    self.state.draining.remove(&process);
                 }
                 StoreEntryReply::Done
             }
@@ -293,6 +532,42 @@ impl ControlExtension for StoreState {
                 Some(_) => StoreEntryReply::Done,
                 None => StoreEntryReply::Refused(StoreRefusal::NotFound),
             },
+            StoreEntry::BeginChange {
+                name,
+                version,
+                add,
+                remove,
+            } => updated(self.begin_change(ctx, &name, version, add, remove)),
+            StoreEntry::AbandonChange { name, version } => {
+                updated(self.record_at(&name, version).and_then(|record| {
+                    let change = record.change.as_mut().ok_or(StoreRefusal::Stale)?;
+                    change.abandoned = true;
+                    record.version = ctx.unique_id();
+                    Ok(record.clone())
+                }))
+            }
+            StoreEntry::FinishChange {
+                name,
+                version,
+                voters,
+            } => updated(self.finish_change(ctx, &name, version, voters)),
+            StoreEntry::Drain {
+                process,
+                shrink,
+                draining,
+            } => {
+                if draining {
+                    self.state.draining.insert(process, shrink);
+                } else {
+                    self.state.draining.remove(&process);
+                }
+                StoreEntryReply::Done
+            }
+            StoreEntry::Recover {
+                name,
+                version,
+                survivor,
+            } => updated(self.recover(ctx, &name, version, survivor)),
         };
         Ok(postcard::to_stdvec(&reply).expect("store replies encode"))
     }

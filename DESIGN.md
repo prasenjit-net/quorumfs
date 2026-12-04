@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 12 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 13 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -339,10 +339,10 @@ The core handles each notification first, then passes it to each extension in th
 
 | Foca notification | Core action | Store action | Cache action |
 | --- | --- | --- | --- |
-| `MemberUp` | Mark the process alive; it becomes a candidate control voter. | Add to the replica candidate pool. If its `ProcessId` was waiting out a grace timer, cancel it. | Add to the partition candidate pool; the control leader plans a rebalance. |
-| `MemberDown` | Start the `replace_after` timer for a control voter on that process. | Start the `replace_after` grace timer for its replicas. | Handles read its partitions from backups. Failover waits for its node lease to expire. |
-| `Rename`, same incarnation | The same process renewed after a false suspicion. Cancel timers; replace nothing. | Same: cancel grace timers. | Nothing: its partitions moved only if its node lease expired. |
-| `Rename`, new incarnation | The process restarted with empty RAM. Replace its control-voter seat now. | Treat its replicas as lost now; no grace period. | Its copies are empty: fail its partitions over now. |
+| `MemberUp` | Mark the process alive; it becomes a candidate control voter. | Add to the replica candidate pool once it holds a node lease. | Add to the partition candidate pool; the control leader plans a rebalance. |
+| `MemberDown` | Start the `replace_after` timer for a control voter on that process. | Nothing yet: its replicas are replaced once its node lease has been expired for `replace_after`. | Handles read its partitions from backups. Failover waits for its node lease to expire. |
+| `Rename`, same incarnation | The same process renewed after a false suspicion. Cancel timers; replace nothing. | Nothing: a pause shorter than `replace_after` replaces nothing. | Nothing: its partitions moved only if its node lease expired. |
+| `Rename`, new incarnation | The process restarted with empty RAM. Replace its control-voter seat now. | Its old process leaves the control group's id map: replace its replicas now, with no grace period. | Its copies are empty: fail its partitions over now. |
 | `Idle` | No live peers visible. Emit `Isolated`. | Writes stop by themselves once a namespace loses Raft quorum or its leader loses the node lease. | Primaries stop serving once their node lease lapses. |
 | `Active` / `Rejoin` | Joined, or rejoined under a renewed identity. Re-register with the control group. | — | — |
 | `Defunct` | Declared down with no renewal available. Can't happen while `renew()` always returns `Some`; log it as a bug and restart the membership task. | — | — |
@@ -586,7 +586,13 @@ The control leader runs placement, repair, `leave()` hand-offs, `force_recover`,
 - `Budget { process, bytes }`, `Forget { process }`: a node's `store_memory`, recorded when it starts and dropped once it has exited holding no replica.
 - `CreateNamespace { name, kind, spec, placement }`: creates the record and reserves memory on every placed node in one entry. If the name exists with the same kind and settings, it opens it instead. It is refused if the name exists otherwise (`ConfigMismatch`) or if the profile lacks the kind's extension (a `Kv` namespace without `kv`, or a `Volume` without `volumes`). It is also refused if the placement no longer fits: a node has no budget or no room left, or the placement doesn't name `replicas` distinct nodes. Each replica gets a Raft node id `(cluster_epoch << 48) | n` from a counter in the store state, never reused.
 - `DeleteNamespace`: removes the record, which releases its reservations; each replica's node stops its group when it sees the record gone.
-- Repair entries, with M7: `Reserve { node, bytes, record_version }` applies only if the reservation fits and the record is unchanged. The others are `SetVoters { name, voters, record_version }`, `Release { node, bytes }` and `FenceNamespace { name, new_epoch, evict, record_version }`.
+- Repair entries, each applied only if the record is still at the version it was planned against:
+  - `BeginChange { name, version, add, remove }`: starts a change of voters (add a replica, remove one, or replace one with another), one at a time per namespace. It allocates the new replica's Raft id and reserves its memory, if it fits.
+  - `AbandonChange { name, version }`: gives up on the replica being added, because its node died or is leaving.
+  - `FinishChange { name, version, voters }`: the namespace's leader reports its group's voters once the change has committed. They become the record's voters, and the change ends.
+  - `Drain { process, shrink, draining }`: marks a node as leaving, or clears the mark.
+  - `Recover { name, version, survivor }`: starts the namespace again under a new epoch (see [Recovering a stalled namespace](#namespace-config-and-failure-semantics)).
+- **Reservations follow the records:** a node's reserved memory is computed from the records that name it, as a voter or as the replica being added. A finished, abandoned or recovered change releases memory by changing the record, so no separate release entry exists and none can be missed.
 
 **Placement.** The control leader plans each new namespace:
 
@@ -613,16 +619,16 @@ The control leader runs placement, repair, `leave()` hand-offs, `force_recover`,
 
 **Namespace records vs Raft membership.** Each namespace's Raft membership is the truth about who holds its data. The record is the coordinator's copy, updated after every change. After a control-group recovery, every node reports the groups it hosts with their memberships, and the control leader reconciles records to them before resuming repairs.
 
-**Replacing a dead replica.**
+**Replacing a dead replica.** The control leader plans each change and records it; the namespace's leader makes it in the Raft group.
 
-1. Trigger: the grace timer fires for a `MemberDown` process, or a `Rename` arrives with a new incarnation.
-2. The control leader picks a target node that isn't already a voter and fits `spread_by` and unreserved memory. It commits `Reserve`, so two placements can't both take the last free space.
-3. The namespace leader calls `add_learner(new_id, node, blocking = true)`; the snapshot streams first, then the log tail.
+1. Trigger: a voter's process has exited (a restart allocates a new id, and the old process leaves the control group's id map), or the control leader has seen its node lease expired for the namespace's `replace_after`. A pause shorter than that replaces nothing.
+2. The control leader picks a target node that isn't already a replica and fits `spread_by` and unreserved memory: a zone the remaining voters don't cover first, then the least reserved. It commits `BeginChange`, which reserves the target's memory, so two placements can't both take the last free space. Placements and repairs are planned one at a time.
+3. The target node sees the change in the table and starts an empty replica. The namespace's leader calls `add_learner(new_id, node, blocking = true)`; the snapshot streams first, then the log tail.
 4. Once the learner has caught up, one `change_membership` call promotes it and removes the dead ID. openraft uses joint consensus internally.
-5. The control leader commits `SetVoters` and `Release` for the dead replica's reservation. It then tells the removed node to drop the group if that node is still running.
-6. All membership changes for a group run through one serialized queue on its leader, because concurrent calls can interleave into an unintended config. If the namespace leader or the control leader changes mid-repair, the repair restarts at step 3 from the group's actual membership. Before retrying, any reservation for a target that never joined is released.
+5. The leader reports the group's voters with `FinishChange`. The removed node stops its replica as soon as its table no longer names it; a node never restarts a replica id it has stopped, since that replica's state is gone.
+6. Each group runs one membership change at a time, from its leader, and only while its membership is settled (not joint, and applied). If the namespace leader or the control leader changes mid-repair, the next leader carries on from the group's actual membership. A learner left from an abandoned change is removed; a change the record missed is reported. If the target dies or starts leaving, the control leader abandons the change, and the leader drops the learner unless it is already a voter.
 
-If no target exists, the namespace stays under-replicated with `NamespaceDegraded` raised, and the control leader retries whenever a `MemberUp` adds capacity.
+If no target exists, the namespace stays under-replicated and the control leader retries every round (every 500 ms). A namespace short of `replicas` voters, after a shrinking leave or a recovery, grows back the same way, with no voter removed.
 
 ![Replacing a lost replica in five stages, and the repair window during which the namespace runs one replica short](docs/diagrams/06-replica-repair.svg)
 
@@ -639,7 +645,7 @@ Every write is Raft-committed, so a namespace accepts writes only while a majori
 | `max_log_bytes` | `u64` | `max_bytes / 4`, min 16 MiB | Cap on the unpurged log. A snapshot is triggered at half; writes wait at the cap. |
 | `default_read` | `ReadMode` | `Linearizable` | Read mode when the caller does not pass one. |
 | `spread_by` | `Option<String>` | `Some("zone")` | Node tag replicas are spread across when possible. |
-| `replace_after` | `Duration` | 30 s | Grace before a `MemberDown` replica is replaced. Restarts are replaced immediately. |
+| `replace_after` | `Duration` | 30 s | How long a replica's node may go without a node lease before the replica is replaced. Restarts are replaced immediately. |
 | `snapshot_sink` | `Option<Sink>` | `None` | Periodic export of namespace snapshots to a directory or custom store. |
 
 `NamespaceDegraded` fires when fewer than `replicas` voters are live, and clears when repair finishes.
@@ -661,13 +667,14 @@ Every write is Raft-committed, so a namespace accepts writes only while a majori
 
 **Recovering a stalled namespace.** `cluster.force_recover(name)` is an explicit operator call. The control leader runs it, and it requires a control-group quorum.
 
-1. The control leader classifies each voter. A voter is lost if its node lease has expired, and alive if its node still holds one. If the alive voters form a majority, the call is refused: the group isn't lost, the caller's side is just partitioned from it.
-2. It commits `FenceNamespace`, which bumps the record's epoch and evicts the lost processes. Their node leases are never renewed again, and they must restart, under a new incarnation, to rejoin.
-3. It waits `node_lease_ttl × (1 + max_clock_drift)`. By then, any lost voter that is still running has stopped acknowledging writes and `Linearizable` reads.
-4. It picks the most up-to-date survivor (the highest last log id, including uncommitted entries) and starts a fresh group under new Raft IDs and the new epoch, seeded with `install_full_snapshot()`. Normal repair then restores the replica count.
-5. The result names the old group's last known commit index and the survivor's, so the caller knows which writes may be gone.
+1. The control leader classifies each voter. A voter is lost if its process has exited or its node lease has expired, and alive if its node still holds one. If the alive voters form a majority, the call is refused with `RecoveryRefused`: the group isn't lost, the caller's side is just partitioned from it. It is refused too if no voter is alive.
+2. It evicts the lost processes (`ControlEntry::Evict`). Their node leases are never renewed again, and they must restart, under a new incarnation, to rejoin.
+3. It waits `node_lease_ttl × 1.1` (10% clock drift). By then, any lost voter that is still running has stopped acknowledging writes and `Linearizable` reads.
+4. It asks each surviving replica how far its log goes, picks the one with the highest last log index, and commits `Recover`. The record moves to a new epoch, with that survivor as its only voter under a new Raft id. Repair then adds replicas back.
+5. The survivor builds the new group's starting state from its old replica: the applied state, plus every command still in its log, committed or not. It starts the new group with `install_full_snapshot()` at that index, so revisions carry on from it, then elects itself.
+6. The result (`Recovery { epoch, revision, committed }`) gives the revision the namespace starts again from, and the last revision the survivor knew to be committed. Writes acknowledged up to `committed` are kept; later ones may be gone.
 
-Survivors shut down their old Raft instances, and `GroupRouter` drops traffic for the old epoch. A lost voter that pauses between its lease check and sending an acknowledgement (see [Assumptions](#overview)) can still acknowledge a write that the new group doesn't have.
+Survivors shut down their old Raft instances, and `GroupRouter` drops traffic for the old epoch, since the epoch is part of the group's id. Handles follow the record to the new epoch. A lost voter that pauses between its lease check and sending an acknowledgement (see [Assumptions](#overview)) can still acknowledge a write that the new group doesn't have.
 
 ![force_recover in five steps, when it is refused, and the namespace before and after recovery](docs/diagrams/07-force-recover.svg)
 
@@ -1066,9 +1073,9 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M7 — Repair, leave and recovery**
 
-- [ ] Foca events → grace timer, or immediate on restart → add learner → promote and remove.
-- [ ] Namespace part of `leave()`, with `leave_timeout` and `shrink`.
-- [ ] `force_recover()` with fencing; reconciliation after control-leader changes.
+- [x] Node lease expiry → grace timer, or immediate on restart → add learner → promote and remove.
+- [x] Namespace part of `leave()`, with `leave_timeout` and `shrink`.
+- [x] `force_recover()` with fencing; reconciliation after control-leader changes.
 
 * Exit:
   - 1,000 random kill/restart rounds, never more than one node down at a time: zero acknowledged writes lost.
@@ -1221,6 +1228,16 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 13: M7 repair, leave and recovery**
+
+- **Repair entries:** `BeginChange`, `AbandonChange` and `FinishChange` replace `Reserve`, `SetVoters` and `Release`. Reservations are computed from the records, so a change that finishes, is abandoned or is overtaken by recovery releases its memory with the record. `Recover` replaces `FenceNamespace`; the eviction is a core `Evict` entry.
+- **Who does what:** the control leader plans; each namespace's leader makes the membership change and reports the result. The group's membership is the truth, and the record follows it.
+- **Trigger:** a replica is replaced once its process has exited, or once its node lease has been expired for the namespace's `replace_after` (new in `NamespaceSpec` and `KvConfig`, default 30 s), rather than on Foca's `MemberDown`: the lease is what decides whether a node may serve.
+- **Leaving:** `leave()` drains the node's replicas after its cache partitions and before the control group's part. A drain that stalls for 10 s fails with `NoReplacementTarget`; with `shrink`, a replica no node can take is removed instead, and the namespace grows back when a node returns.
+- **Recovery:** the survivor is the replica with the highest last log index, and the new group starts from its state with its unapplied log tail applied. It starts with the survivor as its only voter; repair adds the others.
+- **Control leadership:** the store treats a node as control leader only while it also holds a node lease. An evicted or cut-off leader may go on believing it leads, and must not serve its stale table.
+- **Not yet:** the `NamespaceDegraded` event, `ForgetClients` after a node leaves, and the one-snapshot-install-at-a-time limit per node. The exit test runs 8 kill/restart rounds in CI; `QUORUMFS_REPAIR_ROUNDS=1000` runs the full criterion.
 
 **Revision 12: M6 one replicated namespace**
 

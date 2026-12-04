@@ -54,6 +54,19 @@ impl MemLogStore {
         self.lock().bytes
     }
 
+    /// The commands after index `after` (all of them if `None`), with their indexes.
+    pub(crate) fn normal_after(&self, after: Option<u64>) -> Vec<(u64, Vec<u8>)> {
+        let start = after.map_or(0, |i| i + 1);
+        self.lock()
+            .log
+            .range(start..)
+            .filter_map(|(index, e)| match &e.payload {
+                EntryPayload::Normal(command) => Some((*index, command.0.clone())),
+                EntryPayload::Blank | EntryPayload::Membership(_) => None,
+            })
+            .collect()
+    }
+
     fn remove_range(inner: &mut LogInner, range: impl RangeBounds<u64>) {
         let keys: Vec<u64> = inner.log.range(range).map(|(k, _)| *k).collect();
         for k in keys {

@@ -9,21 +9,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use quorumfs_control::{Control, ControlReply, ExtId};
+use quorumfs_control::{Control, ControlEntry, ControlReply, ExtId};
 use quorumfs_membership::{Membership, ProcessId};
-use quorumfs_raft::{Group, GroupError, GroupId, GroupRouter, GroupSettings, RaftNodeId};
+use quorumfs_raft::{
+    Group, GroupError, GroupId, GroupRouter, GroupSettings, RaftNodeId, StateMachine,
+};
 use quorumfs_transport::{Clock, Transport};
 use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::config::{NamespaceKind, NamespaceSpec, ReadMode, StoreError, Version};
+use crate::config::{NamespaceKind, NamespaceSpec, ReadMode, Recovery, StoreError, Version};
 use crate::placement::{self, Candidate};
 use crate::state::{
     NamespaceRecord, StoreEntry, StoreEntryReply, StoreRefusal, StoreState, StoreTable,
 };
 use crate::tree::{
-    ClientId, Command, NamespaceTree, Outcome, Refusal, StoreOp, StoreReply, TreeLimits, valid_key,
+    ClientId, Command, NamespaceTree, Outcome, Refusal, StoreOp, StoreReply, TreeLimits,
+    TreeSnapshot, valid_key,
 };
 use crate::wire::{LeaderReply, LeaderRequest, Request, Response, STORE_SERVICE, ScanEntry};
 
@@ -38,6 +41,12 @@ const PLACEMENT_TRIES: usize = 5;
 /// How long the control leader waits for nodes it doesn't know well enough to place on yet
 /// (their node lease or zone hasn't reached it), when the others can't take a namespace.
 const PLACEMENT_WAIT: Duration = Duration::from_secs(5);
+/// How long a namespace's leader waits for a new replica to catch up before trying again.
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(60);
+/// A drain gives up when none of the node's replicas has moved for this long.
+const DRAIN_STALL: Duration = Duration::from_secs(10);
+/// Clock drift allowed for when waiting out a node lease: 10%.
+const LEASE_DRIFT: f64 = 1.1;
 
 /// A node's store service settings.
 #[derive(Clone, Debug)]
@@ -74,9 +83,11 @@ impl StoreNodeSettings {
 /// One replica this node hosts.
 struct Replica {
     epoch: u64,
-    /// The voter that initializes the group: the one with the lowest id.
-    first: bool,
+    /// Its Raft node id.
+    id: RaftNodeId,
     initialized: AtomicBool,
+    /// Set while a membership change of the group runs from here, as its leader.
+    driving: AtomicBool,
     group: Group<NamespaceTree>,
 }
 
@@ -124,6 +135,11 @@ pub(crate) struct Inner<T: Transport> {
     client: ClientId,
     sessions: Mutex<Sessions>,
     stopped: AtomicBool,
+    /// Raft node ids of replicas this node stopped: never started again, since their
+    /// state is gone and Raft would count them as voters that kept it.
+    retired: Mutex<BTreeSet<RaftNodeId>>,
+    /// On the control leader: since when each process's node lease has been expired.
+    expired_since: Mutex<HashMap<ProcessId, Instant>>,
 }
 
 /// A node's store service.
@@ -186,6 +202,8 @@ impl<T: Transport> StoreNode<T> {
             client,
             sessions: Mutex::new(Sessions::default()),
             stopped: AtomicBool::new(false),
+            retired: Mutex::new(BTreeSet::new()),
+            expired_since: Mutex::new(HashMap::new()),
         });
         let tasks = vec![
             tokio::spawn(inner.clone().serve(incoming)).abort_handle(),
@@ -259,9 +277,7 @@ impl<T: Transport> StoreNode<T> {
             Some(LeaderReply::Entry(StoreEntryReply::Refused(refusal))) => {
                 return Err(refused(refusal));
             }
-            Some(LeaderReply::Entry(StoreEntryReply::Done)) | None => {
-                return Err(StoreError::Timeout);
-            }
+            _ => return Err(StoreError::Timeout),
         };
         self.inner.refresh.notify_one();
         Ok(Namespace::new(self.inner.clone(), name, record))
@@ -290,6 +306,82 @@ impl<T: Transport> StoreNode<T> {
                 self.inner.refresh.notify_one();
                 Ok(())
             }
+            Some(LeaderReply::Entry(StoreEntryReply::Refused(refusal))) => Err(refused(refusal)),
+            _ => Err(StoreError::Timeout),
+        }
+    }
+
+    /// Hand this node's replicas to other nodes before it leaves: wait until it holds none,
+    /// up to `timeout`, or until none has moved for a while (no node can take them). Then
+    /// it takes replicas again and fails with [`StoreError::NoReplacementTarget`].
+    ///
+    /// With `shrink`, a replica no node can take is dropped instead: its namespace runs
+    /// one voter short until a node returns.
+    pub async fn drain(&self, shrink: bool, timeout: Duration) -> Result<(), StoreError> {
+        let inner = &self.inner;
+        inner.check_running()?;
+        let me = inner.process;
+        let deadline = Instant::now() + timeout;
+        let set = |draining| LeaderRequest::Drain {
+            process: me,
+            shrink,
+            draining,
+        };
+        loop {
+            if matches!(
+                inner.leader_request(set(true)).await,
+                Some(LeaderReply::Entry(StoreEntryReply::Done))
+            ) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(StoreError::Timeout);
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+        let mut held = usize::MAX;
+        let mut progress = Instant::now();
+        loop {
+            inner.fetch_table().await;
+            let view = inner.view();
+            let mine: Vec<&NamespaceRecord> = view.hosted_by(&me).collect();
+            if mine.is_empty() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if mine.len() < held || mine.iter().any(|r| r.change.is_some()) {
+                progress = now;
+            }
+            held = held.min(mine.len());
+            if now >= deadline || now.duration_since(progress) >= DRAIN_STALL {
+                break;
+            }
+            tokio::time::sleep(inner.settings.refresh_every).await;
+        }
+        let _ = inner.leader_request(set(false)).await;
+        Err(StoreError::NoReplacementTarget)
+    }
+
+    /// Start namespace `name` again from its most up-to-date surviving replica, after a
+    /// majority of its replicas was lost. An explicit operator call: writes the lost
+    /// replicas held that the survivor doesn't are gone.
+    ///
+    /// Refused while a majority of the replicas holds node leases (the namespace isn't
+    /// stalled; the caller may be cut off from it) or while none does. Otherwise the lost
+    /// replicas' processes are evicted, so they never serve again; once their node leases
+    /// have run out, a new group starts from the survivor's state, and repair adds
+    /// replicas back.
+    pub async fn force_recover(&self, name: &str) -> Result<Recovery, StoreError> {
+        self.inner.check_running()?;
+        let request = LeaderRequest::Recover {
+            name: name.to_owned(),
+        };
+        match self.inner.leader_request(request).await {
+            Some(LeaderReply::Recovered(recovery)) => {
+                self.inner.refresh.notify_one();
+                Ok(recovery)
+            }
+            Some(LeaderReply::RecoveryRefused(why)) => Err(StoreError::RecoveryRefused(why)),
             Some(LeaderReply::Entry(StoreEntryReply::Refused(refusal))) => Err(refused(refusal)),
             _ => Err(StoreError::Timeout),
         }
@@ -338,6 +430,7 @@ fn refused(refusal: StoreRefusal) -> StoreError {
         StoreRefusal::InvalidSpec => StoreError::Config("invalid namespace settings".into()),
         StoreRefusal::NotFound => StoreError::NotFound,
         StoreRefusal::Placement => StoreError::NotEnoughReplicas,
+        StoreRefusal::Stale => StoreError::Timeout,
     }
 }
 
@@ -397,6 +490,15 @@ impl<T: Transport> Namespace<T> {
         &self.record
     }
 
+    /// The namespace's record as this node last saw it: voters change with repair, the
+    /// epoch with recovery.
+    pub fn current(&self) -> NamespaceRecord {
+        self.inner
+            .view()
+            .namespace_by_id(self.record.id)
+            .map_or_else(|| (*self.record).clone(), |(_, r)| r.clone())
+    }
+
     /// Check a key against the namespace's rules before sending it anywhere.
     pub fn check_key(&self, key: &[u8]) -> Result<(), StoreError> {
         if valid_key(self.record.kind, key) {
@@ -447,7 +549,7 @@ impl<T: Transport> Namespace<T> {
             epoch: self.record.epoch,
             command: Bytes::from(command.encode()),
         };
-        match self.inner.route(&self.record, &request, true).await? {
+        match self.inner.route(&self.record, request, true).await? {
             Response::Written(reply) => match reply.outcome {
                 Outcome::Refused(refusal) => Err(match refusal {
                     Refusal::InvalidKey => StoreError::InvalidKey,
@@ -481,7 +583,7 @@ impl<T: Transport> Namespace<T> {
         };
         match self
             .inner
-            .route(&self.record, &request, mode != ReadMode::Local)
+            .route(&self.record, request, mode != ReadMode::Local)
             .await?
         {
             Response::Value { found, revision } => Ok((found, revision)),
@@ -508,7 +610,7 @@ impl<T: Transport> Namespace<T> {
         };
         match self
             .inner
-            .route(&self.record, &request, mode != ReadMode::Local)
+            .route(&self.record, request, mode != ReadMode::Local)
             .await?
         {
             Response::Page {
@@ -636,17 +738,40 @@ impl<T: Transport> Inner<T> {
         targets
     }
 
+    /// The namespace's current record: the table's, else `opened`'s if the table can't be
+    /// fetched. `None` if it is gone.
+    async fn current(&self, opened: &NamespaceRecord, refetch: bool) -> Option<NamespaceRecord> {
+        if !refetch && let Some((_, r)) = self.view().namespace_by_id(opened.id) {
+            return Some(r.clone());
+        }
+        let fetched = self.fetch_table().await;
+        match self.view().namespace_by_id(opened.id) {
+            Some((_, r)) => Some(r.clone()),
+            None if fetched => None,
+            None => Some(opened.clone()),
+        }
+    }
+
     /// Send `request` to a node that serves it: the namespace's leader if `leader`, else
-    /// any replica. Retries until the request timeout.
+    /// any replica, at the namespace's current epoch. Retries until the request timeout.
     async fn route(
         &self,
-        record: &NamespaceRecord,
-        request: &Request,
+        opened: &NamespaceRecord,
+        mut request: Request,
         leader: bool,
     ) -> Result<Response, StoreError> {
         let deadline = Instant::now() + self.settings.request_timeout;
         let own = self.transport.local_addr();
+        let mut refetch = false;
         loop {
+            let record = self
+                .current(opened, refetch)
+                .await
+                .ok_or(StoreError::NotFound)?;
+            request.set_epoch(record.epoch);
+            let request = &request;
+            let record = &record;
+            refetch = false;
             let mut queue: VecDeque<SocketAddr> = self.targets(record, leader).into();
             let mut tried = BTreeSet::new();
             while let Some(addr) = queue.pop_front() {
@@ -671,11 +796,9 @@ impl<T: Transport> Inner<T> {
                             .insert(record.id, hint);
                         queue.push_front(hint);
                     }
-                    Ok(
-                        Response::NotLeader { leader: None }
-                        | Response::NotHosted
-                        | Response::Unavailable(_),
-                    )
+                    // The table may be behind: a replica moved, or the epoch changed.
+                    Ok(Response::NotHosted) => refetch = true,
+                    Ok(Response::NotLeader { leader: None } | Response::Unavailable(_))
                     | Err(_) => {}
                     Ok(Response::Failed(e)) => return Err(e),
                     Ok(response) => {
@@ -693,13 +816,6 @@ impl<T: Transport> Inner<T> {
                 return Err(StoreError::Timeout);
             }
             self.check_running()?;
-            // The namespace may be gone.
-            if self.view().namespace_by_id(record.id).is_none() {
-                self.fetch_table().await;
-                if self.view().namespace_by_id(record.id).is_none() {
-                    return Err(StoreError::NotFound);
-                }
-            }
             tokio::time::sleep(RETRY).await;
         }
     }
@@ -766,6 +882,18 @@ impl<T: Transport> Inner<T> {
                 }),
                 Err(response) => response,
             },
+            Request::Survivor { ns, epoch } => self.survivor(ns, epoch),
+        }
+    }
+
+    /// How far this node's replica of namespace `ns` at `epoch` got.
+    fn survivor(&self, ns: u64, epoch: u64) -> Response {
+        match self.replica(ns, Some(epoch)) {
+            Some(replica) => Response::Survivor {
+                last_log: replica.group.status().last_log,
+                applied: replica.group.applied_index(),
+            },
+            None => Response::NotHosted,
         }
     }
 
@@ -828,8 +956,14 @@ impl<T: Transport> Inner<T> {
 
     // ---- Requests to the control leader ----
 
+    /// Whether this node leads the control group and still holds its node lease. A leader
+    /// cut off from the rest (or evicted) may go on believing it leads; its table is stale.
+    fn leads_control(&self) -> bool {
+        self.control.status().is_leader && self.control.node_lease_valid()
+    }
+
     fn table_since(&self, have: u64) -> Response {
-        if !self.control.status().is_leader {
+        if !self.leads_control() {
             return self.control_not_leader();
         }
         let table = self.local_table();
@@ -851,7 +985,7 @@ impl<T: Transport> Inner<T> {
     /// following their hints. `None` if none answers as leader.
     async fn to_leader(&self, request: &Request, timeout: Duration) -> Option<Response> {
         let status = self.control.status();
-        if status.is_leader {
+        if self.leads_control() {
             return Some(self.handle(request.clone()).await);
         }
         let mut queue: VecDeque<SocketAddr> = VecDeque::new();
@@ -895,13 +1029,18 @@ impl<T: Transport> Inner<T> {
                 self.settings.request_timeout,
                 PLACEMENT_WAIT + self.settings.rpc_timeout * 2,
             ),
+            // Waits out the lost replicas' node leases.
+            LeaderRequest::Recover { .. } => {
+                let each = self.control.node_lease_ttl() * 2 + self.settings.rpc_timeout * 5;
+                (self.settings.request_timeout.max(each * 2), each)
+            }
             _ => (self.settings.rpc_timeout * 5, self.settings.rpc_timeout),
         };
         let deadline = Instant::now() + total;
         let wrapped = Request::Leader(request);
         loop {
             if let Some(Response::Leader(reply)) = self.to_leader(&wrapped, each).await {
-                return Some(reply);
+                return Some(*reply);
             }
             if Instant::now() >= deadline {
                 return None;
@@ -911,22 +1050,56 @@ impl<T: Transport> Inner<T> {
     }
 
     async fn on_leader_request(&self, request: LeaderRequest) -> Response {
-        if !self.control.status().is_leader {
+        if !self.leads_control() {
             return self.control_not_leader();
         }
         let reply = match request {
-            LeaderRequest::Register { process, bytes } => self
-                .control_write(&StoreEntry::Budget { process, bytes })
-                .await
-                .map(LeaderReply::Entry),
+            LeaderRequest::Register { process, bytes } => {
+                // Not a process the control group knows (yet, or any more: it exited or
+                // was evicted).
+                if self.control.read(|s| s.core().ids.contains_key(&process)) {
+                    self.control_write(&StoreEntry::Budget { process, bytes })
+                        .await
+                        .map(LeaderReply::Entry)
+                } else {
+                    Some(LeaderReply::Entry(StoreEntryReply::Refused(
+                        StoreRefusal::NotFound,
+                    )))
+                }
+            }
             LeaderRequest::Create { name, kind, spec } => self.create(name, kind, spec).await,
             LeaderRequest::Delete { name } => self
                 .control_write(&StoreEntry::DeleteNamespace { name })
                 .await
                 .map(LeaderReply::Entry),
+            LeaderRequest::Finish {
+                name,
+                version,
+                voters,
+            } => self
+                .control_write(&StoreEntry::FinishChange {
+                    name,
+                    version,
+                    voters,
+                })
+                .await
+                .map(LeaderReply::Entry),
+            LeaderRequest::Drain {
+                process,
+                shrink,
+                draining,
+            } => self
+                .control_write(&StoreEntry::Drain {
+                    process,
+                    shrink,
+                    draining,
+                })
+                .await
+                .map(LeaderReply::Entry),
+            LeaderRequest::Recover { name } => self.recover(name).await,
         };
         match reply {
-            Some(reply) => Response::Leader(reply),
+            Some(reply) => Response::Leader(Box::new(reply)),
             None => self.control_not_leader(),
         }
     }
@@ -1007,14 +1180,24 @@ impl<T: Transport> Inner<T> {
             candidates.push(Candidate {
                 process: *process,
                 zone: zone.clone().flatten().flatten(),
-                accepts: live.contains(process) && lease_ok && zone.is_none_or(|z| z.is_some()),
+                accepts: live.contains(process)
+                    && lease_ok
+                    && !table.draining.contains_key(process)
+                    && zone.is_none_or(|z| z.is_some()),
             });
         }
         Some(candidates)
     }
 
+    /// Write `entry` through the control group, as its leader. `None` if it failed or
+    /// didn't commit within the request timeout (a leader cut off from the rest).
     async fn control_write(&self, entry: &StoreEntry) -> Option<StoreEntryReply> {
-        match self.control.write(entry.entry()).await {
+        let write = self.control.write(entry.entry());
+        let Ok(result) = tokio::time::timeout(self.settings.request_timeout, write).await else {
+            tracing::debug!("a store entry didn't commit in time");
+            return None;
+        };
+        match result {
             Ok(ControlReply::Ext(bytes)) => StoreEntryReply::decode(&bytes),
             Ok(other) => {
                 tracing::warn!(?other, "unexpected reply to a store entry");
@@ -1041,7 +1224,7 @@ impl<T: Transport> Inner<T> {
     /// leader answered.
     async fn fetch_table(&self) -> bool {
         let have = self.view.borrow().generation;
-        let fresh = if self.control.status().is_leader {
+        let fresh = if self.leads_control() {
             self.local_table()
         } else {
             match self
@@ -1065,6 +1248,7 @@ impl<T: Transport> Inner<T> {
             self.fetch_table().await;
             self.register().await;
             self.reconcile().await;
+            self.drive_all();
             tokio::select! {
                 () = tokio::time::sleep(self.settings.refresh_every) => {}
                 () = self.refresh.notified() => {}
@@ -1096,56 +1280,38 @@ impl<T: Transport> Inner<T> {
         }
     }
 
-    /// Start the replicas the table gives this node, initialize new groups, and stop the
-    /// replicas it no longer holds.
+    /// Start the replicas the table gives this node, initialize new groups, seed recovered
+    /// ones, and stop the replicas it no longer holds.
     async fn reconcile(&self) {
         let _guard = self.reconciling.lock().await;
         let view = self.view();
         for (name, record) in &view.namespaces {
-            let Some(id) = record.replica_of(&self.process) else {
+            let Some(id) = record.member_id(&self.process) else {
                 continue;
             };
-            let replica = match self.replica(record.id, Some(record.epoch)) {
-                Some(replica) => replica,
-                None => {
-                    let limits = TreeLimits {
-                        kind: record.kind,
-                        max_bytes: record.spec.max_bytes,
-                        max_write_bytes: record.spec.max_write_bytes,
+            let current = self.replica(record.id, None);
+            let replica = match current {
+                Some(replica) if replica.epoch == record.epoch && replica.id == id => replica,
+                previous => {
+                    if self.retired.lock().expect("retired lock").contains(&id) {
+                        continue;
+                    }
+                    let Some(replica) = self
+                        .start_replica(name, record, id, previous.as_deref())
+                        .await
+                    else {
+                        continue;
                     };
-                    let group = Group::start(
-                        GroupId::Namespace {
-                            id: record.id,
-                            epoch: record.epoch,
-                        },
-                        id,
-                        NamespaceTree::new(limits),
-                        self.transport.clone(),
-                        &self.router,
-                        self.group_settings(name, &record.spec),
-                    )
-                    .await;
-                    let group = match group {
-                        Ok(group) => group,
-                        Err(e) => {
-                            tracing::warn!(namespace = %name, error = %e, "starting a replica");
-                            continue;
-                        }
-                    };
-                    let replica = Arc::new(Replica {
-                        epoch: record.epoch,
-                        first: record.voters.keys().next() == Some(&id),
-                        initialized: AtomicBool::new(false),
-                        group,
-                    });
-                    self.replicas
-                        .lock()
-                        .expect("replicas lock")
-                        .insert(record.id, replica.clone());
+                    if let Some(previous) = previous {
+                        self.retire(&previous).await;
+                    }
                     replica
                 }
             };
-            if replica.first && !replica.initialized.load(Ordering::Acquire) {
+            if record.fresh
+                && record.voters.keys().next() == Some(&id)
+                && !replica.initialized.load(Ordering::Acquire)
+            {
                 self.initialize(&replica, record).await;
             }
         }
@@ -1153,19 +1319,103 @@ impl<T: Transport> Inner<T> {
             let mut replicas = self.replicas.lock().expect("replicas lock");
             let ids: Vec<u64> = replicas
                 .iter()
-                .filter(|(id, r)| {
-                    view.namespace_by_id(**id)
-                        .is_none_or(|(_, rec)| rec.epoch != r.epoch || !rec.is_voter(&self.process))
+                .filter(|(ns, r)| {
+                    view.namespace_by_id(**ns).is_none_or(|(_, rec)| {
+                        rec.epoch != r.epoch || rec.member_id(&self.process) != Some(r.id)
+                    })
                 })
-                .map(|(id, _)| *id)
+                .map(|(ns, _)| *ns)
                 .collect();
             ids.into_iter()
-                .filter_map(|id| replicas.remove(&id))
+                .filter_map(|ns| replicas.remove(&ns))
                 .collect()
         };
         for replica in gone {
-            replica.group.shutdown().await;
+            self.retire(&replica).await;
         }
+    }
+
+    /// Stop `replica` for good.
+    async fn retire(&self, replica: &Replica) {
+        self.retired
+            .lock()
+            .expect("retired lock")
+            .insert(replica.id);
+        replica.group.shutdown().await;
+    }
+
+    /// Start this node's replica `id` of `record`, in place of `previous` (an earlier
+    /// epoch's, or one under another id). A recovered namespace's seed starts from
+    /// `previous`'s state.
+    async fn start_replica(
+        &self,
+        name: &str,
+        record: &NamespaceRecord,
+        id: RaftNodeId,
+        previous: Option<&Replica>,
+    ) -> Option<Arc<Replica>> {
+        let limits = TreeLimits {
+            kind: record.kind,
+            max_bytes: record.spec.max_bytes,
+            max_write_bytes: record.spec.max_write_bytes,
+        };
+        let seed = if record.seed == Some(id) {
+            let Some(previous) = previous.filter(|p| p.epoch < record.epoch) else {
+                tracing::warn!(namespace = %name, "no replica here to recover the namespace from");
+                return None;
+            };
+            // It stops applying first, so its state and log stay put.
+            previous.group.shutdown().await;
+            match seed_state(&previous.group, limits) {
+                Ok(seed) => Some(seed),
+                Err(e) => {
+                    tracing::warn!(namespace = %name, error = %e, "recovering a namespace");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let group = Group::start(
+            GroupId::Namespace {
+                id: record.id,
+                epoch: record.epoch,
+            },
+            id,
+            NamespaceTree::new(limits),
+            self.transport.clone(),
+            &self.router,
+            self.group_settings(name, &record.spec),
+        )
+        .await;
+        let group = match group {
+            Ok(group) => group,
+            Err(e) => {
+                tracing::warn!(namespace = %name, error = %e, "starting a replica");
+                return None;
+            }
+        };
+        let replica = Arc::new(Replica {
+            epoch: record.epoch,
+            id,
+            initialized: AtomicBool::new(false),
+            driving: AtomicBool::new(false),
+            group,
+        });
+        if let Some((snapshot, index)) = seed {
+            let addr = self.transport.local_addr();
+            if let Err(e) = replica.group.seed(addr, index, snapshot).await {
+                tracing::warn!(namespace = %name, error = %e, "seeding a recovered namespace");
+            } else {
+                tracing::info!(namespace = %name, epoch = record.epoch, index, "namespace recovered");
+            }
+            replica.initialized.store(true, Ordering::Release);
+        }
+        self.replicas
+            .lock()
+            .expect("replicas lock")
+            .insert(record.id, replica.clone());
+        Some(replica)
     }
 
     /// Make the namespace's group with every voter, once their addresses are known.
@@ -1191,24 +1441,352 @@ impl<T: Transport> Inner<T> {
         }
     }
 
+    // ---- Membership changes, on each namespace's leader ----
+
+    /// Start a membership change on every namespace this node leads whose record asks
+    /// for one, unless one runs already.
+    fn drive_all(self: &Arc<Self>) {
+        if !self.control.node_lease_valid() {
+            return;
+        }
+        let view = self.view();
+        for (name, record) in &view.namespaces {
+            let Some(replica) = self.replica(record.id, Some(record.epoch)) else {
+                continue;
+            };
+            if !replica.group.status().is_leader || replica.driving.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let (inner, name, record) = (self.clone(), name.clone(), record.clone());
+            tokio::spawn(async move {
+                let limit = CATCH_UP_TIMEOUT + inner.settings.request_timeout;
+                let _ = tokio::time::timeout(limit, inner.drive(&replica, &name, &record)).await;
+                replica.driving.store(false, Ordering::Release);
+            });
+        }
+    }
+
+    /// Bring the group's membership one step towards `record`'s, as its leader, and report
+    /// the voters back to the control leader. Raft's membership is the truth: the record
+    /// follows it.
+    async fn drive(&self, replica: &Replica, name: &str, record: &NamespaceRecord) {
+        let status = replica.group.status();
+        if !status.is_leader || !status.settled {
+            return;
+        }
+        // Learners that aren't joining: a change abandoned, or made under an older record.
+        let joining = record.joining().map(|(id, _)| id);
+        let stray: BTreeSet<RaftNodeId> = status
+            .learners
+            .iter()
+            .copied()
+            .filter(|l| Some(*l) != joining)
+            .collect();
+        if !stray.is_empty() {
+            if let Err(e) = replica.group.remove_learners(stray).await {
+                tracing::debug!(namespace = %name, error = %e, "removing learners");
+            }
+            return;
+        }
+        let recorded: BTreeSet<RaftNodeId> = record.voters.keys().copied().collect();
+        let target = record.target_voters();
+        if status.voters == target {
+            if status.voters != recorded || record.change.is_some() {
+                self.finish(name, record, target).await;
+            }
+            return;
+        }
+        if record.change.as_ref().is_none_or(|c| c.abandoned) {
+            // The group's voters differ from the record's with no change to make: a
+            // change completed that the record missed.
+            self.finish(name, record, status.voters).await;
+            return;
+        }
+        if let Some((id, process)) = record.joining()
+            && !status.voters.contains(&id)
+        {
+            let Some(addr) = self.addr_of(&process) else {
+                return;
+            };
+            match tokio::time::timeout(CATCH_UP_TIMEOUT, replica.group.add_learner(id, addr)).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!(namespace = %name, error = %e, "adding a replica");
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+        match replica.group.change_voters(target.clone()).await {
+            Ok(()) => self.finish(name, record, target).await,
+            Err(e) => tracing::debug!(namespace = %name, error = %e, "changing voters"),
+        }
+    }
+
+    /// Report a namespace group's voters to the control leader.
+    async fn finish(&self, name: &str, record: &NamespaceRecord, voters: BTreeSet<RaftNodeId>) {
+        let request = LeaderRequest::Finish {
+            name: name.to_owned(),
+            version: record.version,
+            voters,
+        };
+        if let Some(LeaderReply::Entry(StoreEntryReply::Updated(r))) =
+            self.leader_request(request).await
+        {
+            tracing::info!(namespace = %name, voters = ?r.voters, "namespace voters changed");
+        }
+        self.refresh.notify_one();
+    }
+
+    // ---- Repair and recovery, on the control leader ----
+
     async fn leader_loop(self: Arc<Self>) {
         loop {
             tokio::time::sleep(LEAD_EVERY).await;
             self.clock.until_running().await;
-            if !self.control.status().is_leader {
+            if !self.leads_control() {
+                // A new leader restarts its grace timers from scratch.
+                self.expired_since.lock().expect("expired lock").clear();
                 continue;
             }
-            // Forget the budgets of processes that exited holding no replica.
-            let table = self.local_table();
-            let live: BTreeSet<ProcessId> = self
-                .control
-                .read(|s| s.core().ids.keys().copied().collect());
-            for process in table.budgets.keys() {
-                if !live.contains(process) && table.hosted_by(process).next().is_none() {
-                    self.control_write(&StoreEntry::Forget { process: *process })
-                        .await;
+            self.lead_round().await;
+        }
+    }
+
+    async fn lead_round(&self) {
+        let table = self.local_table();
+        let live: BTreeSet<ProcessId> = self
+            .control
+            .read(|s| s.core().ids.keys().copied().collect());
+        // Forget the budgets of processes that exited holding no replica.
+        for process in table.budgets.keys() {
+            if !live.contains(process) && table.hosted_by(process).next().is_none() {
+                self.control_write(&StoreEntry::Forget { process: *process })
+                    .await;
+            }
+        }
+        // How long each process's node lease has been expired.
+        let now = Instant::now();
+        let mut expired_for: HashMap<ProcessId, Duration> = HashMap::new();
+        {
+            let mut since = self.expired_since.lock().expect("expired lock");
+            let processes: BTreeSet<ProcessId> = table
+                .namespaces
+                .values()
+                .flat_map(|r| {
+                    r.voters
+                        .values()
+                        .copied()
+                        .chain(r.change.iter().flat_map(|c| c.add.map(|(_, p)| p)))
+                })
+                .collect();
+            for process in processes.iter().filter(|p| live.contains(p)) {
+                match self.control.node_lease_expired(process) {
+                    Some(false) => {
+                        since.remove(process);
+                    }
+                    Some(true) => {
+                        let at = *since.entry(*process).or_insert(now);
+                        expired_for.insert(*process, now.duration_since(at));
+                    }
+                    None => return,
                 }
             }
         }
+        // Gone: exited (a restart is replaced at once), or without a node lease for `grace`.
+        let gone = |p: &ProcessId, grace: Duration| {
+            !live.contains(p) || expired_for.get(p).is_some_and(|d| *d >= grace)
+        };
+        let _placing = self.placing.lock().await;
+        let names: Vec<String> = table.namespaces.keys().cloned().collect();
+        let mut table = table;
+        for name in names {
+            let Some(record) = table.namespaces.get(&name) else {
+                continue;
+            };
+            let grace = record.spec.replace_after;
+            let entry = if let Some(change) = &record.change {
+                match change.add {
+                    Some((_, p))
+                        if !change.abandoned
+                            && (gone(&p, grace) || table.draining.contains_key(&p)) =>
+                    {
+                        StoreEntry::AbandonChange {
+                            name: name.clone(),
+                            version: record.version,
+                        }
+                    }
+                    _ => continue,
+                }
+            } else {
+                let dead = record
+                    .voters
+                    .iter()
+                    .find(|(_, p)| gone(p, grace))
+                    .map(|(id, _)| (*id, false));
+                let leaving = record
+                    .voters
+                    .iter()
+                    .find_map(|(id, p)| table.draining.get(p).map(|shrink| (*id, *shrink)));
+                let victim = dead.or(leaving);
+                let short = record.voters.len() < usize::from(record.spec.replicas);
+                if !short && victim.is_none() {
+                    continue;
+                }
+                let Some(candidates) = self.candidates(&table, &record.spec) else {
+                    return;
+                };
+                // Short of replicas: add one. Otherwise replace the dead or leaving voter.
+                let remove = if short {
+                    None
+                } else {
+                    victim.map(|(id, _)| id)
+                };
+                let (add, remove) = match placement::replacement(
+                    &table,
+                    record,
+                    remove,
+                    &candidates,
+                ) {
+                    Some(add) => (Some(add), remove),
+                    // No node can take one: a leaving voter that may shrink goes anyway.
+                    None => match victim {
+                        Some((id, true)) if record.voters.len() > 1 => (None, Some(id)),
+                        _ => {
+                            tracing::debug!(namespace = %name, "under-replicated: no node can take a replica");
+                            continue;
+                        }
+                    },
+                };
+                StoreEntry::BeginChange {
+                    name: name.clone(),
+                    version: record.version,
+                    add,
+                    remove,
+                }
+            };
+            if let Some(StoreEntryReply::Updated(r)) = self.control_write(&entry).await {
+                tracing::info!(namespace = %name, change = ?r.change, "namespace voters changing");
+                table = self.local_table();
+            }
+        }
     }
+
+    /// Recover namespace `name` from its most up-to-date surviving replica. `None` if this
+    /// node stopped leading.
+    async fn recover(&self, name: String) -> Option<LeaderReply> {
+        let refuse = |why: String| Some(LeaderReply::RecoveryRefused(why));
+        let _placing = self.placing.lock().await;
+        let table = self.local_table();
+        let Some(record) = table.namespaces.get(&name).cloned() else {
+            return Some(LeaderReply::Entry(StoreEntryReply::Refused(
+                StoreRefusal::NotFound,
+            )));
+        };
+        let live: BTreeSet<ProcessId> = self
+            .control
+            .read(|s| s.core().ids.keys().copied().collect());
+        let (mut alive, mut lost) = (Vec::new(), Vec::new());
+        for process in record.voters.values() {
+            if live.contains(process) && !self.control.node_lease_expired(process)? {
+                alive.push(*process);
+            } else {
+                lost.push(*process);
+            }
+        }
+        if alive.len() * 2 > record.voters.len() {
+            return refuse(format!(
+                "{} of its {} replicas hold node leases: it isn't stalled",
+                alive.len(),
+                record.voters.len()
+            ));
+        }
+        if alive.is_empty() {
+            return refuse("none of its replicas holds a node lease".into());
+        }
+        // The lost replicas' processes never renew their node leases again.
+        for process in lost.iter().filter(|p| live.contains(p)) {
+            let evict = self
+                .control
+                .write(ControlEntry::Evict { process: *process });
+            match tokio::time::timeout(self.settings.request_timeout, evict).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!(error = %e, "evicting a lost replica's process");
+                    return None;
+                }
+                Err(_) => return None,
+            }
+            tracing::warn!(namespace = %name, %process, "evicted for recovery");
+        }
+        // By then, any lost replica still running has stopped serving.
+        tokio::time::sleep(self.control.node_lease_ttl().mul_f64(LEASE_DRIFT)).await;
+        if !self.leads_control() {
+            return None;
+        }
+        let mut best: Option<(Option<u64>, Option<u64>, ProcessId)> = None;
+        for process in &alive {
+            let request = Request::Survivor {
+                ns: record.id,
+                epoch: record.epoch,
+            };
+            let response = if *process == self.process {
+                self.survivor(record.id, record.epoch)
+            } else {
+                let Some(addr) = self.addr_of(process) else {
+                    continue;
+                };
+                match self.send(addr, &request, self.settings.rpc_timeout).await {
+                    Ok(response) => response,
+                    Err(_) => continue,
+                }
+            };
+            if let Response::Survivor { last_log, applied } = response
+                && best.is_none_or(|(l, _, _)| last_log > l)
+            {
+                best = Some((last_log, applied, *process));
+            }
+        }
+        let Some((last_log, applied, survivor)) = best else {
+            return refuse("no surviving replica answered".into());
+        };
+        let entry = StoreEntry::Recover {
+            name: name.clone(),
+            version: record.version,
+            survivor,
+        };
+        match self.control_write(&entry).await? {
+            StoreEntryReply::Updated(r) => {
+                tracing::warn!(namespace = %name, %survivor, epoch = r.epoch, "namespace recovering");
+                Some(LeaderReply::Recovered(Recovery {
+                    epoch: r.epoch,
+                    revision: last_log.unwrap_or(0),
+                    committed: applied.unwrap_or(0),
+                }))
+            }
+            StoreEntryReply::Refused(refusal) => {
+                Some(LeaderReply::Entry(StoreEntryReply::Refused(refusal)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A recovered group's starting point from the replica `group` held: its state with every
+/// command in its log applied, committed or not, and the index that state stands at.
+fn seed_state(
+    group: &Group<NamespaceTree>,
+    limits: TreeLimits,
+) -> Result<(TreeSnapshot, u64), quorumfs_raft::ApplyError> {
+    let snapshot = group.read(StateMachine::snapshot);
+    let mut index = group.applied_index().unwrap_or(0);
+    let mut tree = NamespaceTree::new(limits);
+    tree.restore(&snapshot)?;
+    for (i, command) in group.unapplied() {
+        tree.apply(i, &command)?;
+        index = index.max(i);
+    }
+    index = index.max(group.status().last_log.unwrap_or(0));
+    Ok((tree.snapshot(), index))
 }
