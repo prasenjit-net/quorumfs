@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 3, 2026 · @PP · Revision 6 (see [Revision history](#revision-history))
+Dec 3, 2026 · @PP · Revision 7 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -156,11 +156,14 @@ Everything is async on tokio, and handles can be used from any runtime. Names be
 use quorumfs::{Cluster, Discovery, TlsConfig};
 
 let cluster = Cluster::builder()
-    .gossip_key(cluster_key)                       // HMAC key for gossip
+    .cluster_id("myapp")                           // gossip from other clusters is dropped
+    .gossip_key(cluster_key)                       // HMAC key for gossip, ≥ 16 bytes
     .tls(TlsConfig::from_pem(cert, key, ca)?)      // mTLS for QUIC
     .gossip_bind("0.0.0.0:7946")                   // Foca over UDP
+    .gossip_advertise(pod_ip_7946)                 // needed when binding 0.0.0.0
     .data_bind("0.0.0.0:7947")                     // Raft and cache traffic over QUIC
-    .discovery(Discovery::Dns("myapp.svc.cluster.local"))
+    .data_advertise(pod_ip_7947)
+    .discovery(Discovery::Dns("myapp.svc.cluster.local".into()))
     .tag("zone", "us-west-2a")
     .join().await?;                                // a new cluster: .bootstrap() on exactly one node
 
@@ -296,7 +299,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 
 **Identity: address, incarnation, renewal.** When a node is declared down, Foca calls `renew()` so the node can rejoin at once, and reports the new identity as `Rename`. A real restart is also reported as `Rename`. quorumfs must tell these apart: a renewed node still has all its RAM, while a restarted one has none. So the identity carries two counters:
 
-- `incarnation` changes only when the process starts. It is `max(now_unix_ms, seen + 1)`, where `seen` is the highest incarnation any reachable seed has recorded for this address, asked over QUIC before the first announce. A wall clock that stepped backwards therefore can't make the new process look older than the old one.
+- `incarnation` changes only when the process starts. It is `max(now_unix_ms, seen + 1)`, where `seen` is the highest incarnation any reachable seed has recorded for this address, asked before the first announce. The query and its answer travel as authenticated gossip datagrams rather than over QUIC, because seeds are known only by their gossip addresses until their `NodeMeta` arrives. With no seed answering within 1 s, the node uses its wall clock alone. A wall clock that stepped backwards therefore can't make the new process look older than the old one.
 - `renewal` starts at 0 and only `renew()` increments it.
 
 ```rust
@@ -325,10 +328,11 @@ A renewed identity always wins over the one it replaces, as Foca requires.
 
 - Features: `std`, `tracing`, `postcard-codec`.
 - Config: `Config::new_lan(cluster_size)`, re-applied with `set_config` as the cluster grows.
-- Join: `announce` to each seed from `Discovery` until the `Active` notification, then re-announce to seeds every 30 s to heal partitions. Gossip from a node with a different `cluster_id` or profile is dropped.
-- Gossip auth: Foca ships no authentication or encryption. Each datagram is sent as `(cluster_id, profile, sender, unix_ms, counter, payload, mac)`, where `mac` is HMAC-SHA256 over the other fields with the shared cluster key. Receivers drop a datagram with a bad MAC, a timestamp outside ±30 s, or a `(sender, counter)` already seen in that window. Gossip carries no stored data, so integrity is enough.
+- Join: `announce` to each seed from `Discovery` every second until the `Active` notification, then every 30 s to heal partitions. Seeds are resolved again before each announce. A seed's identity isn't known yet, so the announce goes to a placeholder identity at its address (incarnation 0), which Foca accepts because it ignores a message's destination. Gossip from a node with a different `cluster_id` or profile is dropped.
+- `cluster_id` is a builder setting that every node of a cluster shares; gossip carries an 8-byte hash of it.
+- Gossip auth: Foca ships no authentication or encryption. Each datagram is sent as `(cluster_id, profile, sender, unix_ms, counter, payload, mac)`, where `mac` is HMAC-SHA256 over the other fields with the shared cluster key. Receivers check the MAC first, then drop a datagram from another cluster or profile, with a timestamp outside ±30 s, or with a `(sender, counter)` already seen in that window. Counters start at a random value, so a restarted process doesn't repeat its previous life's counters. Gossip carries no stored data, so integrity is enough. A node whose wall clock is more than 30 s off can't gossip at all.
 
-**Node metadata broadcast.** Each node publishes a small `NodeMeta` via `add_broadcast`. Core fields: Raft address, zone tag, `cluster_id`, profile, supported protocol range and a version counter. Each extension adds a section: the store adds store memory in use and the number of hosted namespaces; the cache adds cache memory in use and the number of partition copies held. The `BroadcastHandler` keeps the newest version per node. Keep it under a few hundred bytes so it fits in a datagram. Placement reads memory reservations from the control group, not from `NodeMeta`; the usage figures are for observability.
+**Node metadata broadcast.** Each node publishes a small `NodeMeta` via `add_broadcast`. Core fields: data (Raft) address, tags (including `zone`), profile, supported protocol range and a version counter; `cluster_id` is already in every datagram's envelope. Each extension adds a section: the store adds store memory in use and the number of hosted namespaces; the cache adds cache memory in use and the number of partition copies held. The `BroadcastHandler` keeps the newest `(incarnation, version)` per address. The encoded broadcast is capped at 512 bytes so it fits in a datagram. Foca disseminates a broadcast only a few times, so a node that joins later would never see older ones: every second, each node asks live peers whose metadata it lacks to send it directly. Placement reads memory reservations from the control group, not from `NodeMeta`; the usage figures are for observability.
 
 The core handles each notification first, then passes it to each extension in the profile.
 
@@ -850,7 +854,7 @@ Wire and log encodings use postcard, which is not self-describing, so compatibil
 
 ## Security
 
-- **Transport:** QUIC uses mutual TLS. Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. A self-signed mode exists only behind the `dev-insecure` feature.
+- **Transport:** QUIC uses mutual TLS 1.3 (rustls with aws-lc-rs). Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. Peers are dialled by IP address, so certificates are checked against one shared DNS name, `quorumfs` by default (`TlsConfig::server_name` changes it): every node certificate carries it as a subject alternative name. A self-signed mode exists only behind the `dev-insecure` feature.
 - **Gossip:** authenticated with HMAC and replay protection, as described under Foca. `cluster_id` and profile keep clusters that share a network apart.
 - **Operator calls:** `force_recover*`, `restore_namespace`, `delete_namespace` and `delete_cache` are Rust calls inside the app. quorumfs exposes no remote admin endpoint, so access control is the app's job.
 - **Data access:** any node in the cluster can read and write every namespace and every cache; there is no per-namespace or per-cache access control in v1.
@@ -872,7 +876,8 @@ quorumfs/
 │   ├── quorumfs/              # public facade: Cluster, Lease, errors, runtime; Kv behind `kv`,
 │   │                          #   Volume behind `volumes`, Cache behind `cache`
 │   ├── quorumfs-membership/   # Foca runtime, NodeId, NodeMeta, gossip auth, discovery providers
-│   ├── quorumfs-transport/    # Transport trait; QUIC pool, framing, version/profile handshake, routing
+│   ├── quorumfs-transport/    # Transport trait; QUIC pool, framing, version/profile handshake, routing;
+│   │                          #   DatagramSocket and Clock, so tests can swap the network and time
 │   ├── quorumfs-raft/         # MemLogStore, RaftNetworkV2, GroupRouter, snapshot streaming (generic)
 │   ├── quorumfs-control/      # ControlState, extension registry, ControlExtension, IDs, node leases, leases
 │   ├── quorumfs-store/        # Store extension, NamespaceTree, sessions, fences, namespace manager,
@@ -881,7 +886,7 @@ quorumfs/
 │   ├── quorumfs-volume/       # file API over store namespaces: path rules, FileContent, FsEvent
 │   ├── quorumfs-cache/        # Cache extension, partition table, partition manager, in-sync replication,
 │   │                          #   failover, rebalancing, eviction, near cache, Cache API
-│   └── quorumfs-testkit/      # simulated cluster and network, fault injection, history checkers
+│   └── quorumfs-testkit/      # simulated cluster, network and clocks, fault injection, history checkers
 └── examples/
     ├── leader-job.rs          # core only (default features)
     ├── session-cache.rs       # cache (--features cache)
@@ -896,18 +901,22 @@ quorumfs/
 | `tokio` | core | Runtime, timers, channels |
 | `foca` `=2.0.0` (default features off; `std`, `tracing`, `postcard-codec`) | core | SWIM membership |
 | `openraft` `=0.10.2` (default features off; `serde`, `tokio-rt`) | core | Raft for the control group and namespaces |
-| `quinn` + `rustls` | core | QUIC transport with mutual TLS |
+| `quinn` + `rustls` (aws-lc-rs provider) | core | QUIC transport with mutual TLS |
 | `serde` + `postcard` | core | Wire and snapshot encoding |
 | `hmac` + `sha2` | core | Gossip authentication |
 | `bytes` | core | Shared buffers |
-| `hickory-resolver` | core | DNS discovery |
+| `tokio-util` (`time`) | core | `DelayQueue` for Foca's timers |
+| `rand` 0.10 | core | Foca's random choices (Foca 2.0 takes a rand 0.10 generator) |
 | `tracing`, `metrics` | core | Observability |
 | `thiserror` | core | Error types |
 | `im` | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
 | `xxhash-rust` | `cache` | Key-to-partition hash |
 | `kube` | `k8s` feature | Kubernetes discovery |
 | `mdns-sd` | `mdns` feature | LAN discovery |
-| `proptest`, `turmoil` | dev | Property tests, simulated network |
+| `rcgen` | `dev-insecure` feature, testkit | Self-signed and test certificates |
+| `proptest` | dev | Property tests |
+
+DNS discovery uses the system resolver (`tokio::net::lookup_host`) instead of `hickory-resolver`: a headless service's records are all it needs.
 
 The workspace uses edition 2024 and an MSRV of Rust 1.88, the minimum both foca 2.0 and openraft 0.10 require. CI checks the MSRV.
 
@@ -935,11 +944,11 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M1 — Testkit and membership**
 
-- [ ] `Transport` trait with a QUIC implementation and a seeded in-memory simulation (drop, delay, duplicate, reorder, partition); controllable clocks with drift and pauses; history recorder.
-- [ ] Dedicated runtime and channel-based API plumbing.
-- [ ] `NodeId` with incarnation and renewal, seed query for `seen`, Foca runtime task over UDP, `DelayQueue` timers, gossip HMAC with replay window.
-- [ ] Static and DNS discovery; periodic re-announce to seeds.
-- [ ] `NodeMeta` broadcast with profile, and the `cluster.events()` stream.
+- [x] `Transport` trait with a QUIC implementation and a seeded in-memory simulation (drop, delay, duplicate, reorder, partition); controllable clocks with drift and pauses; history recorder.
+- [x] Dedicated runtime and channel-based API plumbing.
+- [x] `NodeId` with incarnation and renewal, seed query for `seen`, Foca runtime task over UDP, `DelayQueue` timers, gossip HMAC with replay window.
+- [x] Static and DNS discovery; periodic re-announce to seeds.
+- [x] `NodeMeta` broadcast with profile, and the `cluster.events()` stream.
 
 * Exit: 5 simulated nodes converge; a killed node is reported down; a restarted node produces `Rename` with a new incarnation, even after its wall clock steps backwards; a node paused past suspicion produces `Rename` with the same incarnation.
 
@@ -1050,7 +1059,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 - [ ] Snapshot sink trait with a directory implementation, covering namespaces and namespace records; `restore_namespace`; restore after bootstrap.
 - [ ] `force_recover_control()` with namespace-record and partition-table reconciliation.
 - [ ] Protocol ranges, `active_proto`, versioned snapshot formats and extension sections.
-- [ ] Mutual TLS on QUIC.
+- [x] Mutual TLS on QUIC (done early, in M1: QUIC needs TLS anyway).
 
 * Exit:
   - A full cluster restart restores namespaces from the sink, losing only writes after the last snapshot.
@@ -1080,7 +1089,7 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - The key-to-partition hash against pinned test vectors.
 - Storage conformance: openraft's storage test suite on `MemLogStore` with `ControlState` holding no extension, `Store`, `Cache`, and both, and with `NamespaceTree`.
 - Determinism: control and namespace state hashes are compared at equal applied indexes throughout every simulation run.
-- Simulation: `quorumfs-testkit` runs N nodes in one process, all with the same profile. All traffic goes through the `Transport` trait's seeded simulation, with controllable clocks (drift, pauses). Use `turmoil` for the UDP gossip path where it fits. Running quinn itself under turmoil would need a custom `AsyncUdpSocket`, so QUIC is covered by a smaller set of real-network integration tests instead.
+- Simulation: `quorumfs-testkit` runs N nodes in one process, all with the same profile. All traffic goes through seeded simulations of the `Transport` and `DatagramSocket` traits, and every node reads time through its own `SimClock` (drift, wall-clock steps, pauses). Tests run under tokio's paused time, so minutes of simulated time take milliseconds. QUIC itself is covered by a smaller set of real-network integration tests on localhost, as is the public `Cluster` API.
 - History checking: every client op is logged with start time, end time and result.
   - Lease histories are checked for token order and overlap.
   - Namespace histories, both KV and volumes, are checked for linearizability over the whole namespace as one map, covering every operation, transactions included. The model applies each resent command once.
@@ -1168,10 +1177,18 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 
 ## Revision history
 
+**Revision 7: M1 membership**
+
+- **Builder:** `cluster_id` is a required setting, and `gossip_advertise` / `data_advertise` give the addresses peers use when a node binds `0.0.0.0`.
+- **Seen query:** travels as authenticated gossip datagrams, not QUIC, since seeds are known only by gossip address.
+- **NodeMeta:** carries tags instead of a single zone, drops the redundant `cluster_id`, is capped at 512 bytes, and is also pulled directly by nodes that missed its broadcast.
+- **TLS:** mutual TLS is implemented now (aws-lc-rs), with certificates checked against a shared server name.
+- **Testing and dependencies:** the testkit simulates both datagrams and requests itself, so `turmoil` is gone; DNS discovery uses the system resolver, so `hickory-resolver` is gone.
+
 **Revision 6: M0 version pins**
 
 - **Pinned:** `foca =2.0.0` and `openraft =0.10.2`, both with default features off; edition 2024 and MSRV 1.88.
-- **API names checked against the pins:** Foca has no `ProbeFailed` notification, so its row is gone. `ensure_linearizable` and `get_read_log_id` (formerly `read_log_id`) take a read policy. The log store methods are named.
+- **API names checked against the pins:** Foca's `ProbeFailed` notification exists only behind its `unstable-notifications` feature, which quorumfs doesn't enable, so its row is gone. `ensure_linearizable` and `get_read_log_id` (formerly `read_log_id`) take a read policy. The log store methods are named.
 
 **Revision 5: cache extension and composable profiles**
 

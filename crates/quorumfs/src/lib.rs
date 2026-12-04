@@ -15,7 +15,46 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! This crate is a skeleton (milestone M0); see `DESIGN.md` in the repository.
+//! Status: milestone M1. Membership works; the control group, leases and extensions
+//! come in later milestones (see `DESIGN.md` in the repository).
+//!
+//! ```no_run
+//! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
+//! use quorumfs::{Cluster, ClusterEvent, Discovery};
+//!
+//! let cluster = Cluster::builder()
+//!     .cluster_id("myapp")
+//!     .gossip_key(key)                                  // HMAC key for gossip
+//!     .tls(tls)                                         // mutual TLS for QUIC
+//!     .gossip_bind("0.0.0.0:7946")
+//!     .gossip_advertise("10.0.0.5:7946")
+//!     .data_bind("0.0.0.0:7947")
+//!     .data_advertise("10.0.0.5:7947")
+//!     .discovery(Discovery::Dns("myapp.svc.cluster.local".into()))
+//!     .tag("zone", "us-west-2a")
+//!     .join()
+//!     .await?;
+//!
+//! let mut events = cluster.events();
+//! while let Some(event) = events.next().await {
+//!     if let ClusterEvent::NodeDown(node) = event {
+//!         println!("{node} is down");
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
+
+mod cluster;
+mod error;
+mod event;
+mod runtime;
+
+pub use cluster::{Cluster, ClusterBuilder};
+pub use error::Error;
+pub use event::{ClusterEvent, Events};
+pub use quorumfs_membership::{Discovery, Member, NodeId, NodeMeta, ProcessId, Profile};
+pub use quorumfs_transport::TlsConfig;
+pub use runtime::Runtime;
 
 // Dependencies this crate builds on; they gain real uses in later milestones.
 #[cfg(feature = "cache")]
@@ -23,9 +62,7 @@ use quorumfs_cache as _;
 use quorumfs_control as _;
 #[cfg(feature = "kv")]
 use quorumfs_kv as _;
-use quorumfs_membership as _;
 #[cfg(any(feature = "kv", feature = "volumes"))]
 use quorumfs_store as _;
-use quorumfs_transport as _;
 #[cfg(feature = "volumes")]
 use quorumfs_volume as _;

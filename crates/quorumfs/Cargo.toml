@@ -14,6 +14,13 @@ quorumfs-store = { workspace = true, optional = true }
 quorumfs-kv = { workspace = true, optional = true }
 quorumfs-volume = { workspace = true, optional = true }
 quorumfs-cache = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+# Unpublished; cargo strips version-less dev-dependencies when publishing.
+quorumfs-testkit = { path = "../quorumfs-testkit" }
+tokio = { workspace = true, features = ["macros", "time"] }
 
 [features]
 # Core only by default; each extension is opt-in (DESIGN.md, Profiles and extensions).

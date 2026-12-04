@@ -1,0 +1,272 @@
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use quorumfs_membership::{
+    Discovery, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile,
+};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::AbortHandle;
+
+use crate::{Faults, History, SimClock, SimNetwork};
+
+/// The gossip key every simulated node shares.
+pub const SIM_GOSSIP_KEY: &[u8] = b"quorumfs-testkit-gossip-key-0001";
+/// The gossip port of every simulated node; node `i` lives at `10.0.0.{i + 1}`.
+pub const GOSSIP_PORT: u16 = 7946;
+/// The data (QUIC) port of every simulated node.
+pub const DATA_PORT: u16 = 7947;
+
+/// How to build a [`SimCluster`].
+#[derive(Clone, Debug)]
+pub struct ClusterOptions {
+    /// Number of nodes.
+    pub nodes: usize,
+    /// Seeds the network's faults and every node's random choices.
+    pub seed: u64,
+    /// Network faults from the start.
+    pub faults: Faults,
+    /// Every node's profile.
+    pub profile: Profile,
+    /// The cluster id.
+    pub cluster_id: String,
+}
+
+impl Default for ClusterOptions {
+    fn default() -> Self {
+        Self {
+            nodes: 5,
+            seed: 1,
+            faults: Faults::default(),
+            profile: Profile::CORE,
+            cluster_id: "sim".into(),
+        }
+    }
+}
+
+/// One simulated host and the process running on it, if any.
+pub struct SimNode {
+    /// Position in the cluster.
+    pub index: usize,
+    /// Gossip address.
+    pub gossip: SocketAddr,
+    /// Data address, published in the node's metadata.
+    pub data: SocketAddr,
+    /// The host's clock; it survives process restarts.
+    pub clock: Arc<SimClock>,
+    membership: Option<Membership>,
+    collector: Option<AbortHandle>,
+    starts: u64,
+}
+
+impl SimNode {
+    /// The host's IP address.
+    pub fn ip(&self) -> IpAddr {
+        self.gossip.ip()
+    }
+}
+
+/// N membership nodes on one [`SimNetwork`], each with its own [`SimClock`].
+///
+/// Every node lists every other node as a seed, as a DNS name for a headless service would.
+/// Every membership event any node observes is recorded in [`SimCluster::history`], with the
+/// node's index as the process.
+pub struct SimCluster {
+    /// The network, for faults and partitions.
+    pub net: SimNetwork,
+    nodes: Vec<SimNode>,
+    options: ClusterOptions,
+    history: History<(), MembershipEvent>,
+}
+
+impl SimCluster {
+    /// Start every node, one after another.
+    pub async fn start(options: ClusterOptions) -> Self {
+        let net = SimNetwork::new(options.seed);
+        net.set_faults(options.faults);
+        let nodes = (0..options.nodes)
+            .map(|index| {
+                let ip = IpAddr::from([10, 0, 0, u8::try_from(index + 1).expect("≤ 254 nodes")]);
+                SimNode {
+                    index,
+                    gossip: SocketAddr::new(ip, GOSSIP_PORT),
+                    data: SocketAddr::new(ip, DATA_PORT),
+                    clock: Arc::new(SimClock::new()),
+                    membership: None,
+                    collector: None,
+                    starts: 0,
+                }
+            })
+            .collect();
+        let mut cluster = Self {
+            net,
+            nodes,
+            options,
+            history: History::new(),
+        };
+        for i in 0..cluster.nodes.len() {
+            cluster.start_node(i).await;
+        }
+        cluster
+    }
+
+    async fn start_node(&mut self, i: usize) {
+        let seeds: Vec<SocketAddr> = self
+            .nodes
+            .iter()
+            .filter(|n| n.index != i)
+            .map(|n| n.gossip)
+            .collect();
+        let node = &mut self.nodes[i];
+        node.starts += 1;
+        let mut meta = NodeMeta::new(node.data, self.options.profile);
+        meta.tags.insert("zone".into(), format!("zone-{}", i % 3));
+        let mut config = MembershipConfig::new(
+            self.options.cluster_id.clone(),
+            SIM_GOSSIP_KEY,
+            node.gossip,
+            meta,
+        );
+        config.discovery = Discovery::Static(seeds);
+        config.rng_seed = self.options.seed ^ ((i as u64) << 32) ^ (node.starts << 48);
+
+        let socket = self.net.bind_datagrams(node.gossip);
+        let membership = Membership::start(socket, node.clock.clone(), config)
+            .await
+            .expect("membership starts");
+        let mut events = membership.subscribe();
+        let history = self.history.clone();
+        node.collector = Some(
+            tokio::spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(event) => history.record(i as u64, (), event),
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!(node = i, missed = n, "event collector lagged");
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            })
+            .abort_handle(),
+        );
+        node.membership = Some(membership);
+    }
+
+    /// Number of hosts.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the cluster has no hosts.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Host `i`.
+    pub fn node(&self, i: usize) -> &SimNode {
+        &self.nodes[i]
+    }
+
+    /// The running membership on host `i`. Panics if it was killed.
+    pub fn membership(&self, i: usize) -> &Membership {
+        self.nodes[i].membership.as_ref().expect("node is running")
+    }
+
+    /// Host `i`'s current identity. Panics if it was killed.
+    pub fn id(&self, i: usize) -> NodeId {
+        self.membership(i).local_id()
+    }
+
+    /// Every membership event observed so far, with the observing node as the process.
+    pub fn history(&self) -> &History<(), MembershipEvent> {
+        &self.history
+    }
+
+    /// The events node `i` observed, in order.
+    pub fn events(&self, i: usize) -> Vec<MembershipEvent> {
+        self.history
+            .entries()
+            .into_iter()
+            .filter(|e| e.process == i as u64)
+            .filter_map(|e| e.completed.map(|(_, event)| event))
+            .collect()
+    }
+
+    /// Crash host `i`'s process: no leave, no goodbye.
+    pub fn kill(&mut self, i: usize) {
+        let node = &mut self.nodes[i];
+        if let Some(m) = node.membership.take() {
+            m.abort();
+        }
+        if let Some(c) = node.collector.take() {
+            c.abort();
+        }
+    }
+
+    /// Start a new process on host `i` (killing the current one first, if any).
+    pub async fn restart(&mut self, i: usize) {
+        self.kill(i);
+        self.nodes[i].clock.resume();
+        self.net.resume(self.nodes[i].ip());
+        self.start_node(i).await;
+    }
+
+    /// Stop host `i`'s process without killing it: its tasks freeze and messages to it are
+    /// lost.
+    pub fn pause(&self, i: usize) {
+        self.nodes[i].clock.pause();
+        self.net.pause(self.nodes[i].ip());
+    }
+
+    /// Let a paused host run again.
+    pub fn resume(&self, i: usize) {
+        self.net.resume(self.nodes[i].ip());
+        self.nodes[i].clock.resume();
+    }
+
+    /// Cut the network between hosts `a` and hosts `b`.
+    pub fn partition(&self, a: &[usize], b: &[usize]) {
+        let ips = |s: &[usize]| s.iter().map(|i| self.nodes[*i].ip()).collect::<Vec<_>>();
+        self.net.partition(&ips(a), &ips(b));
+    }
+
+    /// Remove every partition.
+    pub fn heal(&self) {
+        self.net.heal();
+    }
+
+    /// Whether every node in `group` sees exactly the others in `group` as live, under their
+    /// current identities, with their metadata.
+    pub fn converged(&self, group: &[usize]) -> bool {
+        group.iter().all(|&i| {
+            let Some(m) = self.nodes[i].membership.as_ref() else {
+                return false;
+            };
+            let expected: BTreeSet<NodeId> = group
+                .iter()
+                .filter(|&&j| j != i)
+                .filter_map(|&j| self.nodes[j].membership.as_ref().map(|m| m.local_id()))
+                .collect();
+            let members = m.members();
+            let seen: BTreeSet<NodeId> = members.iter().map(|m| m.id.clone()).collect();
+            seen == expected && members.iter().all(|m| m.meta.is_some())
+        })
+    }
+
+    /// Poll `done` every 100 ms of simulated time until it holds or `timeout` passes.
+    /// Returns whether it held.
+    pub async fn wait_until(&self, timeout: Duration, mut done: impl FnMut(&Self) -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if done(self) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}

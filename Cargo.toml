@@ -24,6 +24,24 @@ foca = { version = "=2.0.0", default-features = false, features = ["std", "traci
 # Default features would pull in clap; keep only what quorumfs uses.
 openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 
+# Runtime, networking and encoding.
+bytes = "1"
+tokio = { version = "1.43", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pki-types = { version = "1.9", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+hmac = "0.12"
+sha2 = "0.10"
+# Foca 2.0 takes a rand 0.10 generator.
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+thiserror = "2"
+tracing = "0.1"
+# Certificate generation: the dev-insecure feature and tests.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

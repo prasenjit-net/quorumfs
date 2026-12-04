@@ -1,15 +1,27 @@
 [package]
 name = "quorumfs-transport"
-description = "Transport trait and QUIC transport for quorumfs."
+description = "Transport trait, QUIC transport and node environment for quorumfs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+bytes.workspace = true
+quinn.workspace = true
+rcgen = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [features]
-dev-insecure = []
+dev-insecure = ["dep:rcgen"]
 
 [lints]
 workspace = true

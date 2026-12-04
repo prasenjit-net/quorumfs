@@ -103,7 +103,7 @@
     <rect x="168" y="661" width="116" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="226" y="676" class="pill c">quinn + rustls</text>
     <line x1="284" y1="672" x2="300" y2="672" stroke="#8c959f" stroke-dasharray="3 3"/>
     <rect x="640" y="612" width="64" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="672" y="627" class="pill c">foca 2</text>
-    <rect x="712" y="612" width="132" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="778" y="627" class="pill c">hickory-resolver</text>
+    <rect x="712" y="612" width="132" height="22" rx="11" fill="#ffffff" stroke="#8c959f"/><text x="778" y="627" class="pill c">hmac + sha2</text>
     <rect x="640" y="642" width="96" height="22" rx="11" fill="#ffffff" stroke="#8c959f" stroke-dasharray="4 3"/><text x="688" y="657" class="pill c">kube · k8s</text>
     <rect x="744" y="642" width="116" height="22" rx="11" fill="#ffffff" stroke="#8c959f" stroke-dasharray="4 3"/><text x="802" y="657" class="pill c">mdns-sd · mdns</text>
     <text x="640" y="690" class="xs">dashed: behind an optional feature</text>
