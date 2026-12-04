@@ -338,7 +338,7 @@ fn two_extensions_apply_and_snapshot_side_by_side() {
         let (_format, core, _): RawSnapshot = postcard::from_bytes(snapshot).unwrap();
         core
     };
-    assert_eq!(core_section(&plain.snapshot()), core_section(&snapshot));
+    assert_eq!(core_section(&plain.snapshot().0), core_section(&snapshot.0));
 
     // One extension's section is the same whether or not the other is registered.
     let mut alone = ControlState::new(
@@ -360,8 +360,8 @@ fn two_extensions_apply_and_snapshot_side_by_side() {
             .map(|s| (s.1, s.2))
             .unwrap()
     };
-    assert_eq!(section(&alone.snapshot(), 7), section(&snapshot, 7));
-    assert_eq!(section(&snapshot, 7).0, 107);
+    assert_eq!(section(&alone.snapshot().0, 7), section(&snapshot.0, 7));
+    assert_eq!(section(&snapshot.0, 7).0, 107);
 }
 
 #[test]

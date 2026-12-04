@@ -13,6 +13,7 @@ quorumfs-cache.workspace = true
 quorumfs-control.workspace = true
 quorumfs-membership.workspace = true
 quorumfs-raft.workspace = true
+quorumfs-store.workspace = true
 quorumfs-transport.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "test-util"] }
@@ -20,6 +21,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 postcard.workspace = true
+quorumfs-kv.workspace = true
 
 [lints]
 workspace = true

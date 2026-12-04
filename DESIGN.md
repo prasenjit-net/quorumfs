@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 11 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 12 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -69,7 +69,7 @@ Nothing touches disk unless a snapshot sink is configured, and caches never do. 
 | Memory option | — | `.store_memory(bytes)` | `.store_memory(bytes)`, shared with `kv` | `.cache_memory(bytes)` |
 | Handles | `Cluster`, `Lease` | `Kv` | `Volume` | `Cache` |
 | Control extension | — | `Store` | `Store` | `Cache` |
-| Extra crates | — | `quorumfs-store`, `quorumfs-kv`, `im` | `quorumfs-store`, `quorumfs-volume`, `im` | `quorumfs-cache`, `xxhash-rust` |
+| Extra crates | — | `quorumfs-store`, `quorumfs-kv`, `imbl` | `quorumfs-store`, `quorumfs-volume`, `imbl` | `quorumfs-cache`, `xxhash-rust` |
 
 The core always includes discovery, gossip, `cluster.events()`, the control group, node leases and `cluster.lead()`.
 
@@ -541,15 +541,24 @@ The table is replicated state, so the check holds under any pause: a holder that
 
 **State machine (`RaftStateMachine`).** `NamespaceTree` holds:
 
-- `im::OrdMap<Key, Value>`;
+- `imbl::OrdMap<Key, Value>`;
 - the session table and the fence table;
 - `last_applied` and the last membership.
 
 ```rust
-pub struct Value { chunks: im::Vector<Bytes>, len: u64, version: Version }
+pub struct Value { chunks: imbl::Vector<Bytes>, len: u64, version: Version }
 ```
 
 `Put` stores the entry's `Bytes` as a single chunk. `Append` pushes a chunk, so it costs O(appended bytes), not O(value size). When a value passes 64 chunks, the replica merges small chunks. That merge only changes the local representation, never a result. Reads return a cheap clone of the chunk list that implements `Buf`. A snapshot handle is a clone of the persistent map plus both tables, and is streamed as records.
+
+**Streamed snapshots.** A state machine's snapshot type is its own cheap handle (`SnapshotData`), not bytes. To send one, the leader opens one transport stream to the follower. The first frame is a header (group, target, vote, snapshot meta). Each record after it is encoded only as it is sent, with backpressure. The follower rebuilds the snapshot record by record (`SnapshotBuilder`), so neither side holds a second encoded copy of the state. A namespace snapshot's records are:
+
+- a header (format, revision, bytes used);
+- one record per key, carrying the first 1 MiB of the value and sharing the stored buffers;
+- one more record per further MiB;
+- the sessions, then the fences.
+
+A stream that breaks off before its end marker installs nothing. The control group's snapshot stays one encoded blob, sent in 1 MiB records.
 
 **Quota.** `max_bytes` caps the sum of key and value sizes. A write that would pass it fails with `QuotaExceeded`. In a transaction, the size after all ops is what counts.
 
@@ -574,12 +583,27 @@ The control leader runs placement, repair, `leave()` hand-offs, `force_recover`,
 
 **Store entries** (`Store::Entry`), each applied only if its preconditions still hold:
 
-- `CreateNamespace`: rejected if the name exists, or if the profile lacks the kind's extension (a `Kv` namespace without `kv`, or a `Volume` without `volumes`).
-- `DeleteNamespace`.
-- `Reserve { node, bytes, record_version }`: applies only if the reservation fits and the record is unchanged.
-- `SetVoters { name, voters, record_version }`.
-- `Release { node, bytes }`.
-- `FenceNamespace { name, new_epoch, evict, record_version }`.
+- `Budget { process, bytes }`, `Forget { process }`: a node's `store_memory`, recorded when it starts and dropped once it has exited holding no replica.
+- `CreateNamespace { name, kind, spec, placement }`: creates the record and reserves memory on every placed node in one entry. If the name exists with the same kind and settings, it opens it instead. It is refused if the name exists otherwise (`ConfigMismatch`) or if the profile lacks the kind's extension (a `Kv` namespace without `kv`, or a `Volume` without `volumes`). It is also refused if the placement no longer fits: a node has no budget or no room left, or the placement doesn't name `replicas` distinct nodes. Each replica gets a Raft node id `(cluster_epoch << 48) | n` from a counter in the store state, never reused.
+- `DeleteNamespace`: removes the record, which releases its reservations; each replica's node stops its group when it sees the record gone.
+- Repair entries, with M7: `Reserve { node, bytes, record_version }` applies only if the reservation fits and the record is unchanged. The others are `SetVoters { name, voters, record_version }`, `Release { node, bytes }` and `FenceNamespace { name, new_epoch, evict, record_version }`.
+
+**Placement.** The control leader plans each new namespace:
+
+- **Candidates:** nodes with a budget, a live process, a valid node lease and known tags.
+- **Order:** it takes one node per `spread_by` zone first, then any node with room, least reserved first.
+- **Serial:** it plans one namespace at a time, so namespaces created together spread out instead of piling onto the same least-loaded nodes.
+- **Retry:** apply checks the placement again. If it no longer fits, which only happens after a control-leader change, the leader plans again.
+
+**Starting a group.** Each node pulls the store table from the control leader, as cache nodes do, and starts a replica for every record that names it. The voter with the lowest Raft id initializes the group with every voter, once it knows their addresses; the others wait for the leader to reach them.
+
+**Routing.** Each node's store service runs on transport service 5.
+
+- **Writes and `Linearizable` reads:** a node that holds no replica, or a follower, sends them to the namespace's leader. It tries its last known leader, then the replicas, and follows `NotLeader` hints.
+- **`Local` reads:** they try this node's own replica, then replicas in its zone.
+- **Lease check:** a leader serves writes and linearizable reads only while it holds a node lease.
+- **Retries:** a call retries for up to `request_timeout` (30 s), resending the same command, which applies once.
+- **`acked`:** each node's store handle is one client. A command's `acked` is one below its oldest outstanding seq, so the session table keeps only results the client may still ask for.
 
 **Leader changes.** A new control leader rebuilds its working state from scratch:
 
@@ -929,7 +953,7 @@ quorumfs/
 | `rand` 0.10 | core | Foca's random choices (Foca 2.0 takes a rand 0.10 generator) |
 | `tracing`, `metrics` | core | Observability |
 | `thiserror` | core | Error types |
-| `im` | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
+| `imbl` (the maintained fork of `im`) | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
 | `xxhash-rust` | `cache` | Key-to-partition hash |
 | `kube` | `k8s` feature | Kubernetes discovery |
 | `mdns-sd` | `mdns` feature | LAN discovery |
@@ -995,7 +1019,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 * Exit:
   - Under partitions and control-leader changes, tokens strictly increase and no two grants share a token.
   - With drift and pauses within the assumptions, no holder believes it holds a lease after the control leader would grant it to someone else.
-  - `leader-job` runs with default features, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `im`.
+  - `leader-job` runs with default features, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`.
 
 **M4 — Cache partitions and replication**
 
@@ -1023,14 +1047,14 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
   - A rolling restart with `leave()` loses no acknowledged write.
   - Primary reads pass a per-key linearizability check under faults.
   - Near reads are never older than `max_staleness`, even with invalidations dropped, and a node always reads its own writes.
-  - `session-cache` runs with `--features cache`, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `im`.
+  - `session-cache` runs with `--features cache`, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `imbl`.
 
 **M6 — One replicated namespace**
 
-- [ ] `Command`, `StoreOp` (`Put`, `Append`, `Delete`, `Move`), session table, versions, `NamespaceTree` with chunked values and O(1) snapshots.
-- [ ] Streamed snapshots in `quorumfs-raft`: a header, then records on one QUIC stream, with no second serialized copy (moved from M2).
-- [ ] The `Store` control extension: namespace records and lifecycle (open or create, `ConfigMismatch`, `delete_namespace`), memory reservations with preconditions, placement with zone spread.
-- [ ] `.with(Kv)` and `store_memory`; basic `Kv` API (`get`, `put`, `delete`, `scan`); forwarding from nodes that hold no replica.
+- [x] `Command`, `StoreOp` (`Put`, `Append`, `Delete`, `Move`), session table, versions, `NamespaceTree` with chunked values and O(1) snapshots.
+- [x] Streamed snapshots in `quorumfs-raft`: a header, then records on one QUIC stream, with no second serialized copy (moved from M2).
+- [x] The `Store` control extension: namespace records and lifecycle (open or create, `ConfigMismatch`, `delete_namespace`), memory reservations with preconditions, placement with zone spread.
+- [x] `.with(Kv)` and `store_memory`; basic `Kv` API (`get`, `put`, `delete`, `scan`, and `append`); forwarding from nodes that hold no replica.
 
 * Exit:
   - A 3-replica namespace is placed on 3 distinct nodes across zones.
@@ -1115,7 +1139,7 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - Lease histories are checked for token order and overlap.
   - Namespace histories, both KV and volumes, are checked for linearizability over the whole namespace as one map, covering every operation, transactions included. The model applies each resent command once.
   - Cache histories are checked per key: primary reads and acknowledged writes for linearizability, and near-cache reads for staleness of at most `max_staleness`. The model allows entries to disappear only through expiry, eviction, or the loss of every copy of their partition.
-- Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `im`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `im`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`.
+- Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `imbl`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`.
 
 **Fault scenarios**
 
@@ -1197,6 +1221,17 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 12: M6 one replicated namespace**
+
+- **Persistent maps:** `imbl`, the maintained fork of `im` with the same API, replaces `im`, which has had no release since 2022.
+- **Transport streams:** `Transport` gains `stream`/`serve_streams`: ordered frames with backpressure, then one response. On QUIC that is one bidirectional stream of length-prefixed frames. In the simulation, frames arrive in order but stall for good if the hosts are cut off. A handler can tell a finished stream from one that broke off.
+- **Snapshots:** `StateMachine` snapshots are the state machine's own handles, streamed as records (see [Namespace state machine](#namespace-state-machine)). Raft messages carry at most half the transport's limit in entries: `GroupSettings::max_entry_bytes` sets `max_payload_entries`.
+- **Store entries:** creating a namespace reserves its replicas' memory in the same entry (`CreateNamespace { placement }`), so the separate `Reserve` waits for repair in M7. The control leader plans placements one at a time.
+- **Sessions:** a client is one node's store handle, `ClientId { node, handle }`. A command resent after its result was dropped is refused as `Stale` rather than applied again.
+- **Reads:** `Linearizable` reads go to the leader, which confirms leadership with `ensure_linearizable(ReadIndex)`. Follower reads with `get_read_log_id` wait for M8, and so does `Lease`, which is served as `Linearizable` until then.
+- **Results:** `delete` returns the delete's revision, or `Version(0)` for an absent key. `scan` pages carry a cursor and the revision they were read at.
+- **Not yet:** a namespace's leaving node isn't handed off in `leave()`, and a lost replica isn't replaced. Both come with repair in M7; until then, those namespaces run one replica short.
 
 **Revision 11: M5 cache complete**
 

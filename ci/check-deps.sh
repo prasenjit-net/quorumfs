@@ -31,14 +31,14 @@ check() {
   if [[ $ok == 1 ]]; then echo "ok   [$label]"; else failed=1; fi
 }
 
-extensions="quorumfs-store quorumfs-kv quorumfs-volume quorumfs-cache im xxhash-rust"
+extensions="quorumfs-store quorumfs-kv quorumfs-volume quorumfs-cache imbl xxhash-rust"
 
 # Facade, per feature set.
 check "core"    "quorumfs-control quorumfs-raft quorumfs-membership quorumfs-transport" \
                 "$extensions" -p quorumfs
 check "cache"   "quorumfs-cache" \
-                "quorumfs-store quorumfs-kv quorumfs-volume im" -p quorumfs --features cache
-check "kv"      "quorumfs-store quorumfs-kv" \
+                "quorumfs-store quorumfs-kv quorumfs-volume imbl" -p quorumfs --features cache
+check "kv"      "quorumfs-store quorumfs-kv imbl" \
                 "quorumfs-volume quorumfs-cache xxhash-rust" -p quorumfs --features kv
 check "volumes" "quorumfs-store quorumfs-volume" \
                 "quorumfs-kv quorumfs-cache xxhash-rust" -p quorumfs --features volumes

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use quorumfs_membership::{ProcessId, Profile};
-use quorumfs_raft::{ApplyError, RaftNodeId, StateMachine};
+use quorumfs_raft::{ApplyError, Encoded, RaftNodeId, StateMachine};
 use serde::{Deserialize, Serialize};
 
 use crate::extension::{ApplyContext, ControlExtension};
@@ -274,12 +274,14 @@ impl ControlState {
 }
 
 impl StateMachine for ControlState {
+    type Snapshot = Encoded;
+
     fn apply(&mut self, index: u64, command: &[u8]) -> Result<Vec<u8>, ApplyError> {
         let entry = ControlEntry::decode(command)?;
         Ok(self.apply_entry(index, entry)?.encode())
     }
 
-    fn snapshot(&self) -> Vec<u8> {
+    fn snapshot(&self) -> Encoded {
         let snapshot = SnapshotV1 {
             format: SNAPSHOT_FORMAT,
             core: postcard::to_stdvec(&self.core).expect("core state encodes"),
@@ -293,12 +295,14 @@ impl StateMachine for ControlState {
                 })
                 .collect(),
         };
-        postcard::to_stdvec(&snapshot).expect("snapshot encodes")
+        Encoded(bytes::Bytes::from(
+            postcard::to_stdvec(&snapshot).expect("snapshot encodes"),
+        ))
     }
 
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), ApplyError> {
+    fn restore(&mut self, snapshot: &Encoded) -> Result<(), ApplyError> {
         let bad = |e: postcard::Error| ApplyError(format!("undecodable control snapshot: {e}"));
-        let snapshot: SnapshotV1 = postcard::from_bytes(snapshot).map_err(bad)?;
+        let snapshot: SnapshotV1 = postcard::from_bytes(&snapshot.0).map_err(bad)?;
         if snapshot.format != SNAPSHOT_FORMAT {
             return Err(ApplyError(format!(
                 "control snapshot format {} is not {SNAPSHOT_FORMAT}",

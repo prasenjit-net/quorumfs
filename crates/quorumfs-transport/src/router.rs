@@ -10,6 +10,9 @@ use crate::{ServiceId, TransportError};
 /// How many requests may wait for one service's handler.
 const QUEUE_DEPTH: usize = 1024;
 
+/// How many frames of one stream may wait for its handler to read them.
+pub const STREAM_WINDOW: usize = 8;
+
 /// A request waiting for its handler's response.
 #[derive(Debug)]
 pub struct Incoming {
@@ -29,12 +32,73 @@ impl Incoming {
     }
 }
 
-/// Routes incoming requests to the handler registered for their service.
+/// A stream of frames waiting for its handler: read them all with
+/// [`next`](Self::next), then respond.
+#[derive(Debug)]
+pub struct IncomingStream {
+    /// The sender's transport address.
+    pub from: SocketAddr,
+    /// The frames, then `None` once the sender has finished. Closing without that `None`
+    /// means the stream broke off.
+    frames: mpsc::Receiver<Option<Bytes>>,
+    finished: bool,
+    reply: oneshot::Sender<Bytes>,
+}
+
+impl IncomingStream {
+    /// The next frame, `Ok(None)` after the last one, or an error if the stream broke off
+    /// before its sender finished it.
+    pub async fn next(&mut self) -> Result<Option<Bytes>, TransportError> {
+        if self.finished {
+            return Ok(None);
+        }
+        match self.frames.recv().await {
+            Some(Some(frame)) => Ok(Some(frame)),
+            Some(None) => {
+                self.finished = true;
+                Ok(None)
+            }
+            None => Err(TransportError::Unreachable("the stream broke off".into())),
+        }
+    }
+
+    /// Send the response. Dropping an `IncomingStream` without responding fails the stream
+    /// with [`TransportError::Dropped`].
+    pub fn respond(self, body: Bytes) {
+        let _ = self.reply.send(body);
+    }
+}
+
+/// A stream handed to its handler: [`send`](Self::send) its frames, then
+/// [`finish`](Self::finish) it and wait on `reply`. Dropping it unfinished tells the handler
+/// the stream broke off.
+#[derive(Debug)]
+pub struct StreamSink {
+    frames: mpsc::Sender<Option<Bytes>>,
+    /// The handler's response.
+    pub reply: oneshot::Receiver<Bytes>,
+}
+
+impl StreamSink {
+    /// Pass on the next frame, waiting while the handler is behind. `false` if the handler
+    /// stopped reading.
+    pub async fn send(&self, frame: Bytes) -> bool {
+        self.frames.send(Some(frame)).await.is_ok()
+    }
+
+    /// Tell the handler the last frame has been sent.
+    pub async fn finish(&self) {
+        let _ = self.frames.send(None).await;
+    }
+}
+
+/// Routes incoming requests and streams to the handler registered for their service.
 ///
 /// Shared by every [`Transport`](crate::Transport) implementation.
 #[derive(Clone, Debug, Default)]
 pub struct ServiceRouter {
     services: Arc<Mutex<HashMap<ServiceId, mpsc::Sender<Incoming>>>>,
+    streams: Arc<Mutex<HashMap<ServiceId, mpsc::Sender<IncomingStream>>>>,
 }
 
 impl ServiceRouter {
@@ -76,6 +140,51 @@ impl ServiceRouter {
                 mpsc::error::TrySendError::Closed(_) => TransportError::NoService(service),
             })?;
         Ok(rx)
+    }
+
+    /// Register a handler for streams to `service`, apart from its requests.
+    pub fn register_streams(
+        &self,
+        service: ServiceId,
+    ) -> Result<mpsc::Receiver<IncomingStream>, TransportError> {
+        let mut streams = self.streams.lock().expect("router lock");
+        if streams.get(&service).is_some_and(|tx| !tx.is_closed()) {
+            return Err(TransportError::AlreadyServed(service));
+        }
+        let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+        streams.insert(service, tx);
+        Ok(rx)
+    }
+
+    /// Hand a new stream to its handler.
+    pub fn dispatch_stream(
+        &self,
+        from: SocketAddr,
+        service: ServiceId,
+    ) -> Result<StreamSink, TransportError> {
+        let tx = self
+            .streams
+            .lock()
+            .expect("router lock")
+            .get(&service)
+            .cloned()
+            .ok_or(TransportError::NoService(service))?;
+        let (frames, frames_rx) = mpsc::channel(STREAM_WINDOW);
+        let (reply, reply_rx) = oneshot::channel();
+        tx.try_send(IncomingStream {
+            from,
+            frames: frames_rx,
+            finished: false,
+            reply,
+        })
+        .map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => TransportError::Overloaded,
+            mpsc::error::TrySendError::Closed(_) => TransportError::NoService(service),
+        })?;
+        Ok(StreamSink {
+            frames,
+            reply: reply_rx,
+        })
     }
 }
 

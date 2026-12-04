@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -14,14 +15,15 @@ use openraft::raft::{
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, OptionalSend};
-use quorumfs_transport::{ServiceId, Transport};
+use quorumfs_transport::{IncomingStream, STREAM_WINDOW, ServiceId, Transport};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
-use crate::state_machine::GroupStore;
+use crate::state_machine::{GroupStore, SnapshotBuilder, SnapshotData};
 use crate::{GroupConfig, GroupId, LogId, RaftNodeId, Snapshot, SnapshotMeta, StateMachine, Vote};
 
-/// The transport service that carries Raft RPCs for every group.
+/// The transport service that carries Raft RPCs for every group: requests, and streams
+/// for snapshots.
 pub const RAFT_SERVICE: ServiceId = ServiceId(1);
 
 /// Slack added to openraft's soft deadline, so a reply that is just in time still arrives.
@@ -39,12 +41,16 @@ enum Call {
     Append(AppendEntriesRequest<GroupConfig>),
     Vote(VoteRequest<GroupConfig>),
     PreVote(VoteRequest<GroupConfig>),
-    Snapshot {
-        vote: Vote,
-        meta: SnapshotMeta,
-        data: Vec<u8>,
-    },
     TransferLeader(TransferLeaderRequest<GroupConfig>),
+}
+
+/// The first frame of a snapshot stream; the snapshot's records follow, one per frame.
+#[derive(Serialize, Deserialize)]
+struct SnapshotHeader {
+    group: GroupId,
+    target: RaftNodeId,
+    vote: Vote,
+    meta: SnapshotMeta,
 }
 
 /// `AppendResult` has no serde; this is its wire form.
@@ -104,40 +110,56 @@ fn unreachable(reason: impl ToString) -> RPCError<GroupConfig> {
 }
 
 /// Creates clients that send one group's Raft RPCs over the node's transport.
-pub struct RaftNetwork<T> {
+pub struct RaftNetwork<T, S> {
     transport: T,
     group: GroupId,
+    state: PhantomData<fn() -> S>,
 }
 
-impl<T: Transport> RaftNetwork<T> {
+impl<T: Transport, S: StateMachine> RaftNetwork<T, S> {
     /// RPCs for `group`, sent over `transport`.
     pub fn new(transport: T, group: GroupId) -> Self {
-        Self { transport, group }
+        Self {
+            transport,
+            group,
+            state: PhantomData,
+        }
     }
 }
 
-impl<T: Transport> RaftNetworkFactory<GroupConfig> for RaftNetwork<T> {
-    type Network = RaftClient<T>;
+impl<T: Transport, S: StateMachine> RaftNetworkFactory<GroupConfig> for RaftNetwork<T, S> {
+    type Network = RaftClient<T, S>;
 
-    async fn new_client(&mut self, target: RaftNodeId, node: &BasicNode) -> RaftClient<T> {
+    async fn new_client(&mut self, target: RaftNodeId, node: &BasicNode) -> RaftClient<T, S> {
         RaftClient {
             transport: self.transport.clone(),
             group: self.group,
             target,
             addr: node.addr.parse().ok(),
+            state: PhantomData,
         }
     }
 }
 
 /// Sends Raft RPCs to one peer of one group.
-pub struct RaftClient<T> {
+pub struct RaftClient<T, S> {
     transport: T,
     group: GroupId,
     target: RaftNodeId,
     addr: Option<SocketAddr>,
+    state: PhantomData<fn() -> S>,
 }
 
-impl<T: Transport> RaftClient<T> {
+/// Aborts a task when dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T: Transport, S: StateMachine> RaftClient<T, S> {
     async fn call(&self, call: Call, timeout: Duration) -> Result<Answer, RPCError<GroupConfig>> {
         let addr = self
             .addr
@@ -163,14 +185,54 @@ impl<T: Transport> RaftClient<T> {
             answer => Ok(answer),
         }
     }
+
+    /// Stream a snapshot: its header, then its records, each encoded only as it is sent.
+    async fn send_snapshot(
+        &self,
+        vote: Vote,
+        snapshot: Snapshot<S::Snapshot>,
+        timeout: Duration,
+    ) -> Result<Answer, RPCError<GroupConfig>> {
+        let addr = self
+            .addr
+            .ok_or_else(|| unreachable("the peer's address doesn't parse"))?;
+        let header = SnapshotHeader {
+            group: self.group,
+            target: self.target,
+            vote,
+            meta: snapshot.meta,
+        };
+        let header = postcard::to_stdvec(&header).map_err(unreachable)?;
+        let data = snapshot.snapshot;
+        let (tx, frames) = tokio::sync::mpsc::channel(STREAM_WINDOW);
+        let _producer = AbortOnDrop(tokio::spawn(async move {
+            if tx.send(Bytes::from(header)).await.is_err() {
+                return;
+            }
+            for record in data.records() {
+                if tx.send(record).await.is_err() {
+                    return;
+                }
+            }
+        }));
+        let reply = self
+            .transport
+            .stream(addr, RAFT_SERVICE, frames, timeout + DEADLINE_SLACK)
+            .await
+            .map_err(unreachable)?;
+        match postcard::from_bytes(&reply).map_err(unreachable)? {
+            Answer::Refused(reason) => Err(unreachable(reason)),
+            answer => Ok(answer),
+        }
+    }
 }
 
 fn unexpected() -> RPCError<GroupConfig> {
     unreachable("unexpected answer kind")
 }
 
-impl<T: Transport> RaftNetworkV2<GroupConfig> for RaftClient<T> {
-    type SnapshotData = Bytes;
+impl<T: Transport, S: StateMachine> RaftNetworkV2<GroupConfig> for RaftClient<T, S> {
+    type SnapshotData = S::Snapshot;
 
     async fn append_entries(
         &mut self,
@@ -208,18 +270,13 @@ impl<T: Transport> RaftNetworkV2<GroupConfig> for RaftClient<T> {
     async fn full_snapshot(
         &mut self,
         vote: Vote,
-        snapshot: Snapshot,
+        snapshot: Snapshot<S::Snapshot>,
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<GroupConfig>, StreamingError<GroupConfig>> {
-        let call = Call::Snapshot {
-            vote,
-            meta: snapshot.meta,
-            data: snapshot.snapshot.to_vec(),
-        };
         tokio::select! {
             closed = cancel => Err(StreamingError::Closed(closed)),
-            answer = self.call(call, option.soft_ttl()) => match answer? {
+            answer = self.send_snapshot(vote, snapshot, option.soft_ttl()) => match answer? {
                 Answer::Snapshot(reply) => Ok(reply),
                 _ => Err(unexpected().into()),
             },
@@ -246,6 +303,14 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A group's Raft as the router sees it.
 trait Endpoint: Send + Sync {
     fn handle(&self, call: Call) -> BoxFuture<'_, Answer>;
+
+    /// Rebuild a snapshot from the rest of `stream`'s frames, and install it.
+    fn install<'a>(
+        &'a self,
+        vote: Vote,
+        meta: SnapshotMeta,
+        stream: &'a mut IncomingStream,
+    ) -> BoxFuture<'a, Answer>;
 }
 
 impl<S: StateMachine> Endpoint for openraft::Raft<GroupConfig, GroupStore<S>> {
@@ -265,20 +330,43 @@ impl<S: StateMachine> Endpoint for openraft::Raft<GroupConfig, GroupStore<S>> {
                     Ok(reply) => Answer::Vote(reply),
                     Err(e) => refused(&e),
                 },
-                Call::Snapshot { vote, meta, data } => {
-                    let snapshot = Snapshot {
-                        meta,
-                        snapshot: Bytes::from(data),
-                    };
-                    match self.install_full_snapshot(vote, snapshot).await {
-                        Ok(reply) => Answer::Snapshot(reply),
-                        Err(e) => refused(&e),
-                    }
-                }
                 Call::TransferLeader(req) => match self.handle_transfer_leader(req).await {
                     Ok(reply) => Answer::TransferLeader(reply),
                     Err(e) => refused(&e),
                 },
+            }
+        })
+    }
+
+    fn install<'a>(
+        &'a self,
+        vote: Vote,
+        meta: SnapshotMeta,
+        stream: &'a mut IncomingStream,
+    ) -> BoxFuture<'a, Answer> {
+        Box::pin(async move {
+            let mut builder = <<S::Snapshot as SnapshotData>::Builder>::default();
+            loop {
+                match stream.next().await {
+                    Ok(Some(record)) => {
+                        if let Err(e) = builder.push(&record) {
+                            return Answer::Refused(format!("bad snapshot record: {e}"));
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Answer::Refused(e.to_string()),
+                }
+            }
+            let snapshot = match builder.finish() {
+                Ok(data) => Snapshot {
+                    meta,
+                    snapshot: data,
+                },
+                Err(e) => return Answer::Refused(format!("bad snapshot: {e}")),
+            };
+            match self.install_full_snapshot(vote, snapshot).await {
+                Ok(reply) => Answer::Snapshot(reply),
+                Err(e) => Answer::Refused(e.to_string()),
             }
         })
     }
@@ -338,43 +426,77 @@ impl GroupRouter {
         }
     }
 
-    /// Answer Raft RPCs arriving on `transport`'s [`RAFT_SERVICE`] until the transport
-    /// stops delivering them.
+    /// Answer Raft RPCs and snapshot streams arriving on `transport`'s [`RAFT_SERVICE`]
+    /// until the transport stops delivering them.
     pub fn serve<T: Transport>(
         &self,
         transport: &T,
     ) -> Result<JoinHandle<()>, quorumfs_transport::TransportError> {
         let mut incoming = transport.serve(RAFT_SERVICE)?;
+        let mut streams = transport.serve_streams(RAFT_SERVICE)?;
         let router = self.clone();
         Ok(tokio::spawn(async move {
-            while let Some(request) = incoming.recv().await {
+            let requests = {
                 let router = router.clone();
-                tokio::spawn(async move {
-                    let answer = router.dispatch(&request.body).await;
-                    let body = postcard::to_stdvec(&answer).expect("answer encodes");
-                    request.respond(Bytes::from(body));
-                });
-            }
+                async move {
+                    while let Some(request) = incoming.recv().await {
+                        let router = router.clone();
+                        tokio::spawn(async move {
+                            let answer = router.dispatch(&request.body).await;
+                            let body = postcard::to_stdvec(&answer).expect("answer encodes");
+                            request.respond(Bytes::from(body));
+                        });
+                    }
+                }
+            };
+            let snapshots = async move {
+                while let Some(mut stream) = streams.recv().await {
+                    let router = router.clone();
+                    tokio::spawn(async move {
+                        let answer = router.install(&mut stream).await;
+                        let body = postcard::to_stdvec(&answer).expect("answer encodes");
+                        stream.respond(Bytes::from(body));
+                    });
+                }
+            };
+            tokio::join!(requests, snapshots);
         }))
+    }
+
+    /// The endpoint of `group`, if this node hosts it as `target`.
+    fn endpoint(&self, group: GroupId, target: RaftNodeId) -> Result<Arc<dyn Endpoint>, Answer> {
+        let hosted = self.hosted.lock().expect("router lock");
+        match hosted.get(&group) {
+            Some((id, endpoint)) if *id == target => Ok(endpoint.clone()),
+            Some((id, _)) => Err(Answer::Refused(format!(
+                "{group:?}: this node is {id}, not {target}"
+            ))),
+            None => Err(Answer::Refused(format!("{group:?} is not hosted here"))),
+        }
     }
 
     async fn dispatch(&self, body: &[u8]) -> Answer {
         let Ok(envelope) = postcard::from_bytes::<Envelope>(body) else {
             return Answer::Refused("undecodable Raft message".into());
         };
-        let endpoint = {
-            let hosted = self.hosted.lock().expect("router lock");
-            match hosted.get(&envelope.group) {
-                Some((id, endpoint)) if *id == envelope.target => endpoint.clone(),
-                Some((id, _)) => {
-                    return Answer::Refused(format!(
-                        "{:?}: this node is {id}, not {}",
-                        envelope.group, envelope.target
-                    ));
-                }
-                None => return Answer::Refused(format!("{:?} is not hosted here", envelope.group)),
-            }
+        match self.endpoint(envelope.group, envelope.target) {
+            Ok(endpoint) => endpoint.handle(envelope.call).await,
+            Err(refused) => refused,
+        }
+    }
+
+    async fn install(&self, stream: &mut IncomingStream) -> Answer {
+        let header = match stream.next().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Answer::Refused("empty snapshot stream".into()),
+            Err(e) => return Answer::Refused(e.to_string()),
         };
-        endpoint.handle(envelope.call).await
+        let Ok(header) = postcard::from_bytes::<SnapshotHeader>(&header) else {
+            return Answer::Refused("undecodable snapshot header".into());
+        };
+        match self.endpoint(header.group, header.target) {
+            Ok(endpoint) => endpoint.install(header.vote, header.meta, stream).await,
+            Err(refused) => refused,
+        }
     }
 }

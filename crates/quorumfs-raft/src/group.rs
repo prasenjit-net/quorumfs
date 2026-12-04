@@ -8,7 +8,7 @@ use openraft::errors::{ClientWriteError, Fatal, RaftError};
 use openraft::{
     BasicNode, ChangeMembers, Config, RaftMetrics, ReadPolicy, ServerState, SnapshotPolicy,
 };
-use quorumfs_transport::Transport;
+use quorumfs_transport::{MAX_MESSAGE_BYTES, Transport};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -29,6 +29,9 @@ pub struct GroupSettings {
     pub log_cap_bytes: usize,
     /// Also snapshot after this many entries, if set.
     pub snapshot_every: Option<u64>,
+    /// The largest command the group takes, in bytes. The leader sends fewer entries per
+    /// message the larger this is, so a message stays under the transport's limit.
+    pub max_entry_bytes: u64,
     /// Name in openraft's logs and errors.
     pub name: String,
 }
@@ -40,6 +43,7 @@ impl Default for GroupSettings {
             election_timeout: (Duration::from_millis(500), Duration::from_millis(1000)),
             log_cap_bytes: 16 << 20,
             snapshot_every: None,
+            max_entry_bytes: 16 << 10,
             name: "quorumfs".into(),
         }
     }
@@ -177,6 +181,9 @@ impl<S: StateMachine> Group<S> {
             },
             // Followers that lag past a snapshot get the snapshot: the log stays small.
             max_in_snapshot_log_to_keep: 0,
+            // Half the transport's limit, in entries as large as the group takes.
+            max_payload_entries: (MAX_MESSAGE_BYTES as u64 / 2 / settings.max_entry_bytes.max(1))
+                .clamp(1, 300),
             install_snapshot_timeout: 10_000,
             ..Default::default()
         };
@@ -187,7 +194,7 @@ impl<S: StateMachine> Group<S> {
         );
         let store = GroupStore::new(state);
         let log = MemLogStore::new();
-        let network = RaftNetwork::new(transport, group);
+        let network = RaftNetwork::<T, S>::new(transport, group);
         let raft = Raft::new(id, config, network, log.clone(), store.clone())
             .await
             .map_err(|e| GroupError::Config(e.to_string()))?;

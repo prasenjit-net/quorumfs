@@ -1,6 +1,7 @@
 //! Transport layer and node environment for quorumfs.
 //!
-//! - [`Transport`]: request/response messaging between nodes, multiplexed by [`ServiceId`].
+//! - [`Transport`]: request/response messaging between nodes, multiplexed by [`ServiceId`],
+//!   and ordered streams of frames for bulk transfers such as snapshots.
 //!   [`QuicTransport`] implements it over QUIC with mutual TLS; `quorumfs-testkit` has a
 //!   seeded simulation.
 //! - [`DatagramSocket`]: unreliable datagrams for gossip. [`UdpDatagrams`] is the real one.
@@ -26,10 +27,10 @@ pub use clock::{Clock, SystemClock};
 pub use datagram::{DatagramSocket, MAX_DATAGRAM_BYTES, UdpDatagrams};
 pub use handshake::Handshake;
 pub use quic::QuicTransport;
-pub use router::{Incoming, ServiceRouter};
+pub use router::{Incoming, IncomingStream, STREAM_WINDOW, ServiceRouter, StreamSink};
 pub use tls::{DEFAULT_SERVER_NAME, TlsConfig};
 
-/// The largest request or response body a transport carries.
+/// The largest request or response body, or stream frame, a transport carries.
 pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
 
 /// Which service on the receiving node handles a request.
@@ -99,4 +100,26 @@ pub trait Transport: Clone + Send + Sync + 'static {
 
     /// Receive requests for `service`. Only one receiver per service may be live at a time.
     fn serve(&self, service: ServiceId) -> Result<mpsc::Receiver<Incoming>, TransportError>;
+
+    /// Send `frames` to `service` on the node at `to` as one ordered stream, and wait for
+    /// the response its handler sends after reading them. The stream ends when `frames`
+    /// closes. Frames flow with backpressure, so a large transfer is never held whole in
+    /// memory on either side; each is at most [`MAX_MESSAGE_BYTES`].
+    ///
+    /// `timeout` covers the whole stream. On [`TransportError::Timeout`] the outcome is
+    /// unknown.
+    fn stream(
+        &self,
+        to: SocketAddr,
+        service: ServiceId,
+        frames: mpsc::Receiver<Bytes>,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Bytes, TransportError>> + Send;
+
+    /// Receive streams for `service`. Only one receiver per service may be live at a time;
+    /// it is apart from [`serve`](Self::serve)'s.
+    fn serve_streams(
+        &self,
+        service: ServiceId,
+    ) -> Result<mpsc::Receiver<IncomingStream>, TransportError>;
 }

@@ -8,12 +8,14 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use crate::router::{Incoming, ServiceRouter};
+use crate::router::{Incoming, IncomingStream, ServiceRouter};
 use crate::tls::TlsConfig;
 use crate::{MAX_MESSAGE_BYTES, ServiceId, Transport, TransportError};
 
 /// First byte of every request stream: the framing version.
 const FRAME_V1: u8 = 1;
+/// First byte of a stream of frames, each prefixed by its length as a big-endian `u32`.
+const FRAME_STREAM: u8 = 2;
 
 /// Response status, the first byte of every response stream.
 mod status {
@@ -26,8 +28,9 @@ mod status {
 /// [`Transport`] over QUIC with mutual TLS.
 ///
 /// One endpoint both accepts and dials. Each request is one bidirectional stream: the request
-/// is `[version, service, body…]`, the response `[status, body…]`. Connections are pooled per
-/// peer and reused by every service.
+/// is `[version, service, body…]`, the response `[status, body…]`. A stream of frames is one
+/// too: `[FRAME_STREAM, service]`, then each frame as `[len: u32 BE, bytes…]`, and the same
+/// response. Connections are pooled per peer and reused by every service.
 #[derive(Clone, Debug)]
 pub struct QuicTransport {
     inner: Arc<Inner>,
@@ -123,26 +126,60 @@ impl QuicTransport {
     ) -> Result<Bytes, TransportError> {
         let conn = self.connection(to).await?;
         let unreachable = |e: &dyn std::fmt::Display| TransportError::Unreachable(e.to_string());
-        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| unreachable(&e))?;
+        let (mut send, recv) = conn.open_bi().await.map_err(|e| unreachable(&e))?;
         send.write_all(&[FRAME_V1, service.0])
             .await
             .map_err(|e| unreachable(&e))?;
         send.write_all(&body).await.map_err(|e| unreachable(&e))?;
         send.finish().map_err(|e| unreachable(&e))?;
-        let response = recv
-            .read_to_end(MAX_MESSAGE_BYTES + 1)
+        read_response(recv, service).await
+    }
+
+    async fn stream_once(
+        &self,
+        to: SocketAddr,
+        service: ServiceId,
+        mut frames: mpsc::Receiver<Bytes>,
+    ) -> Result<Bytes, TransportError> {
+        let conn = self.connection(to).await?;
+        let unreachable = |e: &dyn std::fmt::Display| TransportError::Unreachable(e.to_string());
+        let (mut send, recv) = conn.open_bi().await.map_err(|e| unreachable(&e))?;
+        send.write_all(&[FRAME_STREAM, service.0])
             .await
             .map_err(|e| unreachable(&e))?;
-        let (&status, body) = response
-            .split_first()
-            .ok_or_else(|| TransportError::Protocol("empty response".into()))?;
-        match status {
-            status::OK => Ok(Bytes::copy_from_slice(body)),
-            status::NO_SERVICE => Err(TransportError::NoService(service)),
-            status::DROPPED => Err(TransportError::Dropped),
-            status::OVERLOADED => Err(TransportError::Overloaded),
-            other => Err(TransportError::Protocol(format!("unknown status {other}"))),
+        while let Some(frame) = frames.recv().await {
+            let len = u32::try_from(frame.len())
+                .ok()
+                .filter(|len| *len as usize <= MAX_MESSAGE_BYTES)
+                .ok_or(TransportError::TooLarge)?;
+            send.write_all(&len.to_be_bytes())
+                .await
+                .map_err(|e| unreachable(&e))?;
+            send.write_chunk(frame).await.map_err(|e| unreachable(&e))?;
         }
+        send.finish().map_err(|e| unreachable(&e))?;
+        read_response(recv, service).await
+    }
+}
+
+/// Read a response: `[status, body…]`.
+async fn read_response(
+    mut recv: quinn::RecvStream,
+    service: ServiceId,
+) -> Result<Bytes, TransportError> {
+    let response = recv
+        .read_to_end(MAX_MESSAGE_BYTES + 1)
+        .await
+        .map_err(|e| TransportError::Unreachable(e.to_string()))?;
+    let (&status, body) = response
+        .split_first()
+        .ok_or_else(|| TransportError::Protocol("empty response".into()))?;
+    match status {
+        status::OK => Ok(Bytes::copy_from_slice(body)),
+        status::NO_SERVICE => Err(TransportError::NoService(service)),
+        status::DROPPED => Err(TransportError::Dropped),
+        status::OVERLOADED => Err(TransportError::Overloaded),
+        other => Err(TransportError::Protocol(format!("unknown status {other}"))),
     }
 }
 
@@ -195,6 +232,32 @@ impl Transport for QuicTransport {
     fn serve(&self, service: ServiceId) -> Result<mpsc::Receiver<Incoming>, TransportError> {
         self.inner.router.register(service)
     }
+
+    async fn stream(
+        &self,
+        to: SocketAddr,
+        service: ServiceId,
+        frames: mpsc::Receiver<Bytes>,
+        timeout: Duration,
+    ) -> Result<Bytes, TransportError> {
+        let result = tokio::time::timeout(timeout, self.stream_once(to, service, frames))
+            .await
+            .unwrap_or(Err(TransportError::Timeout));
+        if matches!(result, Err(TransportError::Unreachable(_))) {
+            let mut pool = self.inner.connections.lock().expect("pool lock");
+            if pool.get(&to).is_some_and(|c| c.close_reason().is_some()) {
+                pool.remove(&to);
+            }
+        }
+        result
+    }
+
+    fn serve_streams(
+        &self,
+        service: ServiceId,
+    ) -> Result<mpsc::Receiver<IncomingStream>, TransportError> {
+        self.inner.router.register_streams(service)
+    }
 }
 
 async fn accept_loop(endpoint: quinn::Endpoint, router: ServiceRouter) {
@@ -222,24 +285,74 @@ async fn serve_stream(
     mut recv: quinn::RecvStream,
     router: ServiceRouter,
 ) {
-    let Ok(request) = recv.read_to_end(MAX_MESSAGE_BYTES + 2).await else {
-        return;
-    };
-    let request = Bytes::from(request);
-    if request.len() < 2 || request[0] != FRAME_V1 {
-        let _ = send.reset(1u32.into());
+    let mut head = [0u8; 2];
+    if recv.read_exact(&mut head).await.is_err() {
         return;
     }
-    let service = ServiceId(request[1]);
-    let (status, body) = match router.dispatch(from, service, request.slice(2..)) {
-        Ok(reply) => match reply.await {
-            Ok(body) => (status::OK, body),
-            Err(_) => (status::DROPPED, Bytes::new()),
+    let service = ServiceId(head[1]);
+    let (status, body) = match head[0] {
+        FRAME_V1 => {
+            let Ok(body) = recv.read_to_end(MAX_MESSAGE_BYTES).await else {
+                return;
+            };
+            match router.dispatch(from, service, Bytes::from(body)) {
+                Ok(reply) => match reply.await {
+                    Ok(body) => (status::OK, body),
+                    Err(_) => (status::DROPPED, Bytes::new()),
+                },
+                Err(TransportError::Overloaded) => (status::OVERLOADED, Bytes::new()),
+                Err(_) => (status::NO_SERVICE, Bytes::new()),
+            }
+        }
+        FRAME_STREAM => match serve_frames(from, service, &mut recv, &router).await {
+            Some(answer) => answer,
+            None => return,
         },
-        Err(TransportError::Overloaded) => (status::OVERLOADED, Bytes::new()),
-        Err(_) => (status::NO_SERVICE, Bytes::new()),
+        _ => {
+            let _ = send.reset(1u32.into());
+            return;
+        }
     };
     if send.write_all(&[status]).await.is_ok() && send.write_all(&body).await.is_ok() {
         let _ = send.finish();
     }
+}
+
+/// Feed a stream's frames to its handler and wait for its response. `None` if the stream
+/// broke off.
+async fn serve_frames(
+    from: SocketAddr,
+    service: ServiceId,
+    recv: &mut quinn::RecvStream,
+    router: &ServiceRouter,
+) -> Option<(u8, Bytes)> {
+    let sink = match router.dispatch_stream(from, service) {
+        Ok(sink) => sink,
+        Err(TransportError::Overloaded) => return Some((status::OVERLOADED, Bytes::new())),
+        Err(_) => return Some((status::NO_SERVICE, Bytes::new())),
+    };
+    loop {
+        let mut len = [0u8; 4];
+        match recv.read_exact(&mut len).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => break,
+            Err(_) => return None,
+        }
+        let len = u32::from_be_bytes(len) as usize;
+        if len > MAX_MESSAGE_BYTES {
+            return None;
+        }
+        let mut frame = vec![0; len];
+        recv.read_exact(&mut frame).await.ok()?;
+        if !sink.send(Bytes::from(frame)).await {
+            // The handler stopped reading: tell the sender to stop sending.
+            let _ = recv.stop(0u32.into());
+            break;
+        }
+    }
+    sink.finish().await;
+    Some(match sink.reply.await {
+        Ok(body) => (status::OK, body),
+        Err(_) => (status::DROPPED, Bytes::new()),
+    })
 }

@@ -43,6 +43,8 @@ pub struct ClusterBuilder {
     cache_memory: Option<u64>,
     #[cfg(feature = "cache")]
     cache_partitions: u32,
+    #[cfg(feature = "kv")]
+    store_memory: Option<u64>,
 }
 
 impl fmt::Debug for ClusterBuilder {
@@ -109,6 +111,8 @@ impl ClusterBuilder {
             cache_memory: None,
             #[cfg(feature = "cache")]
             cache_partitions: 256,
+            #[cfg(feature = "kv")]
+            store_memory: None,
         }
     }
 
@@ -124,6 +128,16 @@ impl ClusterBuilder {
     #[cfg(feature = "cache")]
     pub fn cache_memory(mut self, bytes: u64) -> Self {
         self.cache_memory = Some(bytes);
+        self
+    }
+
+    /// Memory this node gives the store, in bytes, shared by every namespace replica it
+    /// holds: the most their reservations may add up to. Each replica reserves its
+    /// namespace's `max_bytes + max_log_bytes`, and the node keeps headroom for one
+    /// snapshot of the largest. Required with [`Extension::Kv`].
+    #[cfg(feature = "kv")]
+    pub fn store_memory(mut self, bytes: u64) -> Self {
+        self.store_memory = Some(bytes);
         self
     }
 
@@ -264,11 +278,26 @@ impl ClusterBuilder {
             ));
         }
         let profile = self.profile;
-        if profile.contains(Extension::Kv) || profile.contains(Extension::Volumes) {
+        if profile.contains(Extension::Volumes) {
             return Err(Error::Config(
-                "the kv and volumes extensions aren't available yet".into(),
+                "the volumes extension isn't available yet".into(),
             ));
         }
+        #[cfg(not(feature = "kv"))]
+        if profile.contains(Extension::Kv) {
+            return Err(Error::Config(
+                "Extension::Kv needs quorumfs's `kv` feature".into(),
+            ));
+        }
+        #[cfg(feature = "kv")]
+        let store_settings = if profile.contains(Extension::Kv) {
+            let budget = self
+                .store_memory
+                .ok_or_else(|| missing("store_memory, with Extension::Kv,"))?;
+            Some(quorumfs_store::StoreNodeSettings::new(budget))
+        } else {
+            None
+        };
         #[cfg(not(feature = "cache"))]
         if profile.contains(Extension::Cache) {
             return Err(Error::Config(
@@ -325,6 +354,12 @@ impl ClusterBuilder {
 
                 #[allow(unused_mut)]
                 let mut extensions: Vec<Box<dyn ControlExtension>> = Vec::new();
+                #[cfg(feature = "kv")]
+                if store_settings.is_some() {
+                    extensions.push(Box::new(quorumfs_store::StoreState::new([
+                        quorumfs_store::NamespaceKind::Kv,
+                    ])));
+                }
                 #[cfg(feature = "cache")]
                 if cache_settings.is_some() {
                     extensions.push(Box::new(quorumfs_cache::CacheState::new()));
@@ -343,6 +378,33 @@ impl ClusterBuilder {
                 .await
                 .inspect_err(|_| raft_server.abort())?;
                 let control = Arc::new(control);
+                #[cfg(feature = "kv")]
+                let store = match store_settings {
+                    Some(settings) => {
+                        let node = quorumfs_store::StoreNode::start(
+                            control.clone(),
+                            membership.clone(),
+                            transport.clone(),
+                            router.clone(),
+                            clock.clone(),
+                            settings,
+                        );
+                        match node {
+                            Ok(node) => {
+                                // Ready to hold replicas once the control group knows its
+                                // memory.
+                                node.registered().await;
+                                Some(node)
+                            }
+                            Err(e) => {
+                                control.abort();
+                                raft_server.abort();
+                                return Err(crate::Error::from(e));
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 #[cfg(feature = "cache")]
                 let cache = match cache_settings {
                     Some(settings) => {
@@ -374,6 +436,8 @@ impl ClusterBuilder {
                 Ok::<_, Error>(Inner {
                     #[cfg(feature = "cache")]
                     cache,
+                    #[cfg(feature = "kv")]
+                    store,
                     control,
                     raft_server,
                     membership,
@@ -466,6 +530,8 @@ struct Inner {
     // Stops before the control group it uses.
     #[cfg(feature = "cache")]
     cache: Option<quorumfs_cache::CacheNode<QuicTransport>>,
+    #[cfg(feature = "kv")]
+    store: Option<quorumfs_store::StoreNode<QuicTransport>>,
     control: Arc<Control<QuicTransport>>,
     raft_server: AbortHandle,
     membership: Arc<Membership>,
@@ -479,11 +545,22 @@ impl Inner {
     }
 }
 
+#[cfg(feature = "kv")]
+impl Inner {
+    fn store_node(&self) -> &quorumfs_store::StoreNode<QuicTransport> {
+        self.store.as_ref().expect("checked by Cluster::store_node")
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
         #[cfg(feature = "cache")]
         if let Some(cache) = &self.cache {
             cache.abort();
+        }
+        #[cfg(feature = "kv")]
+        if let Some(store) = &self.store {
+            store.abort();
         }
         self.control.abort();
         self.raft_server.abort();
@@ -621,8 +698,70 @@ impl Cluster {
         }
     }
 
+    /// Open KV namespace `name`, creating it with `config` if it doesn't exist yet. Every
+    /// node that calls this must pass the same settings: a namespace that exists with other
+    /// ones, or as a volume, fails it with [`Error::ConfigMismatch`].
+    ///
+    /// Creating places `replicas` replicas on distinct nodes, across zones when the nodes'
+    /// tags allow, and fails with [`Error::NotEnoughReplicas`] if fewer nodes have room in
+    /// their `store_memory`. Needs [`Extension::Kv`], else [`Error::NotEnabled`].
+    #[cfg(feature = "kv")]
+    pub async fn kv(&self, name: &str, config: crate::KvConfig) -> Result<crate::Kv, Error> {
+        let node = self.store_node()?;
+        let owned = name.to_owned();
+        let ns = self
+            .on_runtime(async move {
+                node.store_node()
+                    .create(&owned, quorumfs_store::NamespaceKind::Kv, config.spec)
+                    .await
+            })
+            .await??;
+        Ok(crate::Kv::new(
+            quorumfs_kv::Kv::new(ns)?,
+            self.inner.host.clone(),
+        ))
+    }
+
+    /// Open KV namespace `name`, which must exist, else [`Error::NotFound`].
+    #[cfg(feature = "kv")]
+    pub async fn open_kv(&self, name: &str) -> Result<crate::Kv, Error> {
+        let node = self.store_node()?;
+        let owned = name.to_owned();
+        let ns = self
+            .on_runtime(async move {
+                node.store_node()
+                    .open(&owned, quorumfs_store::NamespaceKind::Kv)
+                    .await
+            })
+            .await??;
+        Ok(crate::Kv::new(
+            quorumfs_kv::Kv::new(ns)?,
+            self.inner.host.clone(),
+        ))
+    }
+
+    /// Delete namespace `name` and everything in it, on every node: its memory is released
+    /// at once, and its replicas stop as their nodes learn of it, within moments. Handles
+    /// on it fail with [`Error::NotFound`] once they have.
+    #[cfg(feature = "kv")]
+    pub async fn delete_namespace(&self, name: &str) -> Result<(), Error> {
+        let node = self.store_node()?;
+        let owned = name.to_owned();
+        Ok(self
+            .on_runtime(async move { node.store_node().delete(&owned).await })
+            .await??)
+    }
+
+    #[cfg(feature = "kv")]
+    fn store_node(&self) -> Result<Arc<Inner>, Error> {
+        match self.inner.inner.store {
+            Some(_) => Ok(self.inner.inner.clone()),
+            None => Err(Error::NotEnabled),
+        }
+    }
+
     /// Run `f` on the node's runtime; dropping the returned future cancels it.
-    #[cfg(feature = "cache")]
+    #[cfg(any(feature = "cache", feature = "kv"))]
     async fn on_runtime<R: Send + 'static>(
         &self,
         f: impl Future<Output = R> + Send + 'static,
@@ -671,6 +810,12 @@ impl Cluster {
                 #[cfg(feature = "cache")]
                 if let Some(cache) = &inner.cache {
                     cache.abort();
+                }
+                // Namespace hand-off before leaving comes with replica repair (M7): until
+                // then, a leaving node's namespaces run one replica short.
+                #[cfg(feature = "kv")]
+                if let Some(store) = &inner.store {
+                    store.abort();
                 }
                 Ok::<_, Error>(())
             })

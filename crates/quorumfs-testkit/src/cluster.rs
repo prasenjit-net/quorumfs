@@ -6,9 +6,11 @@ use std::time::Duration;
 use quorumfs_cache::{CacheNode, CacheNodeSettings, CacheState};
 use quorumfs_control::{Control, ControlExtension, ControlSettings};
 use quorumfs_membership::{
-    Discovery, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile, ProtoRange,
+    Discovery, Extension, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile,
+    ProtoRange,
 };
 use quorumfs_raft::GroupRouter;
+use quorumfs_store::{NamespaceKind, StoreNode, StoreNodeSettings, StoreState};
 use quorumfs_transport::Handshake;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::AbortHandle;
@@ -43,6 +45,9 @@ pub struct ClusterOptions {
     /// Run the cache on every node with these settings; needs `control` and a profile
     /// with the cache.
     pub cache: Option<CacheNodeSettings>,
+    /// Run the store on every node with these settings; needs `control` and a profile
+    /// with `kv` or `volumes`.
+    pub store: Option<StoreNodeSettings>,
 }
 
 impl Default for ClusterOptions {
@@ -56,6 +61,7 @@ impl Default for ClusterOptions {
             control: None,
             bootstrap: 0,
             cache: None,
+            store: None,
         }
     }
 }
@@ -74,6 +80,7 @@ pub struct SimNode {
     collector: Option<AbortHandle>,
     control: Option<Arc<Control<SimTransport>>>,
     cache: Option<Arc<CacheNode<SimTransport>>>,
+    store: Option<Arc<StoreNode<SimTransport>>>,
     raft_server: Option<AbortHandle>,
     starts: u64,
 }
@@ -115,6 +122,7 @@ impl SimCluster {
                     collector: None,
                     control: None,
                     cache: None,
+                    store: None,
                     raft_server: None,
                     starts: 0,
                 }
@@ -192,11 +200,21 @@ impl SimCluster {
                 ..template.clone()
             };
             let clock: Arc<dyn quorumfs_transport::Clock> = node.clock.clone();
-            let extensions: Vec<Box<dyn ControlExtension>> = if self.options.cache.is_some() {
-                vec![Box::new(CacheState::new())]
-            } else {
-                Vec::new()
-            };
+            let mut extensions: Vec<Box<dyn ControlExtension>> = Vec::new();
+            if self.options.store.is_some() {
+                let profile = self.options.profile;
+                let kinds = [
+                    (Extension::Kv, NamespaceKind::Kv),
+                    (Extension::Volumes, NamespaceKind::Volume),
+                ]
+                .into_iter()
+                .filter(|(ext, _)| profile.contains(*ext))
+                .map(|(_, kind)| kind);
+                extensions.push(Box::new(StoreState::new(kinds)));
+            }
+            if self.options.cache.is_some() {
+                extensions.push(Box::new(CacheState::new()));
+            }
             let control = Control::start(
                 membership.clone(),
                 transport.clone(),
@@ -209,6 +227,18 @@ impl SimCluster {
             .expect("control starts");
             let control = Arc::new(control);
             node.control = Some(control.clone());
+            if let Some(store) = &self.options.store {
+                let service = StoreNode::start(
+                    control.clone(),
+                    membership.clone(),
+                    transport.clone(),
+                    router.clone(),
+                    clock.clone(),
+                    store.clone(),
+                )
+                .expect("store starts");
+                node.store = Some(Arc::new(service));
+            }
             if let Some(cache) = &self.options.cache {
                 let service =
                     CacheNode::start(control, membership, transport, clock, cache.clone())
@@ -252,6 +282,11 @@ impl SimCluster {
     /// Host `i`'s cache service. Panics if it was killed or runs no cache.
     pub fn cache(&self, i: usize) -> &Arc<CacheNode<SimTransport>> {
         self.nodes[i].cache.as_ref().expect("node runs the cache")
+    }
+
+    /// Host `i`'s store service. Panics if it was killed or runs no store.
+    pub fn store(&self, i: usize) -> &Arc<StoreNode<SimTransport>> {
+        self.nodes[i].store.as_ref().expect("node runs the store")
     }
 
     /// Whether host `i`'s process is paused.
@@ -301,6 +336,9 @@ impl SimCluster {
         let node = &mut self.nodes[i];
         if let Some(c) = node.cache.take() {
             c.abort();
+        }
+        if let Some(s) = node.store.take() {
+            s.abort();
         }
         if let Some(c) = node.control.take() {
             c.abort();

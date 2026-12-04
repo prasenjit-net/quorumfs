@@ -4,28 +4,60 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use std::sync::Arc;
+
+use bytes::Bytes;
 use quorumfs_raft::{
-    ApplyError, Group, GroupError, GroupId, GroupRouter, GroupSettings, RaftNodeId, StateMachine,
+    ApplyError, Group, GroupError, GroupId, GroupRouter, GroupSettings, RaftNodeId,
+    SnapshotBuilder, SnapshotData, StateMachine,
 };
 use quorumfs_testkit::{SimNetwork, SimTransport};
 use quorumfs_transport::Transport;
 
 /// Appends every command it applies; replies with the journal length.
 #[derive(Default)]
-struct Journal(Vec<Vec<u8>>);
+struct Journal(Arc<Vec<Vec<u8>>>);
+
+/// A journal snapshot: one record per command, so snapshots stream as many frames.
+#[derive(Clone, Default)]
+struct Entries(Arc<Vec<Vec<u8>>>);
+
+impl SnapshotData for Entries {
+    type Builder = EntriesBuilder;
+
+    fn records(&self) -> impl Iterator<Item = Bytes> + Send + '_ {
+        self.0.iter().map(|e| Bytes::copy_from_slice(e))
+    }
+}
+
+#[derive(Default)]
+struct EntriesBuilder(Vec<Vec<u8>>);
+
+impl SnapshotBuilder<Entries> for EntriesBuilder {
+    fn push(&mut self, record: &[u8]) -> Result<(), ApplyError> {
+        self.0.push(record.to_vec());
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Entries, ApplyError> {
+        Ok(Entries(Arc::new(self.0)))
+    }
+}
 
 impl StateMachine for Journal {
+    type Snapshot = Entries;
+
     fn apply(&mut self, _index: u64, command: &[u8]) -> Result<Vec<u8>, ApplyError> {
-        self.0.push(command.to_vec());
+        Arc::make_mut(&mut self.0).push(command.to_vec());
         Ok((self.0.len() as u64).to_le_bytes().to_vec())
     }
 
-    fn snapshot(&self) -> Vec<u8> {
-        postcard::to_stdvec(&self.0).expect("encodes")
+    fn snapshot(&self) -> Entries {
+        Entries(self.0.clone())
     }
 
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), ApplyError> {
-        self.0 = postcard::from_bytes(snapshot).map_err(|e| ApplyError(e.to_string()))?;
+    fn restore(&mut self, snapshot: &Entries) -> Result<(), ApplyError> {
+        self.0 = snapshot.0.clone();
         Ok(())
     }
 }
@@ -90,7 +122,7 @@ async fn write(nodes: &[Node], command: &[u8]) -> u64 {
 }
 
 fn journal(node: &Node) -> Vec<Vec<u8>> {
-    node.group.read(|j| j.0.clone())
+    node.group.read(|j| j.0.as_ref().clone())
 }
 
 #[tokio::test(start_paused = true)]

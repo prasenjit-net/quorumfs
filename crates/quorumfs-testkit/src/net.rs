@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quorumfs_transport::{
-    DatagramSocket, Handshake, Incoming, ServiceId, ServiceRouter, Transport, TransportError,
+    DatagramSocket, Handshake, Incoming, IncomingStream, ServiceId, ServiceRouter, Transport,
+    TransportError,
 };
 use tokio::sync::mpsc;
 
@@ -454,6 +455,56 @@ impl SimTransport {
         net.leg(to.ip(), from.ip()).await;
         result
     }
+
+    /// A stream: its opening crosses the network like a request, then frames flow in order
+    /// with nothing lost or duplicated, as on a QUIC stream, but stall for good if the hosts
+    /// are cut off from each other meanwhile.
+    async fn stream_exchange(
+        &self,
+        to: SocketAddr,
+        service: ServiceId,
+        mut frames: mpsc::Receiver<Bytes>,
+    ) -> Result<Bytes, TransportError> {
+        let net = &self.inner.net;
+        let from = self.inner.addr;
+        if net.state().muted.contains(&service) {
+            net.state().dropped += 1;
+            return pending().await;
+        }
+        net.leg(from.ip(), to.ip()).await;
+        let Some((router, handshake)) = net.endpoint(to) else {
+            return pending().await;
+        };
+        if !self.inner.accepts(&handshake) {
+            net.leg(to.ip(), from.ip()).await;
+            return Err(TransportError::Refused(
+                "no common cluster, profile and protocol version".into(),
+            ));
+        }
+        let sink = match router.dispatch_stream(from, service) {
+            Ok(sink) => sink,
+            Err(e) => {
+                net.leg(to.ip(), from.ip()).await;
+                return Err(e);
+            }
+        };
+        *net.state().handled.entry((from.ip(), to.ip())).or_default() += 1;
+        while let Some(frame) = frames.recv().await {
+            if frame.len() > quorumfs_transport::MAX_MESSAGE_BYTES {
+                return Err(TransportError::TooLarge);
+            }
+            if !net.arrives(from.ip(), to.ip()) {
+                return pending().await;
+            }
+            if !sink.send(frame).await {
+                break;
+            }
+        }
+        sink.finish().await;
+        let result = sink.reply.await.map_err(|_| TransportError::Dropped);
+        net.leg(to.ip(), from.ip()).await;
+        result
+    }
 }
 
 impl Transport for SimTransport {
@@ -478,6 +529,25 @@ impl Transport for SimTransport {
 
     fn serve(&self, service: ServiceId) -> Result<mpsc::Receiver<Incoming>, TransportError> {
         self.inner.router.register(service)
+    }
+
+    async fn stream(
+        &self,
+        to: SocketAddr,
+        service: ServiceId,
+        frames: mpsc::Receiver<Bytes>,
+        timeout: Duration,
+    ) -> Result<Bytes, TransportError> {
+        tokio::time::timeout(timeout, self.stream_exchange(to, service, frames))
+            .await
+            .unwrap_or(Err(TransportError::Timeout))
+    }
+
+    fn serve_streams(
+        &self,
+        service: ServiceId,
+    ) -> Result<mpsc::Receiver<IncomingStream>, TransportError> {
+        self.inner.router.register_streams(service)
     }
 }
 
@@ -660,5 +730,60 @@ mod tests {
         assert!(matches!(err, TransportError::Refused(_)), "{err}");
         assert_eq!(net.requests_between(addr(1, 1).ip(), addr(2, 1).ip()), 1);
         assert_eq!(net.requests_between(addr(1, 1).ip(), addr(3, 1).ip()), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_deliver_in_order_and_stall_when_cut_off() {
+        let net = SimNetwork::new(9);
+        let a = net.bind_transport(addr(1, 1));
+        let b = net.bind_transport(addr(2, 1));
+        let mut streams = b.serve_streams(ServiceId(1)).unwrap();
+        tokio::spawn(async move {
+            while let Some(mut stream) = streams.recv().await {
+                let mut seen = Vec::new();
+                while let Ok(Some(frame)) = stream.next().await {
+                    seen.extend_from_slice(&frame);
+                }
+                stream.respond(Bytes::from(seen));
+            }
+        });
+        let send = |frames: Vec<&'static [u8]>| {
+            let (tx, rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                for f in frames {
+                    if tx.send(Bytes::from_static(f)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            rx
+        };
+        let t = Duration::from_secs(1);
+        let reply = a
+            .stream(
+                b.local_addr(),
+                ServiceId(1),
+                send(vec![b"ab", b"c", b"de"]),
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, Bytes::from_static(b"abcde"));
+
+        // A stream whose frames can't arrive times out.
+        let (tx, rx) = mpsc::channel(1);
+        let pending = tokio::spawn({
+            let a = a.clone();
+            let to = b.local_addr();
+            async move { a.stream(to, ServiceId(1), rx, t).await }
+        });
+        tx.send(Bytes::from_static(b"x")).await.unwrap();
+        net.partition(&[addr(1, 1).ip()], &[addr(2, 1).ip()]);
+        let _ = tx.send(Bytes::from_static(b"y")).await;
+        drop(tx);
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(TransportError::Timeout)
+        ));
     }
 }

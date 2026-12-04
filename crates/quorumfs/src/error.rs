@@ -45,25 +45,28 @@ pub enum Error {
     /// happened.
     #[error("timed out")]
     Timeout,
-    /// Fewer nodes can hold a copy than the cache's `replicas`.
-    #[cfg(feature = "cache")]
-    #[error("fewer nodes than the cache's replicas")]
+    /// Fewer nodes can hold a copy than the cache's or namespace's `replicas`: too few
+    /// nodes, or too few with room in their `cache_memory` or `store_memory`.
+    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[error("fewer nodes can take a copy than the replicas asked for")]
     NotEnoughReplicas,
     /// The nodes' cache memory can't hold the cache's `max_bytes` times its `replicas`.
     #[cfg(feature = "cache")]
     #[error("not enough cache memory on the nodes")]
     NotEnoughCapacity,
-    /// The key plus value is larger than the cache's `max_entry_bytes`.
-    #[cfg(feature = "cache")]
-    #[error("entry larger than the cache's max_entry_bytes")]
+    /// The key plus value is larger than the cache's `max_entry_bytes`, or a write's data
+    /// is larger than the namespace's `max_write_bytes`.
+    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[error("larger than the cache's max_entry_bytes or the namespace's max_write_bytes")]
     TooLarge,
-    /// No cache by that name.
-    #[cfg(feature = "cache")]
-    #[error("no such cache")]
+    /// No cache or namespace by that name.
+    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[error("no such cache or namespace")]
     NotFound,
-    /// The cache exists with other settings.
-    #[cfg(feature = "cache")]
-    #[error("the cache exists with other settings")]
+    /// The cache or namespace exists with other settings, or the namespace as another
+    /// kind.
+    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[error("it exists with other settings")]
     ConfigMismatch,
     /// `put_if` found another version.
     #[cfg(feature = "cache")]
@@ -73,9 +76,17 @@ pub enum Error {
         current: Option<crate::CacheVersion>,
     },
     /// The key is empty or longer than 1024 bytes.
-    #[cfg(feature = "cache")]
+    #[cfg(any(feature = "cache", feature = "kv"))]
     #[error("invalid key")]
     InvalidKey,
+    /// The write would take the namespace past its `max_bytes`.
+    #[cfg(feature = "kv")]
+    #[error("the namespace's max_bytes would be exceeded")]
+    QuotaExceeded,
+    /// A newer lease holder has written to the namespace with a higher fencing token.
+    #[cfg(feature = "kv")]
+    #[error("fenced by a newer lease holder")]
+    Fenced,
     /// A socket or runtime error.
     #[error(transparent)]
     Io(#[from] std::io::Error),

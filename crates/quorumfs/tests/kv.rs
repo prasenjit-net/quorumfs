@@ -1,0 +1,132 @@
+//! Real-network tests of the KV API: three nodes on localhost over UDP and QUIC.
+#![cfg(feature = "kv")]
+
+use std::time::Duration;
+
+use quorumfs::{Cluster, ClusterBuilder, Discovery, Error, Extension, KvConfig, ReadMode, Version};
+use quorumfs_testkit::TestCa;
+
+const KEY: &[u8] = b"test-gossip-key-of-32-bytes.....";
+
+fn builder(ca: &TestCa, zone: &str) -> ClusterBuilder {
+    Cluster::builder()
+        .cluster_id("facade-kv-test")
+        .gossip_key(KEY)
+        .tls(ca.node_tls())
+        .gossip_bind("127.0.0.1:0")
+        .data_bind("127.0.0.1:0")
+        .tag("zone", zone)
+        .with(Extension::Kv)
+        .store_memory(256 << 20)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_nodes_share_a_replicated_namespace() {
+    let ca = TestCa::new();
+    let a = builder(&ca, "a").bootstrap().await.unwrap();
+    let seeds = Discovery::Static(vec![a.local_node().addr]);
+    let b = builder(&ca, "b")
+        .discovery(seeds.clone())
+        .join()
+        .await
+        .unwrap();
+    let c = builder(&ca, "c").discovery(seeds).join().await.unwrap();
+
+    let config = KvConfig::new(4 << 20);
+    let on_a = tokio::time::timeout(Duration::from_secs(30), a.kv("config", config.clone()))
+        .await
+        .expect("created in time")
+        .unwrap();
+    let on_b = b.kv("config", config.clone()).await.unwrap();
+    let on_c = c.open_kv("config").await.unwrap();
+    assert_eq!(on_c.name(), "config");
+    let other = b.kv("config", config.clone().replicas(1)).await;
+    assert!(matches!(other, Err(Error::ConfigMismatch)), "{other:?}");
+
+    // Writes from any node; linearizable reads from the others.
+    let v1 = on_a.put("feature/dark-mode", "on").await.unwrap();
+    let got = on_b
+        .get("feature/dark-mode")
+        .await
+        .unwrap()
+        .expect("present");
+    assert_eq!((&got.value[..], got.version), (&b"on"[..], v1));
+    let v2 = on_c.put("feature/beta", "off").await.unwrap();
+    assert!(v2 > v1);
+    on_b.append("log", "a;").await.unwrap();
+    on_c.append("log", "b;").await.unwrap();
+    assert_eq!(on_a.get("log").await.unwrap().unwrap().value, "a;b;");
+    let local = on_c
+        .get_with("feature/beta", ReadMode::Local)
+        .await
+        .unwrap();
+    assert!(local.is_none() || local.unwrap().version == v2);
+
+    let page = on_a.scan("feature/", None, 1).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    let next = on_a
+        .scan("feature/", page.cursor.as_deref(), 10)
+        .await
+        .unwrap();
+    let keys: Vec<_> = page
+        .entries
+        .iter()
+        .chain(&next.entries)
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(keys, ["feature/beta", "feature/dark-mode"]);
+    assert!(next.cursor.is_none());
+
+    assert!(on_b.delete("feature/beta").await.unwrap() > Version::ABSENT);
+    assert_eq!(on_a.delete("feature/beta").await.unwrap(), Version::ABSENT);
+    assert!(matches!(on_a.put("", "x").await, Err(Error::InvalidKey)));
+    let big = vec![0u8; 2 << 20];
+    assert!(matches!(on_a.put("big", big).await, Err(Error::TooLarge)));
+
+    // Three nodes can't hold five replicas, nor 256 MiB nodes a 1 GiB namespace.
+    let five = a.kv("five", KvConfig::new(1 << 20).replicas(5)).await;
+    assert!(matches!(five, Err(Error::NotEnoughReplicas)), "{five:?}");
+    let huge = a.kv("huge", KvConfig::new(1 << 30)).await;
+    assert!(matches!(huge, Err(Error::NotEnoughReplicas)), "{huge:?}");
+
+    a.delete_namespace("config").await.unwrap();
+    assert!(matches!(c.open_kv("config").await, Err(Error::NotFound)));
+    // Handles fail once the replicas have stopped.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match on_b.get("log").await {
+            Err(Error::NotFound) => break,
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "still served after delete: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_calls_need_the_extension() {
+    let ca = TestCa::new();
+    let plain = Cluster::builder()
+        .cluster_id("facade-kv-plain")
+        .gossip_key(KEY)
+        .tls(ca.node_tls())
+        .gossip_bind("127.0.0.1:0")
+        .data_bind("127.0.0.1:0")
+        .bootstrap()
+        .await
+        .unwrap();
+    let kv = plain.kv("x", KvConfig::new(1 << 20)).await;
+    assert!(matches!(kv, Err(Error::NotEnabled)), "{kv:?}");
+    let missing = Cluster::builder()
+        .cluster_id("facade-kv-missing")
+        .gossip_key(KEY)
+        .tls(ca.node_tls())
+        .gossip_bind("127.0.0.1:0")
+        .data_bind("127.0.0.1:0")
+        .with(Extension::Kv)
+        .bootstrap()
+        .await;
+    assert!(matches!(missing, Err(Error::Config(_))), "{missing:?}");
+}

@@ -3,7 +3,8 @@
 //! - One Raft type config, [`GroupConfig`], for every group: commands and replies are opaque
 //!   bytes that each group's [`StateMachine`] encodes and decodes itself.
 //! - [`MemLogStore`]: the in-memory log.
-//! - [`GroupStore`]: adapts a [`StateMachine`] to openraft, with snapshots as bytes.
+//! - [`GroupStore`]: adapts a [`StateMachine`] to openraft. Snapshots are the state
+//!   machine's own cheap handles ([`SnapshotData`]), streamed to peers as records.
 //! - The network: Raft RPCs over the node's [`Transport`](quorumfs_transport::Transport),
 //!   tagged with a [`GroupId`], and the [`GroupRouter`] that dispatches them on arrival.
 //! - [`Group`]: one running Raft group, with the calls the rest of quorumfs needs.
@@ -24,7 +25,9 @@ use serde::{Deserialize, Serialize};
 pub use group::{Group, GroupError, GroupSettings, GroupStatus};
 pub use log_store::MemLogStore;
 pub use network::{GroupRouter, RAFT_SERVICE, RaftNetwork};
-pub use state_machine::{ApplyError, GroupStore, StateMachine};
+pub use state_machine::{
+    ApplyError, Encoded, EncodedBuilder, GroupStore, SnapshotBuilder, SnapshotData, StateMachine,
+};
 
 /// A Raft node ID: one process's log in one group, never reused. Allocated by the control
 /// group as `(cluster_epoch << 48) | index`.
@@ -73,4 +76,4 @@ pub(crate) type Vote = openraft::alias::VoteOf<GroupConfig>;
 pub(crate) type Entry = <GroupConfig as openraft::RaftTypeConfig>::Entry;
 pub(crate) type StoredMembership = openraft::alias::StoredMembershipOf<GroupConfig>;
 pub(crate) type SnapshotMeta = openraft::alias::SnapshotMetaOf<GroupConfig>;
-pub(crate) type Snapshot = openraft::alias::SnapshotOf<GroupConfig, bytes::Bytes>;
+pub(crate) type Snapshot<D> = openraft::alias::SnapshotOf<GroupConfig, D>;

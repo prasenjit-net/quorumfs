@@ -253,3 +253,45 @@ async fn peers_with_incompatible_handshakes_are_refused() {
         assert!(matches!(err, TransportError::Refused(_)), "{err}");
     }
 }
+
+#[tokio::test]
+async fn streams_carry_ordered_frames_with_backpressure() {
+    let ca = Ca::new();
+    let a = node(&ca.node_tls("quorumfs")).await;
+    let b = node(&ca.node_tls("quorumfs")).await;
+    // The handler sums frame sizes and checks their order.
+    let mut streams = b.serve_streams(ECHO).unwrap();
+    tokio::spawn(async move {
+        while let Some(mut stream) = streams.recv().await {
+            let mut total = 0usize;
+            let mut next = 0u8;
+            while let Some(frame) = stream.next().await.unwrap() {
+                assert!(frame.iter().all(|b| *b == next), "frames out of order");
+                next = next.wrapping_add(1);
+                total += frame.len();
+            }
+            stream.respond(Bytes::from(total.to_string()));
+        }
+    });
+    // 40 frames of 1 MiB: more than the stream window holds at once.
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        for i in 0..40u8 {
+            tx.send(Bytes::from(vec![i; 1 << 20])).await.unwrap();
+        }
+    });
+    let reply = a.stream(b.local_addr(), ECHO, rx, TIMEOUT).await.unwrap();
+    assert_eq!(reply, Bytes::from((40usize << 20).to_string()));
+
+    // An empty stream, and a stream to a service with no stream handler.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(tx);
+    let reply = a.stream(b.local_addr(), ECHO, rx, TIMEOUT).await.unwrap();
+    assert_eq!(reply, Bytes::from_static(b"0"));
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(tx);
+    assert!(matches!(
+        a.stream(b.local_addr(), ServiceId(9), rx, TIMEOUT).await,
+        Err(TransportError::NoService(ServiceId(9)))
+    ));
+}
