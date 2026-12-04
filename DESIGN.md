@@ -902,14 +902,14 @@ quorumfs/
 | `bytes` | core | Shared buffers |
 | `hickory-resolver` | core | DNS discovery |
 | `tracing`, `metrics` | core | Observability |
-
-The workspace uses edition 2024 and an MSRV of Rust 1.88, the minimum both foca 2.0 and openraft 0.10 require. CI checks the MSRV.
 | `thiserror` | core | Error types |
 | `im` | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
 | `xxhash-rust` | `cache` | Key-to-partition hash |
 | `kube` | `k8s` feature | Kubernetes discovery |
 | `mdns-sd` | `mdns` feature | LAN discovery |
 | `proptest`, `turmoil` | dev | Property tests, simulated network |
+
+The workspace uses edition 2024 and an MSRV of Rust 1.88, the minimum both foca 2.0 and openraft 0.10 require. CI checks the MSRV.
 
 ## Milestones
 
