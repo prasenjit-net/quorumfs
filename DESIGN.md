@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 15 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 16 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -272,7 +272,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 **Operator calls** (not part of normal app flow):
 
 - Always: `cluster.force_recover_control(assert_dead)`.
-- With the store: `cluster.force_recover(name)`, `cluster.restore_namespace(name, sink, snapshot_id)`, `cluster.delete_namespace(name)`. These work on KV namespaces and volumes alike.
+- With the store: `cluster.force_recover(name)`, `cluster.restore_namespace(name)`, `cluster.restore_all()`, `cluster.delete_namespace(name)`. These work on KV namespaces and volumes alike. The sink is the node's, set with `ClusterBuilder::snapshot_sink`.
 - With the cache: `cluster.delete_cache(name)`.
 
 **Behavior and errors:**
@@ -428,6 +428,14 @@ Extension entries carry their own preconditions, such as an expected record vers
 Nodes without `.bootstrap()` never initialize a group; they wait for the control group to assign them an ID, and `join()` returns once it has. An ID request is an RPC to the control leader, which writes `AllocateId`. A process asking again gets the same ID. A newer incarnation at the same address gets a new ID, and the older process's entry is dropped. Deriving the bootstrapper automatically was rejected: two nodes partitioned at startup could both pick themselves.
 
 **Recovering the control group.** If the control group loses its majority, an operator calls `cluster.force_recover_control(assert_dead)` on a surviving control voter, naming the lost voters' `ProcessId`s. The call fails if any of them is visible in gossip. Otherwise, it starts a new one-voter control group from the survivor's state with `cluster_epoch + 1` and grows it back to 3. IDs, tokens and partition epochs carry the cluster epoch in their top bits, so nothing allocated after recovery can collide with, or sort below, anything allocated before. The new leader waits a full node-lease and lease TTL before treating any lease as expired. Entries committed only on the lost majority, such as a lease grant, may be gone, and the result says so. Each extension then reconciles its state with what nodes actually hold: namespace records (see [Namespace coordination](#namespace-coordination)) and the cache partition table (see [Failover and rebalancing](#failover-and-rebalancing)).
+
+As built (M10):
+
+- The survivor applies every entry in its log, committed or not, as namespace recovery does, then seeds a new group at that index under Raft id `(cluster_epoch + 1) << 48`. Recovery is refused unless the cluster speaks protocol 2, and unless the voters not named in `assert_dead`, with the survivor, are fewer than a majority. The lost processes are evicted, and the recovery is recorded in the core state.
+- Other nodes see a control member of a newer epoch in gossip, ask its leader for an id (an id from an older epoch is replaced, not returned), and start a new replica under it. Until then they keep their old ids, so their node leases renew as before. Voter repair only promotes ids of the current epoch.
+- The survivor grants no lease for one node-lease TTL: a lease never outlives its holder's node lease, so by then every holder the lost leader knew of has seen its lease end.
+- Store: the table's generation jumps to `cluster_epoch << 48`, so nodes adopt it at once. A node whose previous view held a record the new table lacks, or holds at a lower version, reports it (`Adopt`); the leader takes it unless the namespace was deleted (deletes leave a tombstone from protocol 2 on) or its record changed since the recovery. Replicas of a reported record keep running until the leader answers. Limitation: a record changed on both sides of the recovery keeps the survivor's version, and its group's voters may then disagree with the record until an operator recovers the namespace.
+- Cache: the lost voters may have moved partitions the survivor doesn't know of, so every assigned partition starts a new lineage under the new epoch, empty, with its primary as the only in-sync copy; failover then replaces lost primaries. Cached data is dropped rather than risk serving a stale copy.
 
 > **Operator responsibility:** only call this when the named voters are known to be gone, for example because their processes were terminated. If they are merely partitioned, two control groups will exist.
 
@@ -656,7 +664,7 @@ Every write is Raft-committed, so a namespace accepts writes only while a majori
 | `default_read` | `ReadMode` | `Linearizable` | Read mode when the caller does not pass one. |
 | `spread_by` | `Option<String>` | `Some("zone")` | Node tag replicas are spread across when possible. |
 | `replace_after` | `Duration` | 30 s | How long a replica's node may go without a node lease before the replica is replaced. Restarts are replaced immediately. |
-| `snapshot_sink` | `Option<Sink>` | `None` | Periodic export of namespace snapshots to a directory or custom store. |
+| `snapshot_sink` | node setting | `None` | Periodic export of every namespace's snapshot, with its kind and settings, to a `SnapshotSink` (`DirSink`, or a custom store). Set per node on the builder, with `snapshot_every` (30 s); every node needs the same sink. |
 
 `NamespaceDegraded` fires when fewer than `replicas` voters are live, and clears when repair finishes.
 
@@ -911,6 +919,8 @@ Wire and log encodings use postcard, which is not self-describing, so compatibil
 - **Snapshot formats:** snapshot streams and sink snapshots start with a format version, and readers support the current and previous formats. Control snapshots version each extension section separately.
 - **Supported upgrades:** rolling upgrades between adjacent minor versions (N ↔ N+1) within a profile. Features new in N+1 activate only once no N node remains.
 
+As built (M10): protocol 2 is the first raise. It brings forced control recovery, sink restores (`Restore` and `Adopt` store entries), store deletion tombstones, control snapshot format 2 (the core records recoveries) and store section format 2. The control leader raises `active_proto` to the highest version every gossip member speaks, and refuses a Raft id to a node whose range doesn't include the active version. A new cluster starts at the newest version its bootstrap node speaks, so a cluster that must admit older nodes is bootstrapped by one of them. `ApplyContext` carries `active_proto`, so apply behavior that older nodes lack (tombstones) waits for it; `ControlExtension::snapshot_format(proto)` and `snapshot(proto)` write a section every node speaking `proto` can read. Sink blobs start with a magic and a format version (1).
+
 **Changing profile.** A cluster's profile can't change in place. To add or remove an extension, bootstrap a new cluster with the new profile, a new `cluster_id` and new ports, and move the app over. Lease tokens start over there, so external systems that check tokens must accept the new cluster's tokens; resetting their high-water mark is the app's decision. To keep KV data or volumes, export them with a snapshot sink and restore them into the new cluster with `restore_namespace`. Caches start empty in the new cluster.
 
 ## Security
@@ -1118,9 +1128,9 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M10 — Durability, upgrades and security**
 
-- [ ] Snapshot sink trait with a directory implementation, covering namespaces and namespace records; `restore_namespace`; restore after bootstrap.
-- [ ] `force_recover_control()` with namespace-record and partition-table reconciliation.
-- [ ] Protocol ranges, `active_proto`, versioned snapshot formats and extension sections.
+- [x] Snapshot sink trait with a directory implementation, covering namespaces and namespace records; `restore_namespace`; restore after bootstrap.
+- [x] `force_recover_control()` with namespace-record and partition-table reconciliation.
+- [x] Protocol ranges, `active_proto`, versioned snapshot formats and extension sections.
 - [x] Mutual TLS on QUIC (done early, in M1: QUIC needs TLS anyway).
 
 * Exit:
@@ -1238,6 +1248,13 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 16: M10 durability, upgrades and recovery**
+
+- **Snapshot sink:** a `SnapshotSink` trait (`put`, `get`, `remove`, `list`) and `DirSink`, set per node with `ClusterBuilder::snapshot_sink` and `snapshot_every`, not per namespace. Each namespace's leader copies its snapshot with the namespace's name, kind and settings, which stand in for its record. `restore_namespace(name)` takes no sink or snapshot id: the node's sink holds one snapshot per name. A restore places one replica, which seeds the group from the sink; repair adds the rest. `bootstrap()` of a new cluster with a sink restores every namespace in it. Deleting a namespace removes its snapshot.
+- **Control recovery:** `force_recover_control(assert_dead)` as described under [Control group](#control-group), with the store's and cache's reconciliation. The result reports the new cluster epoch and the index the group starts at, not which entries were lost: the survivor can't know.
+- **Upgrades:** `ProtoRange::CURRENT` is `1..=2`. See [Compatibility and upgrades](#compatibility-and-upgrades) for what protocol 2 brings and how it is raised.
+- **Tests:** the mixed N / N+1 test stands in for an N build with nodes capped at protocol 1, so it tests the negotiation and the gating, not old code. It runs the KV chaos suite; the negotiation alone runs in the core, cache and store profiles.
 
 **Revision 15: M9 file system (volumes complete)**
 

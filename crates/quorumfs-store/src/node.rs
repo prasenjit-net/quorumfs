@@ -21,8 +21,10 @@ use tokio::time::Instant;
 
 use crate::config::{NamespaceKind, NamespaceSpec, ReadMode, Recovery, StoreError, Version};
 use crate::placement::{self, Candidate};
+use crate::sink::{SinkSnapshot, SnapshotSink};
 use crate::state::{
-    NamespaceRecord, StoreEntry, StoreEntryReply, StoreRefusal, StoreState, StoreTable,
+    NamespaceRecord, PROTO_RESTORE, StoreEntry, StoreEntryReply, StoreRefusal, StoreState,
+    StoreTable,
 };
 use crate::tree::{
     ClientId, Command, NamespaceTree, Outcome, Refusal, Replay, StoreOp, StoreReply, TreeLimits,
@@ -75,6 +77,11 @@ pub struct StoreNodeSettings {
     pub heartbeat: Duration,
     /// Namespace groups' election timeout range.
     pub election_timeout: (Duration, Duration),
+    /// Where namespace leaders copy their namespaces' snapshots, and restores read them
+    /// from. Every node of the cluster should see the same sink.
+    pub sink: Option<Arc<dyn SnapshotSink>>,
+    /// How often a namespace's leader copies its snapshot to the sink, if it changed.
+    pub sink_every: Duration,
 }
 
 impl StoreNodeSettings {
@@ -87,6 +94,8 @@ impl StoreNodeSettings {
             refresh_every: Duration::from_millis(200),
             heartbeat: Duration::from_millis(100),
             election_timeout: (Duration::from_millis(500), Duration::from_millis(1000)),
+            sink: None,
+            sink_every: Duration::from_secs(30),
         }
     }
 }
@@ -151,6 +160,13 @@ pub(crate) struct Inner<T: Transport> {
     retired: Mutex<BTreeSet<RaftNodeId>>,
     /// On the control leader: since when each process's node lease has been expired.
     expired_since: Mutex<HashMap<ProcessId, Instant>>,
+    /// After a forced control recovery: records this node knew that the recovered table
+    /// lacks or holds older, by name, still to report. Their replicas keep running
+    /// meanwhile.
+    adopting: Mutex<BTreeMap<String, NamespaceRecord>>,
+    /// The revision each namespace's snapshot was last copied to the sink at, by
+    /// namespace id and epoch.
+    uploaded: Mutex<HashMap<(u64, u64), u64>>,
 }
 
 /// A node's store service.
@@ -215,12 +231,17 @@ impl<T: Transport> StoreNode<T> {
             stopped: AtomicBool::new(false),
             retired: Mutex::new(BTreeSet::new()),
             expired_since: Mutex::new(HashMap::new()),
+            adopting: Mutex::new(BTreeMap::new()),
+            uploaded: Mutex::new(HashMap::new()),
         });
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(inner.clone().serve(incoming)).abort_handle(),
             tokio::spawn(inner.clone().refresh_loop()).abort_handle(),
             tokio::spawn(inner.clone().leader_loop()).abort_handle(),
         ];
+        if inner.settings.sink.is_some() {
+            tasks.push(tokio::spawn(inner.clone().sink_loop()).abort_handle());
+        }
         Ok(Self { inner, tasks })
     }
 
@@ -398,6 +419,58 @@ impl<T: Transport> StoreNode<T> {
         }
     }
 
+    /// Create namespace `name` from its snapshot in the snapshot sink, with the kind and
+    /// settings it had: on one node first, whose replica starts from the snapshot, then
+    /// repair adds the other replicas. Writes after the snapshot was taken are gone;
+    /// revisions go on from the snapshot's.
+    ///
+    /// Fails with [`StoreError::Exists`] if the namespace exists, [`StoreError::NotFound`]
+    /// if the sink has no snapshot of it, and [`StoreError::Config`] without a sink or
+    /// before the cluster speaks protocol 2.
+    pub async fn restore_namespace(&self, name: &str) -> Result<NamespaceRecord, StoreError> {
+        self.inner.check_running()?;
+        let request = LeaderRequest::Restore {
+            name: name.to_owned(),
+        };
+        match self.inner.leader_request(request).await {
+            Some(LeaderReply::Entry(StoreEntryReply::Created(record))) => {
+                self.inner.refresh.notify_one();
+                Ok(record)
+            }
+            Some(LeaderReply::NotEnoughReplicas) => Err(StoreError::NotEnoughReplicas),
+            Some(LeaderReply::RecoveryRefused(why)) => Err(StoreError::Config(why)),
+            Some(LeaderReply::Entry(StoreEntryReply::Refused(refusal))) => Err(refused(refusal)),
+            _ => Err(StoreError::Timeout),
+        }
+    }
+
+    /// Restore every namespace the snapshot sink holds that the cluster lacks, as
+    /// [`restore_namespace`](Self::restore_namespace) does: after bootstrapping a cluster
+    /// again. Returns the names restored.
+    pub async fn restore_all(&self) -> Result<Vec<String>, StoreError> {
+        self.inner.check_running()?;
+        let sink = self.inner.sink()?;
+        let names = tokio::task::spawn_blocking(move || sink.list())
+            .await
+            .map_err(|e| StoreError::Config(e.to_string()))?
+            .map_err(|e| StoreError::Config(format!("listing the snapshot sink: {e}")))?;
+        let mut restored = Vec::new();
+        for name in names {
+            match self.restore_namespace(&name).await {
+                Ok(_) => restored.push(name),
+                Err(StoreError::Exists) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Copy the snapshot of every namespace this node leads to the sink now, if it
+    /// changed since the last copy.
+    pub async fn sync_sink(&self) {
+        self.inner.upload_all().await;
+    }
+
     /// The namespaces this node holds a replica of, by id, with the hash of each replica's
     /// state and its revision.
     pub fn replica_states(&self) -> BTreeMap<u64, (u64, u64)> {
@@ -442,6 +515,7 @@ fn refused(refusal: StoreRefusal) -> StoreError {
         StoreRefusal::NotFound => StoreError::NotFound,
         StoreRefusal::Placement => StoreError::NotEnoughReplicas,
         StoreRefusal::Stale => StoreError::Timeout,
+        StoreRefusal::Exists => StoreError::Exists,
     }
 }
 
@@ -1500,7 +1574,7 @@ impl<T: Transport> Inner<T> {
     /// for a create, which may wait for placement, the request timeout.
     async fn leader_request(&self, request: LeaderRequest) -> Option<LeaderReply> {
         let (total, each) = match request {
-            LeaderRequest::Create { .. } => (
+            LeaderRequest::Create { .. } | LeaderRequest::Restore { .. } => (
                 self.settings.request_timeout,
                 PLACEMENT_WAIT + self.settings.rpc_timeout * 2,
             ),
@@ -1543,10 +1617,21 @@ impl<T: Transport> Inner<T> {
                 }
             }
             LeaderRequest::Create { name, kind, spec } => self.create(name, kind, spec).await,
-            LeaderRequest::Delete { name } => self
-                .control_write(&StoreEntry::DeleteNamespace { name })
-                .await
-                .map(LeaderReply::Entry),
+            LeaderRequest::Delete { name } => {
+                let reply = self
+                    .control_write(&StoreEntry::DeleteNamespace { name: name.clone() })
+                    .await;
+                // A full restart must not bring it back.
+                if matches!(reply, Some(StoreEntryReply::Done))
+                    && let Some(sink) = self.settings.sink.clone()
+                {
+                    let removed = tokio::task::spawn_blocking(move || sink.remove(&name)).await;
+                    if let Ok(Err(e)) = removed {
+                        tracing::warn!(error = %e, "removing a deleted namespace's snapshot");
+                    }
+                }
+                reply.map(LeaderReply::Entry)
+            }
             LeaderRequest::Finish {
                 name,
                 version,
@@ -1572,6 +1657,18 @@ impl<T: Transport> Inner<T> {
                 .await
                 .map(LeaderReply::Entry),
             LeaderRequest::Recover { name } => self.recover(name).await,
+            LeaderRequest::Adopt { name, record } => {
+                if self.control.active_proto() < PROTO_RESTORE {
+                    Some(LeaderReply::Entry(StoreEntryReply::Refused(
+                        StoreRefusal::Stale,
+                    )))
+                } else {
+                    self.control_write(&StoreEntry::Adopt { name, record })
+                        .await
+                        .map(LeaderReply::Entry)
+                }
+            }
+            LeaderRequest::Restore { name } => self.restore(name).await,
         };
         match reply {
             Some(reply) => Response::Leader(Box::new(reply)),
@@ -1712,15 +1809,70 @@ impl<T: Transport> Inner<T> {
             }
         };
         if fresh.generation > have {
-            self.view.send_replace(Arc::new(fresh));
+            let old = self.view.send_replace(Arc::new(fresh));
+            self.note_recovery(&old);
         }
         true
+    }
+
+    /// If the table just adopted comes from a control group that started again under a
+    /// new cluster epoch (its generation's top bits grew), note the records `old` held
+    /// that it lacks or holds older: they are reported to the control leader, and their
+    /// replicas keep running until it answers.
+    fn note_recovery(&self, old: &StoreTable) {
+        let new = self.view();
+        if old.generation == 0 || new.generation >> 48 <= old.generation >> 48 {
+            return;
+        }
+        let mut adopting = self.adopting.lock().expect("adopting lock");
+        for (name, record) in &old.namespaces {
+            let newer = match new.namespaces.get(name) {
+                None => true,
+                Some(current) => current.id == record.id && current.version < record.version,
+            };
+            if newer {
+                tracing::info!(namespace = %name, "reporting a namespace record after control recovery");
+                adopting.insert(name.clone(), record.clone());
+            }
+        }
+    }
+
+    /// Report the records noted by [`note_recovery`](Self::note_recovery). Each one stays
+    /// noted until the control leader has answered.
+    async fn report_records(&self) {
+        let pending: Vec<(String, NamespaceRecord)> = self
+            .adopting
+            .lock()
+            .expect("adopting lock")
+            .iter()
+            .map(|(n, r)| (n.clone(), r.clone()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        for (name, record) in pending {
+            let request = LeaderRequest::Adopt {
+                name: name.clone(),
+                record,
+            };
+            match self.leader_request(request).await {
+                Some(LeaderReply::Entry(reply)) => {
+                    if let StoreEntryReply::Updated(r) = &reply {
+                        tracing::warn!(namespace = %name, id = r.id, "namespace record restored after control recovery");
+                    }
+                    self.adopting.lock().expect("adopting lock").remove(&name);
+                }
+                _ => return,
+            }
+        }
+        self.fetch_table().await;
     }
 
     async fn refresh_loop(self: Arc<Self>) {
         loop {
             self.clock.until_running().await;
             self.fetch_table().await;
+            self.report_records().await;
             self.register().await;
             self.reconcile().await;
             self.drive_all();
@@ -1790,10 +1942,18 @@ impl<T: Transport> Inner<T> {
                 self.initialize(&replica, record).await;
             }
         }
+        let reporting: BTreeSet<u64> = self
+            .adopting
+            .lock()
+            .expect("adopting lock")
+            .values()
+            .map(|r| r.id)
+            .collect();
         let gone: Vec<Arc<Replica>> = {
             let mut replicas = self.replicas.lock().expect("replicas lock");
             let ids: Vec<u64> = replicas
                 .iter()
+                .filter(|(ns, _)| !reporting.contains(ns))
                 .filter(|(ns, r)| {
                     view.namespace_by_id(**ns).is_none_or(|(_, rec)| {
                         rec.epoch != r.epoch || rec.member_id(&self.process) != Some(r.id)
@@ -1834,7 +1994,16 @@ impl<T: Transport> Inner<T> {
             max_bytes: record.spec.max_bytes,
             max_write_bytes: record.spec.max_write_bytes,
         };
-        let seed = if record.seed == Some(id) {
+        let seed = if record.seed == Some(id) && record.epoch == 1 {
+            // A restore: the first epoch's seed starts from the sink.
+            match self.sink_seed(name, record).await {
+                Ok(seed) => Some(seed),
+                Err(e) => {
+                    tracing::warn!(namespace = %name, error = %e, "restoring a namespace from the sink");
+                    return None;
+                }
+            }
+        } else if record.seed == Some(id) {
             let Some(previous) = previous.filter(|p| p.epoch < record.epoch) else {
                 tracing::warn!(namespace = %name, "no replica here to recover the namespace from");
                 return None;
@@ -1881,9 +2050,9 @@ impl<T: Transport> Inner<T> {
         if let Some((snapshot, index)) = seed {
             let addr = self.transport.local_addr();
             if let Err(e) = replica.group.seed(addr, index, snapshot).await {
-                tracing::warn!(namespace = %name, error = %e, "seeding a recovered namespace");
+                tracing::warn!(namespace = %name, error = %e, "seeding a namespace");
             } else {
-                tracing::info!(namespace = %name, epoch = record.epoch, index, "namespace recovered");
+                tracing::info!(namespace = %name, epoch = record.epoch, index, "namespace seeded");
             }
             replica.initialized.store(true, Ordering::Release);
         }
@@ -2246,6 +2415,178 @@ impl<T: Transport> Inner<T> {
             }
             _ => None,
         }
+    }
+
+    // ---- The snapshot sink ----
+
+    fn sink(&self) -> Result<Arc<dyn SnapshotSink>, StoreError> {
+        self.settings
+            .sink
+            .clone()
+            .ok_or_else(|| StoreError::Config("no snapshot sink is configured".into()))
+    }
+
+    /// Namespace `name`'s snapshot in the sink, if any.
+    async fn sink_snapshot(&self, name: &str) -> Result<Option<SinkSnapshot>, StoreError> {
+        let sink = self.sink()?;
+        let owned = name.to_owned();
+        let blob = tokio::task::spawn_blocking(move || sink.get(&owned))
+            .await
+            .map_err(|e| StoreError::Config(e.to_string()))?
+            .map_err(|e| StoreError::Config(format!("reading the snapshot sink: {e}")))?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || SinkSnapshot::decode(&blob))
+            .await
+            .map_err(|e| StoreError::Config(e.to_string()))?
+            .map(Some)
+            .map_err(|e| StoreError::Config(e.0))
+    }
+
+    /// A restored namespace's starting point: its snapshot in the sink.
+    async fn sink_seed(
+        &self,
+        name: &str,
+        record: &NamespaceRecord,
+    ) -> Result<(TreeSnapshot, u64), StoreError> {
+        let snapshot = self
+            .sink_snapshot(name)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if snapshot.kind != record.kind || snapshot.spec != record.spec {
+            return Err(StoreError::ConfigMismatch);
+        }
+        // A namespace never written to stands at revision 0; the seeded state still needs
+        // a log index of its own.
+        Ok((snapshot.state, snapshot.index.max(1)))
+    }
+
+    async fn sink_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(self.settings.sink_every).await;
+            self.clock.until_running().await;
+            self.upload_all().await;
+        }
+    }
+
+    /// Copy the snapshot of every namespace this node leads, while it holds its node
+    /// lease, to the sink, if it changed since the last copy.
+    async fn upload_all(&self) {
+        let Some(sink) = self.settings.sink.clone() else {
+            return;
+        };
+        let view = self.view();
+        for (name, record) in &view.namespaces {
+            let Some(replica) = self.replica(record.id, Some(record.epoch)) else {
+                continue;
+            };
+            if !replica.group.status().is_leader || !self.control.node_lease_valid() {
+                continue;
+            }
+            let (state, index) = replica.group.read(|t| (t.snapshot(), t.revision()));
+            let key = (record.id, record.epoch);
+            if self.uploaded.lock().expect("uploaded lock").get(&key) == Some(&index) {
+                continue;
+            }
+            let snapshot = SinkSnapshot {
+                name: name.clone(),
+                kind: record.kind,
+                spec: record.spec.clone(),
+                namespace: record.id,
+                index,
+                state,
+            };
+            let sink = sink.clone();
+            let put = tokio::task::spawn_blocking(move || {
+                let blob = snapshot.encode();
+                sink.put(&snapshot.name, &blob)
+            })
+            .await;
+            match put {
+                Ok(Ok(())) => {
+                    tracing::debug!(namespace = %name, index, "snapshot copied to the sink");
+                    self.uploaded
+                        .lock()
+                        .expect("uploaded lock")
+                        .insert(key, index);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(namespace = %name, error = %e, "copying a snapshot to the sink");
+                }
+                Err(e) => tracing::warn!(namespace = %name, error = %e, "copying a snapshot"),
+            }
+        }
+    }
+
+    /// On the control leader: create namespace `name` from its snapshot in the sink, on
+    /// one node with room. `None` if this node stopped leading.
+    async fn restore(&self, name: String) -> Option<LeaderReply> {
+        let refuse = |why: String| Some(LeaderReply::RecoveryRefused(why));
+        if self.control.active_proto() < PROTO_RESTORE {
+            return refuse(format!(
+                "restoring needs every node to speak protocol {PROTO_RESTORE}"
+            ));
+        }
+        let snapshot = match self.sink_snapshot(&name).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                return Some(LeaderReply::Entry(StoreEntryReply::Refused(
+                    StoreRefusal::NotFound,
+                )));
+            }
+            Err(StoreError::Config(why)) => return refuse(why),
+            Err(e) => return refuse(e.to_string()),
+        };
+        let _placing = self.placing.lock().await;
+        let wait_until = Instant::now() + PLACEMENT_WAIT;
+        let mut tries = 0;
+        // Placed as a namespace of one replica: the snapshot seeds one, repair adds the
+        // rest.
+        let one = NamespaceSpec {
+            replicas: 1,
+            ..snapshot.spec.clone()
+        };
+        while tries < PLACEMENT_TRIES {
+            let table = self.local_table();
+            if table.namespaces.contains_key(&name) {
+                return Some(LeaderReply::Entry(StoreEntryReply::Refused(
+                    StoreRefusal::Exists,
+                )));
+            }
+            let candidates = self.candidates(&table, &snapshot.spec)?;
+            let Some(placement) = placement::place(&table, &one, &candidates) else {
+                if candidates.iter().any(|c| !c.accepts) && Instant::now() < wait_until {
+                    tokio::time::sleep(RETRY * 2).await;
+                    continue;
+                }
+                return Some(LeaderReply::NotEnoughReplicas);
+            };
+            let entry = StoreEntry::Restore {
+                name: name.clone(),
+                kind: snapshot.kind,
+                spec: snapshot.spec.clone(),
+                process: placement[0],
+            };
+            match self.control_write(&entry).await? {
+                StoreEntryReply::Refused(StoreRefusal::Placement) => {
+                    tries += 1;
+                    tokio::time::sleep(RETRY).await;
+                }
+                reply => {
+                    if let StoreEntryReply::Created(record) = &reply {
+                        tracing::info!(
+                            namespace = %name,
+                            id = record.id,
+                            index = snapshot.index,
+                            "namespace restoring from the sink"
+                        );
+                    }
+                    return Some(LeaderReply::Entry(reply));
+                }
+            }
+        }
+        Some(LeaderReply::NotEnoughReplicas)
     }
 }
 

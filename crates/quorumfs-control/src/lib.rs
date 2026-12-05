@@ -20,4 +20,7 @@ pub use entry::{ControlEntry, ControlReply, ExtId, Rejection};
 pub use extension::{ApplyContext, ControlExtension};
 pub use lease::Lease;
 pub use rpc::CONTROL_SERVICE;
-pub use state::{ClusterInfo, ControlState, CoreState, INITIAL_PROTO, LeaseRecord, bootstrap_id};
+pub use state::{
+    ClusterInfo, ControlState, CoreState, INITIAL_PROTO, LeaseRecord, PROTO_RECOVERY,
+    RecoveryRecord, bootstrap_id, id_epoch,
+};

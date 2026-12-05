@@ -15,7 +15,7 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! Status: milestone M9. The core is complete (membership, the control group, node
+//! Status: milestone M10. The core is complete (membership, the control group, node
 //! leases, and leases with fencing tokens), and so are the three extensions:
 //!
 //! - The cache, enabled with `.with(Extension::Cache)` and the `cache` feature:
@@ -29,8 +29,11 @@
 //!   listings and watches. KV namespaces and volumes share the node's `store_memory`.
 //!
 //! In both stores, lost replicas are replaced, `leave()` hands replicas off, and
-//! `force_recover` restarts a namespace that lost its majority. Durability, upgrades and
-//! hardening come next (see `DESIGN.md` in the repository).
+//! `force_recover` restarts a namespace that lost its majority. With a snapshot sink,
+//! namespaces survive a restart of the whole cluster. `force_recover_control` restarts a
+//! control group that lost its majority, and nodes can be upgraded one at a time: the
+//! cluster speaks the newest protocol version every node does. Production hardening comes
+//! next (see `DESIGN.md` in the repository).
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -75,7 +78,8 @@ mod volume;
 #[cfg(feature = "cache")]
 pub use cache::{Cache, CacheConfig, CacheEntry, CacheRead, CacheVersion, NearCache};
 pub use cluster::{
-    Cluster, ClusterBuilder, DEFAULT_LEASE_TTL, Health, LeaveOptions, MAX_LEASE_NAME,
+    Cluster, ClusterBuilder, ControlRecovery, DEFAULT_LEASE_TTL, Health, LeaveOptions,
+    MAX_LEASE_NAME,
 };
 pub use error::Error;
 pub use event::{ClusterEvent, Events};
@@ -88,6 +92,6 @@ pub use quorumfs_membership::{Discovery, Extension, Member, NodeId, NodeMeta, Pr
 pub use quorumfs_transport::TlsConfig;
 pub use runtime::Runtime;
 #[cfg(any(feature = "kv", feature = "volumes"))]
-pub use store::{ReadMode, Recovery, Version};
+pub use store::{DirSink, ReadMode, Recovery, SnapshotSink, Version};
 #[cfg(feature = "volumes")]
 pub use volume::{FileContent, FsEvent, FsWatch, Volume, VolumeConfig};

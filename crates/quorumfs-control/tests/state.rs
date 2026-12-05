@@ -247,6 +247,18 @@ impl ControlExtension for Counter {
         ExtId(self.id)
     }
 
+    fn fresh(&self) -> Box<dyn ControlExtension> {
+        Box::new(Counter {
+            id: self.id,
+            ..Default::default()
+        })
+    }
+
+    fn recovered(&mut self, ctx: &ApplyContext) {
+        // Marks the recovery in the state.
+        self.applied.push(u64::MAX - ctx.unique_id());
+    }
+
     fn apply(&mut self, ctx: &ApplyContext, payload: &[u8]) -> Result<Vec<u8>, ApplyError> {
         let [n] = payload else {
             return Err(ApplyError("one byte expected".into()));
@@ -256,16 +268,17 @@ impl ControlExtension for Counter {
         Ok(self.total.to_le_bytes().to_vec())
     }
 
-    fn snapshot_format(&self) -> u16 {
-        self.id + 100
+    /// One format per protocol version.
+    fn snapshot_format(&self, proto: u16) -> u16 {
+        self.id + 100 * proto
     }
 
-    fn snapshot(&self) -> Vec<u8> {
+    fn snapshot(&self, _proto: u16) -> Vec<u8> {
         postcard::to_stdvec(&(self.total, &self.applied)).unwrap()
     }
 
     fn restore(&mut self, format: u16, section: &[u8]) -> Result<(), ApplyError> {
-        if format != self.snapshot_format() {
+        if format != self.snapshot_format(1) && format != self.snapshot_format(2) {
             return Err(ApplyError(format!("unknown format {format}")));
         }
         (self.total, self.applied) =
@@ -390,4 +403,112 @@ fn extension_ids_must_be_distinct() {
         }),
     ];
     assert!(ControlState::new(Profile::CORE, twice).is_err());
+}
+
+/// The control snapshot's format follows the active protocol version, so every member
+/// can read it; a node reads the current format and the previous one.
+#[test]
+fn snapshot_formats_follow_the_active_protocol() {
+    let mut s = with_counters();
+    apply(&mut s, 1, &[init(Profile::CORE), ext(7, 3)]);
+    let raw = |s: &ControlState| -> RawSnapshot { postcard::from_bytes(&s.snapshot().0).unwrap() };
+    let (format, _, sections) = raw(&s);
+    assert_eq!(format, 1);
+    assert_eq!(sections[0].1, 107);
+    // Format 1 restores here, and so does format 2 once the protocol is raised.
+    let v1 = s.snapshot();
+    apply(&mut s, 3, &[ControlEntry::SetProto { version: 2 }]);
+    let (format, _, sections) = raw(&s);
+    assert_eq!(format, 2);
+    assert_eq!(sections[0].1, 207);
+    let mut copy = with_counters();
+    copy.restore(&v1).unwrap();
+    assert_eq!(copy.active_proto(), 1);
+    copy.restore(&s.snapshot()).unwrap();
+    assert_eq!(copy.core(), s.core());
+    // An unknown format is refused.
+    let (_, core, sections) = raw(&s);
+    let bad: RawSnapshot = (3, core, sections);
+    let bad = quorumfs_raft::Encoded(postcard::to_stdvec(&bad).unwrap().into());
+    assert!(with_counters().restore(&bad).is_err());
+}
+
+/// A survivor's state, recovered: a new epoch, so ids and tokens from then on never
+/// repeat one handed out before; the lost voters evicted; other processes get new ids
+/// when they ask; extensions see the recovery.
+#[test]
+fn recovery_starts_a_new_epoch_that_reuses_no_id_or_token() {
+    let mut s = with_counters();
+    let alloc = |host| ControlEntry::AllocateId {
+        process: process(host, 1),
+    };
+    let grant = |name: &str, host, expected| ControlEntry::GrantLease {
+        name: name.into(),
+        holder: process(host, 1),
+        ttl_ms: 1000,
+        expected,
+    };
+    let replies = apply(
+        &mut s,
+        1,
+        &[
+            init(Profile::CORE),
+            ControlEntry::SetProto { version: 2 },
+            alloc(2),
+            alloc(3),
+            alloc(4),
+            grant("a", 2, None),
+            ext(7, 1),
+        ],
+    );
+    let ControlReply::Lease(old_token) = replies[5] else {
+        panic!("{replies:?}");
+    };
+    let before: BTreeSet<u64> = s.core().ids.values().copied().collect();
+
+    // Voter 1 survives; 3 and 4 are lost.
+    let epoch = s
+        .recover(process(1, 100), &[process(3, 1), process(4, 1)], 7)
+        .unwrap();
+    assert_eq!(epoch, 2);
+    assert_eq!(s.cluster().unwrap().cluster_epoch, 2);
+    assert_eq!(s.raft_id(&process(1, 100)), Some(bootstrap_id(2)));
+    assert!(s.raft_id(&process(3, 1)).is_none());
+    assert!(s.core().evicted.contains(&process(4, 1)));
+    assert_eq!(s.core().recoveries.len(), 1);
+    // The extension saw it, under the new epoch.
+    let counter = s.extension::<Counter>(ExtId(7)).unwrap();
+    assert_eq!(*counter.applied.last().unwrap(), u64::MAX - ((2 << 48) | 7));
+
+    // It survives a snapshot (format 2), and the new group goes on from index 8.
+    let mut copy = with_counters();
+    copy.restore(&s.snapshot()).unwrap();
+    assert_eq!(copy.core(), s.core());
+    let replies = apply(
+        &mut copy,
+        8,
+        &[
+            alloc(2), // Its epoch-1 id is replaced.
+            alloc(2), // Then kept.
+            alloc(3), // Evicted.
+            grant("a", 2, Some(old_token)),
+        ],
+    );
+    let base = 2u64 << 48;
+    assert_eq!(
+        replies,
+        [
+            ControlReply::Id(base | 8),
+            ControlReply::Id(base | 8),
+            ControlReply::Rejected(Rejection::Evicted),
+            ControlReply::Lease(base | 11),
+        ]
+    );
+    assert!(base | 11 > old_token);
+    for id in copy.core().ids.values() {
+        assert!(
+            !before.contains(id) || *id == bootstrap_id(1),
+            "{id} reused"
+        );
+    }
 }

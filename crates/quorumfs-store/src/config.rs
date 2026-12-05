@@ -184,4 +184,7 @@ pub enum StoreError {
     /// none is.
     #[error("recovery refused: {0}")]
     RecoveryRefused(String),
+    /// `restore_namespace` found a namespace by that name already.
+    #[error("the namespace exists")]
+    Exists,
 }

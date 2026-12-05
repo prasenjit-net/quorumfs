@@ -2,7 +2,7 @@
 
 use quorumfs_store::StoreError;
 
-pub use quorumfs_store::{ReadMode, Recovery, Version};
+pub use quorumfs_store::{DirSink, ReadMode, Recovery, SnapshotSink, Version};
 
 use crate::Error;
 
@@ -24,6 +24,7 @@ impl From<StoreError> for Error {
             StoreError::Config(msg) => Error::Config(msg),
             StoreError::NoReplacementTarget => Error::NoReplacementTarget,
             StoreError::RecoveryRefused(why) => Error::RecoveryRefused(why),
+            StoreError::Exists => Error::NamespaceExists,
             StoreError::VersionMismatch { current } => Error::NamespaceVersionMismatch {
                 current: (current != Version::ABSENT).then_some(current),
             },

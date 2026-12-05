@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use quorumfs_cache::{CacheNode, CacheNodeSettings, CacheState};
-use quorumfs_control::{Control, ControlExtension, ControlSettings};
+use quorumfs_control::{Control, ControlError, ControlExtension, ControlSettings};
 use quorumfs_membership::{
     Discovery, Extension, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile,
     ProtoRange,
@@ -48,6 +48,10 @@ pub struct ClusterOptions {
     /// Run the store on every node with these settings; needs `control` and a profile
     /// with `kv` or `volumes`.
     pub store: Option<StoreNodeSettings>,
+    /// The wire protocol versions each node speaks, by index, standing in for builds of
+    /// other versions; [`ProtoRange::CURRENT`] for the others. Change it between restarts
+    /// with [`SimCluster::set_proto`].
+    pub protos: BTreeMap<usize, ProtoRange>,
 }
 
 impl Default for ClusterOptions {
@@ -62,6 +66,7 @@ impl Default for ClusterOptions {
             bootstrap: 0,
             cache: None,
             store: None,
+            protos: BTreeMap::new(),
         }
     }
 }
@@ -136,12 +141,15 @@ impl SimCluster {
         };
         for i in 0..cluster.nodes.len() {
             let bootstrap = i == cluster.options.bootstrap;
-            cluster.start_node(i, bootstrap).await;
+            cluster
+                .start_node(i, bootstrap)
+                .await
+                .expect("control starts");
         }
         cluster
     }
 
-    async fn start_node(&mut self, i: usize, bootstrap: bool) {
+    async fn start_node(&mut self, i: usize, bootstrap: bool) -> Result<(), ControlError> {
         let seeds: Vec<SocketAddr> = self
             .nodes
             .iter()
@@ -150,7 +158,14 @@ impl SimCluster {
             .collect();
         let node = &mut self.nodes[i];
         node.starts += 1;
+        let proto = self
+            .options
+            .protos
+            .get(&i)
+            .copied()
+            .unwrap_or(ProtoRange::CURRENT);
         let mut meta = NodeMeta::new(node.data, self.options.profile);
+        meta.proto = proto;
         meta.tags.insert("zone".into(), format!("zone-{}", i % 3));
         let mut config = MembershipConfig::new(
             self.options.cluster_id.clone(),
@@ -188,8 +203,8 @@ impl SimCluster {
             let handshake = Handshake {
                 cluster_id: self.options.cluster_id.clone(),
                 profile: self.options.profile.bits(),
-                proto_min: ProtoRange::CURRENT.min,
-                proto_max: ProtoRange::CURRENT.max,
+                proto_min: proto.min,
+                proto_max: proto.max,
             };
             let transport = self.net.bind_transport_with(node.data, Some(handshake));
             let router = GroupRouter::new();
@@ -197,6 +212,7 @@ impl SimCluster {
             let settings = ControlSettings {
                 cluster_id: self.options.cluster_id.clone(),
                 bootstrap,
+                proto,
                 ..template.clone()
             };
             let clock: Arc<dyn quorumfs_transport::Clock> = node.clock.clone();
@@ -223,8 +239,7 @@ impl SimCluster {
                 settings,
                 extensions,
             )
-            .await
-            .expect("control starts");
+            .await?;
             let control = Arc::new(control);
             node.control = Some(control.clone());
             if let Some(store) = &self.options.store {
@@ -246,6 +261,7 @@ impl SimCluster {
                 node.cache = Some(Arc::new(service));
             }
         }
+        Ok(())
     }
 
     /// Number of hosts.
@@ -355,6 +371,12 @@ impl SimCluster {
         }
     }
 
+    /// The protocol versions host `i`'s next process speaks: a stand-in for upgrading
+    /// (or downgrading) its build.
+    pub fn set_proto(&mut self, i: usize, proto: ProtoRange) {
+        self.options.protos.insert(i, proto);
+    }
+
     /// Start a new process on host `i` (killing the current one first, if any).
     pub async fn restart(&mut self, i: usize) {
         self.restart_with(i, false).await;
@@ -365,7 +387,17 @@ impl SimCluster {
         self.kill(i);
         self.nodes[i].clock.resume();
         self.net.resume(self.nodes[i].ip());
-        self.start_node(i, bootstrap).await;
+        self.start_node(i, bootstrap).await.expect("control starts");
+    }
+
+    /// Start a new process on host `i`, returning why its control duties failed to start,
+    /// such as the control group refusing it a Raft id. The process stays half-started
+    /// (gossip only) until [`kill`](Self::kill) or a restart.
+    pub async fn try_restart(&mut self, i: usize) -> Result<(), ControlError> {
+        self.kill(i);
+        self.nodes[i].clock.resume();
+        self.net.resume(self.nodes[i].ip());
+        self.start_node(i, false).await
     }
 
     /// Stop host `i`'s process without killing it: its tasks freeze and messages to it are

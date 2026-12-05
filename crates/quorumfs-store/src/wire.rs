@@ -11,7 +11,7 @@ use quorumfs_transport::ServiceId;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{NamespaceKind, NamespaceSpec, ReadMode, Recovery, StoreError, Version};
-use crate::state::{StoreEntryReply, StoreTable};
+use crate::state::{NamespaceRecord, StoreEntryReply, StoreTable};
 use crate::tree::{StoreReply, WatchEvent};
 
 /// The transport service store traffic uses.
@@ -128,6 +128,16 @@ pub(crate) enum LeaderRequest {
         draining: bool,
     },
     Recover {
+        name: String,
+    },
+    /// After a forced control recovery: a record this node knew that the table lacks or
+    /// holds older.
+    Adopt {
+        name: String,
+        record: NamespaceRecord,
+    },
+    /// Create namespace `name` from its snapshot in the sink.
+    Restore {
         name: String,
     },
 }

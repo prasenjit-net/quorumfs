@@ -12,8 +12,13 @@ use crate::{ControlEntry, ControlReply, ExtId, Rejection};
 /// The wire protocol version a new cluster starts at.
 pub const INITIAL_PROTO: u16 = 1;
 
-/// The control snapshot's format version.
-const SNAPSHOT_FORMAT: u16 = 1;
+/// The control snapshot's first format: the core without its recovery history.
+const SNAPSHOT_V1: u16 = 1;
+/// The control snapshot's format once the cluster speaks protocol 2: the core records
+/// forced recoveries.
+const SNAPSHOT_V2: u16 = 2;
+/// The protocol version that brings forced control recovery and snapshot format 2.
+pub const PROTO_RECOVERY: u16 = 2;
 
 /// `(cluster_epoch << 48) | index`: unique across the cluster's lifetime, as long as an
 /// epoch's log stays under 2^48 entries.
@@ -50,6 +55,19 @@ pub struct LeaseRecord {
     pub ttl_ms: u64,
 }
 
+/// One forced recovery of the control group, as the survivor recorded it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRecord {
+    /// The cluster epoch the control group started again at.
+    pub cluster_epoch: u64,
+    /// The log index the new group's state stands at.
+    pub index: u64,
+    /// The voter whose state the new group started from.
+    pub survivor: ProcessId,
+    /// The voters asserted dead, evicted for good.
+    pub lost: Vec<ProcessId>,
+}
+
 /// The core's replicated state. Its encoding is its snapshot section, and doesn't depend on
 /// which extensions are registered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +83,56 @@ pub struct CoreState {
     pub active_proto: u16,
     /// Granted leases, by name.
     pub leases: BTreeMap<String, LeaseRecord>,
+    /// Forced recoveries, oldest first. Kept in snapshot format 2 only.
+    pub recoveries: Vec<RecoveryRecord>,
+}
+
+/// The core's snapshot section in format 1.
+#[derive(Serialize, Deserialize)]
+struct CoreStateV1 {
+    cluster: Option<ClusterInfo>,
+    ids: BTreeMap<ProcessId, RaftNodeId>,
+    evicted: BTreeSet<ProcessId>,
+    active_proto: u16,
+    leases: BTreeMap<String, LeaseRecord>,
+}
+
+impl CoreState {
+    fn encode(&self, format: u16) -> Vec<u8> {
+        if format == SNAPSHOT_V1 {
+            let v1 = CoreStateV1 {
+                cluster: self.cluster.clone(),
+                ids: self.ids.clone(),
+                evicted: self.evicted.clone(),
+                active_proto: self.active_proto,
+                leases: self.leases.clone(),
+            };
+            postcard::to_stdvec(&v1).expect("core state encodes")
+        } else {
+            postcard::to_stdvec(self).expect("core state encodes")
+        }
+    }
+
+    fn decode(format: u16, bytes: &[u8]) -> Result<Self, postcard::Error> {
+        if format == SNAPSHOT_V1 {
+            let v1: CoreStateV1 = postcard::from_bytes(bytes)?;
+            Ok(CoreState {
+                cluster: v1.cluster,
+                ids: v1.ids,
+                evicted: v1.evicted,
+                active_proto: v1.active_proto,
+                leases: v1.leases,
+                recoveries: Vec::new(),
+            })
+        } else {
+            postcard::from_bytes(bytes)
+        }
+    }
+}
+
+/// The epoch an id was allocated in: its top bits.
+pub fn id_epoch(id: u64) -> u64 {
+    id >> 48
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,7 +142,8 @@ struct Section {
     bytes: Vec<u8>,
 }
 
-/// The control snapshot: the core's section, then one per extension.
+/// The control snapshot: the core's section, then one per extension. `format` says how the
+/// core section is encoded; each extension section carries its own format.
 #[derive(Serialize, Deserialize)]
 struct SnapshotV1 {
     format: u16,
@@ -149,6 +218,63 @@ impl ControlState {
         self.core.leases.get(name)
     }
 
+    /// The active wire protocol version: 0 before `Init`.
+    pub fn active_proto(&self) -> u16 {
+        self.core.active_proto
+    }
+
+    /// Empty state for the same profile and extensions: for a replica that starts again
+    /// under a new Raft id.
+    pub fn fresh(&self) -> ControlState {
+        ControlState {
+            profile: self.profile,
+            core: CoreState::default(),
+            extensions: self
+                .extensions
+                .iter()
+                .map(|(id, ext)| (*id, ext.fresh()))
+                .collect(),
+        }
+    }
+
+    /// Turn this state, a survivor's, into the starting state of a control group that
+    /// starts again at log index `index` under the next cluster epoch, after losing its
+    /// majority. The survivor takes the epoch's bootstrap id; `lost` are evicted; every
+    /// other process keeps its id only until it asks for a new one. Extensions make their
+    /// state safe to go on from. Returns the new cluster epoch.
+    pub fn recover(
+        &mut self,
+        survivor: ProcessId,
+        lost: &[ProcessId],
+        index: u64,
+    ) -> Result<u64, ApplyError> {
+        let Some(cluster) = self.core.cluster.as_mut() else {
+            return Err(ApplyError("the cluster isn't initialized".into()));
+        };
+        cluster.cluster_epoch += 1;
+        let epoch = cluster.cluster_epoch;
+        for process in lost {
+            self.core.ids.remove(process);
+            self.core.evicted.insert(*process);
+        }
+        self.core.ids.insert(survivor, bootstrap_id(epoch));
+        self.core.recoveries.push(RecoveryRecord {
+            cluster_epoch: epoch,
+            index,
+            survivor,
+            lost: lost.to_vec(),
+        });
+        let ctx = ApplyContext {
+            index,
+            cluster_epoch: epoch,
+            proto: self.core.active_proto,
+        };
+        for ext in self.extensions.values_mut() {
+            ext.recovered(&ctx);
+        }
+        Ok(epoch)
+    }
+
     /// The state of the extension registered as `id`, if it is a `T`.
     pub fn extension<T: ControlExtension>(&self, id: ExtId) -> Option<&T> {
         let ext: &dyn Any = self.extensions.get(&id)?.as_ref();
@@ -190,6 +316,7 @@ impl ControlState {
         let ctx = ApplyContext {
             index,
             cluster_epoch: cluster.cluster_epoch,
+            proto: self.core.active_proto,
         };
         Ok(match entry {
             ControlEntry::Init { .. } => unreachable!("handled above"),
@@ -197,7 +324,11 @@ impl ControlState {
                 if self.core.evicted.contains(&process) {
                     return Ok(Rejected(Rejection::Evicted));
                 }
-                if let Some(id) = self.core.ids.get(&process) {
+                // An id from an earlier epoch belongs to a control group that is gone: the
+                // process gets a new one.
+                if let Some(id) = self.core.ids.get(&process)
+                    && id_epoch(*id) == ctx.cluster_epoch
+                {
                     return Ok(Id(*id));
                 }
                 let same_addr = |p: &ProcessId| p.addr == process.addr;
@@ -209,7 +340,8 @@ impl ControlState {
                 {
                     return Ok(Rejected(Rejection::Superseded));
                 }
-                // An older process at this address has exited: its id goes with it.
+                // An older process at this address has exited: its id goes with it, as does
+                // this process's own from an earlier epoch.
                 self.core.ids.retain(|p, _| !same_addr(p));
                 let id = ctx.unique_id();
                 self.core.ids.insert(process, id);
@@ -282,16 +414,23 @@ impl StateMachine for ControlState {
     }
 
     fn snapshot(&self) -> Encoded {
+        // Written so that every node speaking the active version can read it.
+        let proto = self.core.active_proto;
+        let format = if proto >= PROTO_RECOVERY {
+            SNAPSHOT_V2
+        } else {
+            SNAPSHOT_V1
+        };
         let snapshot = SnapshotV1 {
-            format: SNAPSHOT_FORMAT,
-            core: postcard::to_stdvec(&self.core).expect("core state encodes"),
+            format,
+            core: self.core.encode(format),
             sections: self
                 .extensions
                 .values()
                 .map(|ext| Section {
                     id: ext.id(),
-                    format: ext.snapshot_format(),
-                    bytes: ext.snapshot(),
+                    format: ext.snapshot_format(proto),
+                    bytes: ext.snapshot(proto),
                 })
                 .collect(),
         };
@@ -303,13 +442,13 @@ impl StateMachine for ControlState {
     fn restore(&mut self, snapshot: &Encoded) -> Result<(), ApplyError> {
         let bad = |e: postcard::Error| ApplyError(format!("undecodable control snapshot: {e}"));
         let snapshot: SnapshotV1 = postcard::from_bytes(&snapshot.0).map_err(bad)?;
-        if snapshot.format != SNAPSHOT_FORMAT {
+        if !matches!(snapshot.format, SNAPSHOT_V1 | SNAPSHOT_V2) {
             return Err(ApplyError(format!(
-                "control snapshot format {} is not {SNAPSHOT_FORMAT}",
+                "unknown control snapshot format {}",
                 snapshot.format
             )));
         }
-        let core: CoreState = postcard::from_bytes(&snapshot.core).map_err(bad)?;
+        let core = CoreState::decode(snapshot.format, &snapshot.core).map_err(bad)?;
         let restored: BTreeSet<ExtId> = snapshot.sections.iter().map(|s| s.id).collect();
         let registered: BTreeSet<ExtId> = self.extensions.keys().copied().collect();
         if restored != registered {

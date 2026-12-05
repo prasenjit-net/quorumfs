@@ -11,7 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{NamespaceKind, NamespaceSpec};
 
-const SNAPSHOT_FORMAT: u16 = 1;
+/// The store section's first format: the table alone.
+const SNAPSHOT_V1: u16 = 1;
+/// The format once the cluster speaks protocol 2: the table and the deleted namespaces.
+const SNAPSHOT_V2: u16 = 2;
+/// The protocol version that brings deletion tombstones, `Adopt` and `Restore`.
+pub const PROTO_RESTORE: u16 = 2;
 
 /// A namespace, as created.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +267,29 @@ pub enum StoreEntry {
         /// The replica's process whose state the new group starts from.
         survivor: ProcessId,
     },
+    /// After a forced control recovery: a node reports a namespace record it knew, newer
+    /// than the table's or missing from it. Applies if the table has no namespace `name`
+    /// and the id wasn't deleted, or holds the same namespace at an older version. Only
+    /// written once the cluster speaks protocol 2.
+    Adopt {
+        /// The namespace.
+        name: String,
+        /// The record the node knew.
+        record: NamespaceRecord,
+    },
+    /// Create namespace `name` from a snapshot in the sink: one replica on `process`,
+    /// which seeds the group from the sink; repair adds the rest. Only written once the
+    /// cluster speaks protocol 2.
+    Restore {
+        /// The name.
+        name: String,
+        /// Its kind.
+        kind: NamespaceKind,
+        /// Its settings, as the snapshot recorded them.
+        spec: NamespaceSpec,
+        /// The process to seed it on.
+        process: ProcessId,
+    },
 }
 
 impl StoreEntry {
@@ -290,6 +318,8 @@ pub enum StoreRefusal {
     Placement,
     /// The record changed since the entry was planned, or the entry doesn't fit it.
     Stale,
+    /// A namespace by that name exists already.
+    Exists,
 }
 
 /// What applying a [`StoreEntry`] returned.
@@ -319,6 +349,16 @@ impl StoreEntryReply {
 pub struct StoreState {
     kinds: BTreeSet<NamespaceKind>,
     state: StoreTable,
+    /// Ids of deleted namespaces, recorded from protocol 2 on, so a node's report after a
+    /// forced control recovery never brings one back.
+    deleted: BTreeSet<u64>,
+}
+
+/// The store section in format 2.
+#[derive(Serialize, Deserialize)]
+struct SectionV2 {
+    table: StoreTable,
+    deleted: BTreeSet<u64>,
 }
 
 impl StoreState {
@@ -327,12 +367,71 @@ impl StoreState {
         Self {
             kinds: kinds.into_iter().collect(),
             state: StoreTable::default(),
+            deleted: BTreeSet::new(),
         }
     }
 
     /// The replicated state.
     pub fn table(&self) -> &StoreTable {
         &self.state
+    }
+
+    /// Whether namespace `id` was deleted, as far as this state recorded.
+    pub fn was_deleted(&self, id: u64) -> bool {
+        self.deleted.contains(&id)
+    }
+
+    fn adopt(&mut self, name: String, record: NamespaceRecord) -> StoreEntryReply {
+        if self.deleted.contains(&record.id) || !self.kinds.contains(&record.kind) {
+            return StoreEntryReply::Refused(StoreRefusal::Stale);
+        }
+        match self.state.namespaces.get(&name) {
+            Some(current) if current.id == record.id && current.version < record.version => {}
+            Some(_) => return StoreEntryReply::Refused(StoreRefusal::Stale),
+            None => {
+                if self.state.namespace_by_id(record.id).is_some() {
+                    return StoreEntryReply::Refused(StoreRefusal::Stale);
+                }
+            }
+        }
+        self.state.namespaces.insert(name, record.clone());
+        StoreEntryReply::Updated(record)
+    }
+
+    fn restore_namespace(
+        &mut self,
+        ctx: &ApplyContext,
+        name: String,
+        kind: NamespaceKind,
+        spec: NamespaceSpec,
+        process: ProcessId,
+    ) -> StoreEntryReply {
+        if self.state.namespaces.contains_key(&name) {
+            return StoreEntryReply::Refused(StoreRefusal::Exists);
+        }
+        if !self.kinds.contains(&kind) {
+            return StoreEntryReply::Refused(StoreRefusal::NotEnabled);
+        }
+        if spec.validate().is_err() {
+            return StoreEntryReply::Refused(StoreRefusal::InvalidSpec);
+        }
+        if !self.state.fits(&process, &spec) {
+            return StoreEntryReply::Refused(StoreRefusal::Placement);
+        }
+        let id = self.next_replica_id(ctx);
+        let record = NamespaceRecord {
+            id: ctx.unique_id(),
+            kind,
+            spec,
+            epoch: 1,
+            voters: BTreeMap::from([(id, process)]),
+            change: None,
+            fresh: false,
+            seed: Some(id),
+            version: ctx.unique_id(),
+        };
+        self.state.namespaces.insert(name, record.clone());
+        StoreEntryReply::Created(record)
     }
 
     fn create(
@@ -506,6 +605,10 @@ impl ControlExtension for StoreState {
         ExtId::STORE
     }
 
+    fn fresh(&self) -> Box<dyn ControlExtension> {
+        Box::new(StoreState::new(self.kinds.iter().copied()))
+    }
+
     fn apply(&mut self, ctx: &ApplyContext, payload: &[u8]) -> Result<Vec<u8>, ApplyError> {
         let entry: StoreEntry = postcard::from_bytes(payload)
             .map_err(|e| ApplyError(format!("undecodable store entry: {e}")))?;
@@ -529,7 +632,12 @@ impl ControlExtension for StoreState {
                 placement,
             } => self.create(ctx, name, kind, spec, placement),
             StoreEntry::DeleteNamespace { name } => match self.state.namespaces.remove(&name) {
-                Some(_) => StoreEntryReply::Done,
+                Some(record) => {
+                    if ctx.proto >= PROTO_RESTORE {
+                        self.deleted.insert(record.id);
+                    }
+                    StoreEntryReply::Done
+                }
                 None => StoreEntryReply::Refused(StoreRefusal::NotFound),
             },
             StoreEntry::BeginChange {
@@ -568,27 +676,61 @@ impl ControlExtension for StoreState {
                 version,
                 survivor,
             } => updated(self.recover(ctx, &name, version, survivor)),
+            StoreEntry::Adopt { name, record } => self.adopt(name, record),
+            StoreEntry::Restore {
+                name,
+                kind,
+                spec,
+                process,
+            } => self.restore_namespace(ctx, name, kind, spec, process),
         };
         Ok(postcard::to_stdvec(&reply).expect("store replies encode"))
     }
 
-    fn snapshot_format(&self) -> u16 {
-        SNAPSHOT_FORMAT
+    fn snapshot_format(&self, proto: u16) -> u16 {
+        if proto >= PROTO_RESTORE {
+            SNAPSHOT_V2
+        } else {
+            SNAPSHOT_V1
+        }
     }
 
-    fn snapshot(&self) -> Vec<u8> {
-        postcard::to_stdvec(&self.state).expect("store state encodes")
+    fn snapshot(&self, proto: u16) -> Vec<u8> {
+        if self.snapshot_format(proto) == SNAPSHOT_V1 {
+            postcard::to_stdvec(&self.state).expect("store state encodes")
+        } else {
+            let section = SectionV2 {
+                table: self.state.clone(),
+                deleted: self.deleted.clone(),
+            };
+            postcard::to_stdvec(&section).expect("store state encodes")
+        }
     }
 
     fn restore(&mut self, format: u16, section: &[u8]) -> Result<(), ApplyError> {
-        if format != SNAPSHOT_FORMAT {
-            return Err(ApplyError(format!(
-                "unknown store snapshot format {format}"
-            )));
+        let bad = |e: postcard::Error| ApplyError(format!("undecodable store snapshot: {e}"));
+        match format {
+            SNAPSHOT_V1 => {
+                self.state = postcard::from_bytes(section).map_err(bad)?;
+                self.deleted.clear();
+            }
+            SNAPSHOT_V2 => {
+                let v2: SectionV2 = postcard::from_bytes(section).map_err(bad)?;
+                self.state = v2.table;
+                self.deleted = v2.deleted;
+            }
+            other => {
+                return Err(ApplyError(format!("unknown store snapshot format {other}")));
+            }
         }
-        self.state = postcard::from_bytes(section)
-            .map_err(|e| ApplyError(format!("undecodable store snapshot: {e}")))?;
         Ok(())
+    }
+
+    /// Nodes adopt the table at once (its generation jumps past any the old epoch
+    /// reached) and report the records they knew that it lacks or holds older:
+    /// [`StoreEntry::Adopt`]. Replica ids handed out from here on carry the new epoch.
+    fn recovered(&mut self, ctx: &ApplyContext) {
+        self.state.generation = ctx.cluster_epoch << 48;
     }
 }
 
@@ -604,9 +746,20 @@ mod tests {
     }
 
     fn apply(s: &mut StoreState, index: u64, entry: StoreEntry) -> StoreEntryReply {
+        apply_at(s, index, 1, 2, entry)
+    }
+
+    fn apply_at(
+        s: &mut StoreState,
+        index: u64,
+        cluster_epoch: u64,
+        proto: u16,
+        entry: StoreEntry,
+    ) -> StoreEntryReply {
         let ctx = ApplyContext {
             index,
-            cluster_epoch: 1,
+            cluster_epoch,
+            proto,
         };
         let reply = s
             .apply(&ctx, &postcard::to_stdvec(&entry).unwrap())
@@ -701,5 +854,170 @@ mod tests {
             .chain(a.voters.keys().copied())
             .collect();
         assert_eq!(ids.len(), 4);
+    }
+
+    fn budgets(s: &mut StoreState) {
+        for n in 1..=3 {
+            apply(
+                s,
+                u64::from(n),
+                StoreEntry::Budget {
+                    process: process(n),
+                    bytes: 100 << 20,
+                },
+            );
+        }
+    }
+
+    /// After a forced control recovery, a node's report brings back a record the survivor
+    /// lacks or holds older, but never a deleted namespace, nor over a newer record.
+    #[test]
+    fn adopt_restores_missing_and_older_records_but_not_deleted_ones() {
+        let mut node_view = StoreState::new([NamespaceKind::Kv]);
+        budgets(&mut node_view);
+        let StoreEntryReply::Created(a) =
+            apply(&mut node_view, 10, create("a", spec(8 << 20), &[1, 2]))
+        else {
+            panic!("created");
+        };
+        let StoreEntryReply::Updated(a2) = apply(
+            &mut node_view,
+            11,
+            StoreEntry::BeginChange {
+                name: "a".into(),
+                version: a.version,
+                add: Some(process(3)),
+                remove: None,
+            },
+        ) else {
+            panic!("began");
+        };
+        let StoreEntryReply::Created(b) =
+            apply(&mut node_view, 12, create("b", spec(8 << 20), &[1, 3]))
+        else {
+            panic!("created");
+        };
+
+        // The survivor saw "a" created and nothing after; it deleted "gone" itself.
+        let mut survivor = StoreState::new([NamespaceKind::Kv]);
+        budgets(&mut survivor);
+        apply(&mut survivor, 10, create("a", spec(8 << 20), &[1, 2]));
+        let StoreEntryReply::Created(gone) =
+            apply(&mut survivor, 11, create("gone", spec(8 << 20), &[2, 3]))
+        else {
+            panic!("created");
+        };
+        apply(
+            &mut survivor,
+            12,
+            StoreEntry::DeleteNamespace {
+                name: "gone".into(),
+            },
+        );
+        assert!(survivor.was_deleted(gone.id));
+        let before = survivor.table().generation;
+        survivor.recovered(&ApplyContext {
+            index: 12,
+            cluster_epoch: 2,
+            proto: 2,
+        });
+        assert!(survivor.table().generation > before);
+        assert_eq!(survivor.table().generation >> 48, 2);
+
+        let adopt = |name: &str, record: &NamespaceRecord| StoreEntry::Adopt {
+            name: name.into(),
+            record: record.clone(),
+        };
+        // Missing: adopted. Older: replaced. The same again, or older: refused.
+        assert_eq!(
+            apply_at(&mut survivor, 13, 2, 2, adopt("b", &b)),
+            StoreEntryReply::Updated(b.clone())
+        );
+        assert_eq!(
+            apply_at(&mut survivor, 14, 2, 2, adopt("a", &a2)),
+            StoreEntryReply::Updated(a2.clone())
+        );
+        assert_eq!(
+            apply_at(&mut survivor, 15, 2, 2, adopt("a", &a)),
+            StoreEntryReply::Refused(StoreRefusal::Stale)
+        );
+        // Deleted: never back.
+        assert_eq!(
+            apply_at(&mut survivor, 16, 2, 2, adopt("gone", &gone)),
+            StoreEntryReply::Refused(StoreRefusal::Stale)
+        );
+        // A record changed since the recovery is newer than any report from before it.
+        let StoreEntryReply::Updated(a3) = apply_at(
+            &mut survivor,
+            17,
+            2,
+            2,
+            StoreEntry::AbandonChange {
+                name: "a".into(),
+                version: a2.version,
+            },
+        ) else {
+            panic!("abandoned");
+        };
+        assert!(a3.version > a2.version);
+        assert_eq!(
+            apply_at(&mut survivor, 18, 2, 2, adopt("a", &a2)),
+            StoreEntryReply::Refused(StoreRefusal::Stale)
+        );
+        assert_eq!(survivor.table().namespaces["b"], b);
+    }
+
+    /// A restore creates a one-replica namespace seeded on that replica; tombstones and
+    /// the second section format only come with protocol 2, and both formats restore.
+    #[test]
+    fn restores_tombstones_and_section_formats() {
+        let mut s = StoreState::new([NamespaceKind::Kv]);
+        budgets(&mut s);
+        let restore = |name: &str, n: u8| StoreEntry::Restore {
+            name: name.into(),
+            kind: NamespaceKind::Kv,
+            spec: spec(8 << 20),
+            process: process(n),
+        };
+        let StoreEntryReply::Created(r) = apply(&mut s, 10, restore("r", 2)) else {
+            panic!("restored");
+        };
+        assert_eq!(r.voters.len(), 1);
+        assert_eq!(r.seed, r.voters.keys().next().copied());
+        assert!(!r.fresh);
+        assert_eq!(r.epoch, 1);
+        assert_eq!(
+            apply(&mut s, 11, restore("r", 3)),
+            StoreEntryReply::Refused(StoreRefusal::Exists)
+        );
+
+        // Under protocol 1, deletes leave no tombstone and the section is format 1.
+        let mut old = StoreState::new([NamespaceKind::Kv]);
+        budgets(&mut old);
+        let StoreEntryReply::Created(x) =
+            apply_at(&mut old, 10, 1, 1, create("x", spec(8 << 20), &[1, 2]))
+        else {
+            panic!("created");
+        };
+        apply_at(
+            &mut old,
+            11,
+            1,
+            1,
+            StoreEntry::DeleteNamespace { name: "x".into() },
+        );
+        assert!(!old.was_deleted(x.id));
+        assert_eq!(old.snapshot_format(1), 1);
+
+        apply(&mut s, 12, StoreEntry::DeleteNamespace { name: "r".into() });
+        assert!(s.was_deleted(r.id));
+        for proto in [1, 2] {
+            let mut copy = StoreState::new([NamespaceKind::Kv]);
+            copy.restore(s.snapshot_format(proto), &s.snapshot(proto))
+                .unwrap();
+            assert_eq!(copy.table(), s.table());
+            assert_eq!(copy.was_deleted(r.id), proto == 2);
+        }
+        assert!(StoreState::new([]).restore(3, &[]).is_err());
     }
 }

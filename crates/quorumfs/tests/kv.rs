@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use quorumfs::{
-    Cluster, ClusterBuilder, Compare, Discovery, Error, Extension, KvConfig, KvEvent, LeaveOptions,
-    Op, OpResult, ReadMode, Version,
+    Cluster, ClusterBuilder, Compare, DirSink, Discovery, Error, Extension, KvConfig, KvEvent,
+    LeaveOptions, Op, OpResult, ReadMode, Version,
 };
 use quorumfs_testkit::TestCa;
 
@@ -272,4 +272,67 @@ async fn leaving_nodes_hand_their_replicas_off() {
     c.leave_with(LeaveOptions { shrink: true }).await.unwrap();
     on_b.put("after", "both left").await.unwrap();
     assert_eq!(on_a.get("after").await.unwrap().unwrap().value, "both left");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_started_again_restores_its_namespaces_from_the_sink() {
+    let ca = TestCa::new();
+    let dir = std::env::temp_dir().join(format!("quorumfs-facade-sink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let with_sink = |zone: &str| {
+        builder(&ca, zone)
+            .snapshot_sink(DirSink::new(&dir).unwrap())
+            .snapshot_every(Duration::from_millis(200))
+    };
+    let a = with_sink("a").bootstrap().await.unwrap();
+    // A new cluster speaks the newest protocol its first node does.
+    assert_eq!(a.active_proto(), 2);
+    let seeds = Discovery::Static(vec![a.local_node().addr]);
+    let b = with_sink("b")
+        .discovery(seeds.clone())
+        .join()
+        .await
+        .unwrap();
+    let c = with_sink("c").discovery(seeds).join().await.unwrap();
+    let kv = a.kv("config", KvConfig::new(4 << 20)).await.unwrap();
+    let mut versions = Vec::new();
+    for i in 0..10 {
+        versions.push(kv.put(format!("k{i}"), i.to_string()).await.unwrap());
+    }
+    // The leader copies it within a few periods.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop((kv, a, b, c));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // A new cluster on the same sink: bootstrap restores the namespace.
+    let a = with_sink("a").bootstrap().await.unwrap();
+    let seeds = Discovery::Static(vec![a.local_node().addr]);
+    let b = with_sink("b")
+        .discovery(seeds.clone())
+        .join()
+        .await
+        .unwrap();
+    let c = with_sink("c").discovery(seeds).join().await.unwrap();
+    let kv = b.open_kv("config").await.unwrap();
+    for (i, version) in versions.iter().enumerate() {
+        let entry = tokio::time::timeout(Duration::from_secs(30), kv.get(format!("k{i}")))
+            .await
+            .expect("read in time")
+            .unwrap()
+            .expect("restored");
+        assert_eq!(
+            (&entry.value[..], entry.version),
+            (i.to_string().as_bytes(), *version)
+        );
+    }
+    let again = c.restore_namespace("config").await;
+    assert!(matches!(again, Err(Error::NamespaceExists)), "{again:?}");
+    let missing = c.restore_namespace("never").await;
+    assert!(matches!(missing, Err(Error::NotFound)), "{missing:?}");
+    for node in [c, b, a] {
+        node.leave_with(LeaveOptions { shrink: true })
+            .await
+            .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

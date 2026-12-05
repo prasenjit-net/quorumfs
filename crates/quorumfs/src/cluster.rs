@@ -45,6 +45,10 @@ pub struct ClusterBuilder {
     cache_partitions: u32,
     #[cfg(any(feature = "kv", feature = "volumes"))]
     store_memory: Option<u64>,
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    snapshot_sink: Option<Arc<dyn quorumfs_store::SnapshotSink>>,
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    snapshot_every: Duration,
 }
 
 impl fmt::Debug for ClusterBuilder {
@@ -113,6 +117,10 @@ impl ClusterBuilder {
             cache_partitions: 256,
             #[cfg(any(feature = "kv", feature = "volumes"))]
             store_memory: None,
+            #[cfg(any(feature = "kv", feature = "volumes"))]
+            snapshot_sink: None,
+            #[cfg(any(feature = "kv", feature = "volumes"))]
+            snapshot_every: Duration::from_secs(30),
         }
     }
 
@@ -249,6 +257,25 @@ impl ClusterBuilder {
         self.start(false).await
     }
 
+    /// Copy every namespace's snapshot to `sink` (from the node leading it, every
+    /// [`snapshot_every`](Self::snapshot_every)), so namespaces survive a restart of the
+    /// whole cluster: [`bootstrap`](Self::bootstrap) restores them all, losing only the
+    /// writes after the last copy. Give every node the same sink, such as a
+    /// [`DirSink`](crate::DirSink) on a shared directory.
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    pub fn snapshot_sink(mut self, sink: impl quorumfs_store::SnapshotSink) -> Self {
+        self.snapshot_sink = Some(Arc::new(sink));
+        self
+    }
+
+    /// How often a namespace's leader copies its snapshot to the sink, if it changed.
+    /// Default 30 s.
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    pub fn snapshot_every(mut self, every: Duration) -> Self {
+        self.snapshot_every = every;
+        self
+    }
+
     /// Start the first node of a new cluster, which fixes the cluster's profile.
     ///
     /// Call this on exactly one node. It first listens to gossip for a few seconds: if it
@@ -256,8 +283,20 @@ impl ClusterBuilder {
     /// rejoins its cluster. A cluster with another profile fails it with
     /// [`Error::ProfileMismatch`]. With discovery set, it also announces itself to the
     /// seeds, so a list of every node's address works for all of them.
+    ///
+    /// With a [`snapshot_sink`](Self::snapshot_sink), a node that starts a new cluster
+    /// then restores every namespace the sink holds, as
+    /// [`Cluster::restore_namespace`] does, before returning.
     pub async fn bootstrap(self) -> Result<Cluster, Error> {
-        self.start(true).await
+        #[cfg(any(feature = "kv", feature = "volumes"))]
+        let restore = self.snapshot_sink.is_some();
+        let cluster = self.start(true).await?;
+        #[cfg(any(feature = "kv", feature = "volumes"))]
+        // Only a node that started a new cluster: one that found its cluster joined it.
+        if restore && cluster.inner.inner.control.id() == quorumfs_control::bootstrap_id(1) {
+            cluster.restore_all().await?;
+        }
+        Ok(cluster)
     }
 
     async fn start(self, bootstrap: bool) -> Result<Cluster, Error> {
@@ -297,7 +336,11 @@ impl ClusterBuilder {
                 let budget = self.store_memory.ok_or_else(|| {
                     missing("store_memory, with Extension::Kv or Extension::Volumes,")
                 })?;
-                Some(quorumfs_store::StoreNodeSettings::new(budget))
+                Some(quorumfs_store::StoreNodeSettings {
+                    sink: self.snapshot_sink.clone(),
+                    sink_every: self.snapshot_every,
+                    ..quorumfs_store::StoreNodeSettings::new(budget)
+                })
             } else {
                 None
             };
@@ -505,6 +548,16 @@ impl Health {
     pub fn is_ready(&self) -> bool {
         self.node_lease
     }
+}
+
+/// What [`Cluster::force_recover_control`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ControlRecovery {
+    /// The cluster epoch the control group started again at.
+    pub cluster_epoch: u64,
+    /// The log index its state stands at: this node's last log entry.
+    pub index: u64,
 }
 
 /// How [`Cluster::leave_with`] hands off this node's duties.
@@ -828,12 +881,78 @@ impl Cluster {
             .await??)
     }
 
+    /// Create namespace `name` (a KV namespace or a volume) from its snapshot in the
+    /// builder's [`snapshot_sink`](ClusterBuilder::snapshot_sink), with the kind and settings
+    /// it had. One replica starts from the snapshot, then repair adds the others. Writes
+    /// after the snapshot was copied are gone; versions go on from the snapshot's.
+    ///
+    /// Fails with [`Error::NamespaceExists`] if the namespace exists, [`Error::NotFound`]
+    /// if the sink has no snapshot of it, and [`Error::Config`] without a sink.
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    pub async fn restore_namespace(&self, name: &str) -> Result<(), Error> {
+        let node = self.store_node()?;
+        let owned = name.to_owned();
+        self.on_runtime(async move { node.store_node().restore_namespace(&owned).await })
+            .await??;
+        Ok(())
+    }
+
+    /// Restore every namespace the snapshot sink holds that the cluster lacks; return
+    /// their names. [`ClusterBuilder::bootstrap`] does this for a new cluster.
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    pub async fn restore_all(&self) -> Result<Vec<String>, Error> {
+        let node = self.store_node()?;
+        Ok(self
+            .on_runtime(async move { node.store_node().restore_all().await })
+            .await??)
+    }
+
     #[cfg(any(feature = "kv", feature = "volumes"))]
     fn store_node(&self) -> Result<Arc<Inner>, Error> {
         match self.inner.inner.store {
             Some(_) => Ok(self.inner.inner.clone()),
             None => Err(Error::NotEnabled),
         }
+    }
+
+    /// Start the control group again from this node, a surviving control voter, after a
+    /// majority of the control voters was lost for good: name the lost voters'
+    /// processes in `assert_dead`. An explicit operator call; entries the lost voters
+    /// committed that this node lacks are gone.
+    ///
+    /// Refused with [`Error::ControlRecoveryRefused`] if gossip shows any process named,
+    /// if the voters not named may still form a majority, if this node isn't a voter, or
+    /// if not every node speaks protocol 2 yet. Otherwise the control group starts again
+    /// under the next cluster epoch, with this node as its only voter; every id and
+    /// fencing token from then on is higher than any before, so none is reused. The
+    /// processes named are evicted. No lease is granted for a node-lease TTL. Every
+    /// other node rejoins with a new Raft id, and repair adds voters back. Namespace
+    /// records the lost voters knew are restored from what nodes held; cache partitions
+    /// start empty under a new lineage.
+    pub async fn force_recover_control(
+        &self,
+        assert_dead: &[NodeId],
+    ) -> Result<ControlRecovery, Error> {
+        let inner = self.inner.inner.clone();
+        let dead: Vec<_> = assert_dead.iter().map(NodeId::process).collect();
+        let record = self
+            .inner
+            .host
+            .handle
+            .spawn(async move { inner.control.force_recover(&dead).await })
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        Ok(ControlRecovery {
+            cluster_epoch: record.cluster_epoch,
+            index: record.index,
+        })
+    }
+
+    /// The wire protocol version the cluster speaks, as this node last saw it. The
+    /// control leader raises it to the highest every member speaks: after a rolling
+    /// upgrade, once the last node runs the new version.
+    pub fn active_proto(&self) -> u16 {
+        self.inner.inner.control.active_proto()
     }
 
     /// Run `f` on the node's runtime; dropping the returned future cancels it.

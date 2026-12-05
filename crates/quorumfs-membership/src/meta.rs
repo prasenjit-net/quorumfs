@@ -21,8 +21,15 @@ pub struct ProtoRange {
 }
 
 impl ProtoRange {
-    /// What this build speaks.
-    pub const CURRENT: ProtoRange = ProtoRange { min: 1, max: 1 };
+    /// What this build speaks. Version 2 adds forced control recovery, snapshot-sink
+    /// restores and the control snapshot format that records recoveries; a cluster moves to
+    /// it once every member speaks it.
+    pub const CURRENT: ProtoRange = ProtoRange { min: 1, max: 2 };
+
+    /// Whether `version` is in the range.
+    pub fn contains(&self, version: u16) -> bool {
+        (self.min..=self.max).contains(&version)
+    }
 }
 
 /// What a node tells the cluster about itself, by gossip.

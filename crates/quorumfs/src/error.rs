@@ -105,6 +105,15 @@ pub enum Error {
     #[cfg(any(feature = "kv", feature = "volumes"))]
     #[error("recovery refused: {0}")]
     RecoveryRefused(String),
+    /// `force_recover_control` was refused: the control group may still have a majority,
+    /// a voter asserted dead is alive, this node isn't a control voter, or not every node
+    /// speaks protocol 2 yet.
+    #[error("control recovery refused: {0}")]
+    ControlRecoveryRefused(String),
+    /// `restore_namespace` found a namespace by that name already.
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    #[error("the namespace exists")]
+    NamespaceExists,
     /// A socket or runtime error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -144,6 +153,7 @@ impl From<ControlError> for Error {
             ControlError::Transport(e) => e.into(),
             ControlError::Config(msg) => Error::Config(msg),
             ControlError::Shutdown => Error::Shutdown,
+            ControlError::RecoveryRefused(why) => Error::ControlRecoveryRefused(why),
             other => Error::Control(other.to_string()),
         }
     }

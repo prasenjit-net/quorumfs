@@ -499,6 +499,28 @@ impl ControlExtension for CacheState {
         ExtId::CACHE
     }
 
+    fn fresh(&self) -> Box<dyn ControlExtension> {
+        Box::new(CacheState::new())
+    }
+
+    /// The lost voters may have moved partitions this table doesn't know of, so no copy's
+    /// data can be trusted to be the latest: every assigned partition starts a new lineage
+    /// under the new epoch, empty, with its primary as the only in-sync copy. Nodes adopt
+    /// the table at once: its generation jumps past any the old epoch reached.
+    fn recovered(&mut self, ctx: &ApplyContext) {
+        self.state.generation = ctx.cluster_epoch << 48;
+        let epoch = ctx.unique_id();
+        for info in &mut self.state.table {
+            if info.copies.is_empty() {
+                continue;
+            }
+            info.epoch = epoch;
+            info.lineage = epoch;
+            info.in_sync = info.copies.first().copied().into_iter().collect();
+            info.joining = None;
+        }
+    }
+
     fn apply(&mut self, ctx: &ApplyContext, payload: &[u8]) -> Result<Vec<u8>, ApplyError> {
         let op: CacheOp = postcard::from_bytes(payload)
             .map_err(|e| ApplyError(format!("undecodable cache entry: {e}")))?;
@@ -542,11 +564,11 @@ impl ControlExtension for CacheState {
         Ok(postcard::to_stdvec(&reply).expect("cache replies encode"))
     }
 
-    fn snapshot_format(&self) -> u16 {
+    fn snapshot_format(&self, _proto: u16) -> u16 {
         SNAPSHOT_FORMAT
     }
 
-    fn snapshot(&self) -> Vec<u8> {
+    fn snapshot(&self, _proto: u16) -> Vec<u8> {
         postcard::to_stdvec(&self.state).expect("cache state encodes")
     }
 

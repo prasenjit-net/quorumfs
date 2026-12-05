@@ -17,8 +17,9 @@ use tokio::time::Instant;
 use crate::extension::ControlExtension;
 use crate::lease::{Lease, LeaseShared};
 use crate::rpc::{CONTROL_SERVICE, Request, Response};
-use crate::state::bootstrap_id;
+use crate::state::{PROTO_RECOVERY, bootstrap_id, id_epoch};
 use crate::{ControlEntry, ControlReply, ControlState, Rejection};
+use quorumfs_membership::ProtoRange;
 
 /// How long to wait before asking the control group again after a failed request.
 pub(crate) const RETRY: Duration = Duration::from_millis(200);
@@ -59,6 +60,11 @@ pub struct ControlSettings {
     pub reconcile_every: Duration,
     /// Raft timing for the control group.
     pub group: GroupSettings,
+    /// The wire protocol versions this node speaks. The control leader raises the
+    /// cluster's active version to the highest every member speaks, and refuses a node
+    /// that doesn't speak the active one. Only tests set anything but
+    /// [`ProtoRange::CURRENT`], to stand in for older builds.
+    pub proto: ProtoRange,
 }
 
 impl ControlSettings {
@@ -78,6 +84,7 @@ impl ControlSettings {
                 name: "control".into(),
                 ..GroupSettings::default()
             },
+            proto: ProtoRange::CURRENT,
         }
     }
 }
@@ -109,6 +116,10 @@ pub enum ControlError {
     /// This node's control duties have stopped, after `leave()` or `shutdown()`.
     #[error("control has shut down")]
     Shutdown,
+    /// `force_recover` was refused: the control group may still have a majority, a voter
+    /// asserted dead is alive, or this node can't recover it.
+    #[error("control recovery refused: {0}")]
+    RecoveryRefused(String),
     /// Membership failed.
     #[error(transparent)]
     Membership(MembershipError),
@@ -182,7 +193,13 @@ pub(crate) struct Inner<T> {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) process: ProcessId,
     data_addr: SocketAddr,
-    group: Group<ControlState>,
+    /// This node's replica. Replaced when the control group starts again under a new
+    /// cluster epoch: the replica restarts under a new Raft id.
+    group: watch::Sender<Arc<Group<ControlState>>>,
+    router: GroupRouter,
+    /// After a forced recovery, on the survivor: no lease is granted before then, by the
+    /// local clock, so every holder the lost leader knew of has seen its lease end.
+    grant_hold: Mutex<Option<Duration>>,
     leader_hint: Mutex<Option<SocketAddr>>,
     leader: Mutex<LeaderState>,
     /// This node's own node lease.
@@ -206,7 +223,7 @@ pub struct Control<T: Transport> {
 impl<T: Transport> std::fmt::Debug for Control<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Control")
-            .field("id", &self.inner.group.id())
+            .field("id", &self.inner.group().id())
             .field("process", &self.inner.process)
             .finish_non_exhaustive()
     }
@@ -393,7 +410,9 @@ impl<T: Transport> Control<T> {
             transport,
             clock,
             process,
-            group,
+            group: watch::channel(Arc::new(group)).0,
+            router: router.clone(),
+            grant_hold: Mutex::new(None),
             leader_hint: hint,
             leader: Mutex::new(LeaderState::default()),
             lease: watch::channel(NodeLease::default()).0,
@@ -403,7 +422,7 @@ impl<T: Transport> Control<T> {
         let incoming = match inner.transport.serve(CONTROL_SERVICE) {
             Ok(incoming) => incoming,
             Err(e) => {
-                inner.group.shutdown().await;
+                inner.group().shutdown().await;
                 return Err(e.into());
             }
         };
@@ -440,7 +459,7 @@ impl<T: Transport> Control<T> {
         };
         loop {
             match group.write(init.encode()).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => break,
                 // The election of the single voter is still under way.
                 Err(GroupError::NotLeader { .. }) => {
                     tokio::time::sleep(Duration::from_millis(50)).await
@@ -448,11 +467,20 @@ impl<T: Transport> Control<T> {
                 Err(e) => return Err(e.into()),
             }
         }
+        // A new cluster speaks the newest version its first node does; nodes that don't
+        // speak it can't join. A cluster upgraded node by node raises it later.
+        if settings.proto.max > crate::INITIAL_PROTO {
+            let raise = ControlEntry::SetProto {
+                version: settings.proto.max,
+            };
+            group.write(raise.encode()).await?;
+        }
+        Ok(())
     }
 
     /// This node's Raft id in the control group.
     pub fn id(&self) -> RaftNodeId {
-        self.inner.group.id()
+        self.inner.group().id()
     }
 
     /// This node's process id.
@@ -462,12 +490,12 @@ impl<T: Transport> Control<T> {
 
     /// The control group's membership and leadership, as this node last saw them.
     pub fn status(&self) -> GroupStatus {
-        self.inner.group.status()
+        self.inner.group().status()
     }
 
     /// Read this replica's state. Only voters' replicas are kept up to date.
     pub fn read<R>(&self, f: impl FnOnce(&ControlState) -> R) -> R {
-        self.inner.group.read(f)
+        self.inner.group().read(f)
     }
 
     /// Whether this node's node lease is valid now.
@@ -565,7 +593,7 @@ impl<T: Transport> Control<T> {
     /// The leases this process holds, by name and token, as this replica last saw them.
     /// Only voters' replicas are kept up to date.
     pub fn lease_record(&self, name: &str) -> Option<crate::LeaseRecord> {
-        self.inner.group.read(|s| s.lease(name).cloned())
+        self.inner.group().read(|s| s.lease(name).cloned())
     }
 
     /// How long a node lease lasts after a renewal.
@@ -582,6 +610,126 @@ impl<T: Transport> Control<T> {
     pub async fn write(&self, entry: ControlEntry) -> Result<ControlReply, ControlError> {
         self.check_running()?;
         self.inner.write(&entry).await
+    }
+
+    /// The cluster's active wire protocol version, as this replica last saw it: 0 before
+    /// it knows the cluster.
+    pub fn active_proto(&self) -> u16 {
+        self.inner.group().read(ControlState::active_proto)
+    }
+
+    /// The cluster epoch this replica belongs to: the top bits of its Raft id.
+    pub fn cluster_epoch(&self) -> u64 {
+        id_epoch(self.inner.group().id())
+    }
+
+    /// Start the control group again from this node's replica, after a majority of its
+    /// voters was lost for good. An explicit operator call, on a surviving voter: entries
+    /// the lost voters committed that this replica lacks are gone.
+    ///
+    /// Refused unless this node is a voter, the cluster speaks protocol 2, and the voters
+    /// that may be alive (this one, and any not named in `assert_dead`) are fewer than a
+    /// majority; and refused if gossip shows any process named in `assert_dead`. A voter
+    /// whose process already exited counts as lost. Otherwise:
+    ///
+    /// - this replica stops, and its state, with every entry in its log applied, becomes
+    ///   the state of a new one-voter group under the next cluster epoch, which this node
+    ///   leads under that epoch's bootstrap id. Ids, lease tokens and every other id the
+    ///   control group hands out carry the epoch in their top bits, so none is reused;
+    /// - the processes named are evicted;
+    /// - this node grants no lease for a node-lease TTL, by which time every holder the
+    ///   lost leader knew of has seen its lease end; leases it knows of count as renewed
+    ///   when it took over;
+    /// - every other node sees the new epoch in gossip, takes a new id and joins the new
+    ///   group, and repair adds voters back;
+    /// - extensions reconcile: their state is made safe to go on from, and nodes report
+    ///   what they hold.
+    pub async fn force_recover(
+        &self,
+        assert_dead: &[ProcessId],
+    ) -> Result<crate::RecoveryRecord, ControlError> {
+        use quorumfs_raft::StateMachine;
+        self.check_running()?;
+        let refuse = |why: String| Err(ControlError::RecoveryRefused(why));
+        let inner = &self.inner;
+        let old = inner.group();
+        let status = old.status();
+        let me = old.id();
+        if !status.voters.contains(&me) {
+            return refuse("this node isn't a control voter".into());
+        }
+        let (voters, active) = old.read(|s| {
+            let voters: Vec<(RaftNodeId, Option<ProcessId>)> = status
+                .voters
+                .iter()
+                .map(|v| (*v, s.process_of(*v)))
+                .collect();
+            (voters, s.active_proto())
+        });
+        if active < PROTO_RECOVERY {
+            return refuse(format!(
+                "the cluster speaks protocol {active}; recovery needs {PROTO_RECOVERY}"
+            ));
+        }
+        let visible: HashSet<ProcessId> = inner
+            .membership
+            .members()
+            .into_iter()
+            .map(|m| m.id.process())
+            .collect();
+        let mut lost = Vec::new();
+        let mut maybe_alive = 1;
+        for (voter, process) in &voters {
+            if *voter == me {
+                continue;
+            }
+            match process {
+                Some(p) if assert_dead.contains(p) => {
+                    if visible.contains(p) {
+                        return refuse(format!("{p} is alive: gossip shows it"));
+                    }
+                    lost.push(*p);
+                }
+                // Its process exited: a restart took a new id.
+                None => {}
+                Some(_) => maybe_alive += 1,
+            }
+        }
+        if maybe_alive * 2 > voters.len() {
+            return refuse(format!(
+                "{maybe_alive} of the {} voters may be alive: the group may still have a majority",
+                voters.len()
+            ));
+        }
+
+        // It stops applying first, so its state and log stay put.
+        old.shutdown().await;
+        let config = |ApplyError(e)| ControlError::Config(e);
+        let mut state = old.read(ControlState::fresh);
+        state
+            .restore(&old.read(StateMachine::snapshot))
+            .map_err(config)?;
+        let mut index = old.applied_index().unwrap_or(0);
+        for (i, command) in old.unapplied() {
+            state.apply(i, &command).map_err(config)?;
+            index = index.max(i);
+        }
+        index = index.max(status.last_log.unwrap_or(0));
+        let epoch = state.recover(inner.process, &lost, index).map_err(config)?;
+        let record = state
+            .core()
+            .recoveries
+            .last()
+            .cloned()
+            .expect("just recorded");
+        let snapshot = state.snapshot();
+        let group = inner.new_replica(bootstrap_id(epoch)).await?;
+        group.seed(inner.data_addr, index, snapshot).await?;
+        *inner.grant_hold.lock().expect("grant hold lock") =
+            Some(inner.clock.now() + inner.settings.node_lease_ttl);
+        inner.swap_group(group).await;
+        tracing::warn!(epoch, index, ?lost, "control group recovered");
+        Ok(record)
     }
 
     fn check_running(&self) -> Result<(), ControlError> {
@@ -606,9 +754,9 @@ impl<T: Transport> Control<T> {
             shrink,
         };
         loop {
-            let status = inner.group.status();
-            let member = status.voters.contains(&inner.group.id())
-                || status.learners.contains(&inner.group.id());
+            let status = inner.group().status();
+            let member = status.voters.contains(&inner.group().id())
+                || status.learners.contains(&inner.group().id());
             if !member && status.leader.is_some() {
                 break;
             }
@@ -662,7 +810,7 @@ impl<T: Transport> Control<T> {
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
-        self.inner.group.shutdown().await;
+        self.inner.group().shutdown().await;
     }
 
     /// Stop at once, as a crash would: no hand-off, no goodbye.
@@ -673,13 +821,131 @@ impl<T: Transport> Control<T> {
             task.abort();
         }
         let inner = self.inner.clone();
-        tokio::spawn(async move { inner.group.shutdown().await });
+        tokio::spawn(async move { inner.group().shutdown().await });
     }
 }
 
 impl<T: Transport> Inner<T> {
     fn leader_state(&self) -> MutexGuard<'_, LeaderState> {
         self.leader.lock().expect("leader state lock")
+    }
+
+    /// This node's current control replica.
+    pub(crate) fn group(&self) -> Arc<Group<ControlState>> {
+        self.group.borrow().clone()
+    }
+
+    /// Replace this node's replica with `group`, which runs under a new Raft id, and
+    /// publish the new id.
+    async fn swap_group(&self, group: Group<ControlState>) {
+        let id = group.id();
+        let old = self.group.send_replace(Arc::new(group));
+        old.shutdown().await;
+        if let Err(e) = self
+            .membership
+            .update_meta_with(move |m| m.raft_id = Some(id))
+            .await
+        {
+            tracing::warn!(error = %e, "publishing the new Raft id");
+        }
+    }
+
+    /// A new, empty replica of the control group under `id`.
+    async fn new_replica(&self, id: RaftNodeId) -> Result<Group<ControlState>, ControlError> {
+        let state = self.group().read(ControlState::fresh);
+        Ok(Group::start(
+            GroupId::Control,
+            id,
+            state,
+            self.transport.clone(),
+            &self.router,
+            self.settings.group.clone(),
+        )
+        .await?)
+    }
+
+    /// Follow a forced recovery: once gossip shows a control member under a newer cluster
+    /// epoch than this node's id, ask that group's leader for a new id and start a new
+    /// replica under it. The old replica's group is gone.
+    async fn follow_recovery(&self) -> Result<(), ControlError> {
+        let mine = id_epoch(self.group().id());
+        let newer: Vec<SocketAddr> = control_peers(&self.membership)
+            .into_iter()
+            .filter(|(id, _)| id_epoch(*id) > mine)
+            .map(|(_, addr)| addr)
+            .collect();
+        if newer.is_empty() {
+            return Ok(());
+        }
+        let body = Bytes::from(
+            Request::AllocateId {
+                process: self.process,
+            }
+            .encode(),
+        );
+        let mut queue: std::collections::VecDeque<SocketAddr> = newer.into();
+        let mut tried = HashSet::new();
+        while let Some(to) = queue.pop_front() {
+            if !tried.insert(to) {
+                continue;
+            }
+            let Ok(reply) = self
+                .transport
+                .request(to, CONTROL_SERVICE, body.clone(), self.settings.rpc_timeout)
+                .await
+            else {
+                continue;
+            };
+            match postcard::from_bytes::<Response>(&reply) {
+                Ok(Response::Id(id)) if id_epoch(id) > mine => {
+                    tracing::warn!(id, "the control group was recovered: rejoining it");
+                    let group = self.new_replica(id).await?;
+                    self.swap_group(group).await;
+                    *self.leader_hint.lock().expect("hint lock") = Some(to);
+                    return Ok(());
+                }
+                Ok(Response::NotLeader {
+                    leader: Some(leader),
+                }) => queue.push_front(leader),
+                Ok(Response::Rejected(reason)) => {
+                    return Err(ControlError::Rejected(reason));
+                }
+                _ => {}
+            }
+        }
+        Err(ControlError::Unavailable(
+            "no leader of the recovered control group answered".into(),
+        ))
+    }
+
+    /// On the leader: raise the active protocol version to the highest every member of
+    /// the cluster speaks, if that is above it.
+    async fn raise_proto(&self) -> Result<(), ControlError> {
+        let active = self.group().read(ControlState::active_proto);
+        if active == 0 {
+            return Ok(());
+        }
+        let mut common = self.settings.proto;
+        for member in self.membership.members() {
+            let Some(meta) = member.meta else {
+                // Not known well enough yet: wait for its metadata.
+                return Ok(());
+            };
+            common.min = common.min.max(meta.proto.min);
+            common.max = common.max.min(meta.proto.max);
+        }
+        if common.max > active && common.min <= common.max {
+            tracing::info!(
+                from = active,
+                to = common.max,
+                "raising the active protocol version"
+            );
+            self.write(&ControlEntry::SetProto {
+                version: common.max,
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     fn node_lease_valid(&self) -> bool {
@@ -720,13 +986,13 @@ impl<T: Transport> Inner<T> {
     }
 
     async fn write(&self, entry: &ControlEntry) -> Result<ControlReply, ControlError> {
-        let (_, reply) = self.group.write(entry.encode()).await?;
+        let (_, reply) = self.group().write(entry.encode()).await?;
         ControlReply::decode(&reply).map_err(|ApplyError(e)| ControlError::Config(e))
     }
 
     /// Ask the leader: this node itself if it leads, else over the transport.
     pub(crate) async fn request(&self, request: &Request) -> Result<Response, ControlError> {
-        let status = self.group.status();
+        let status = self.group().status();
         if status.is_leader {
             return Ok(self.handle(request.clone()).await);
         }
@@ -816,7 +1082,7 @@ impl<T: Transport> Inner<T> {
     }
 
     async fn handle(&self, request: Request) -> Response {
-        let status = self.group.status();
+        let status = self.group().status();
         if !status.is_leader {
             return Response::NotLeader {
                 leader: Self::leader_addr(&status),
@@ -824,6 +1090,24 @@ impl<T: Transport> Inner<T> {
         }
         match request {
             Request::AllocateId { process } => {
+                let active = self.group().read(ControlState::active_proto);
+                let range = self
+                    .membership
+                    .members()
+                    .into_iter()
+                    .find(|m| m.id.process() == process)
+                    .and_then(|m| m.meta)
+                    .map(|meta| meta.proto);
+                match range {
+                    None => return Response::Retry("not known by gossip yet".into()),
+                    Some(range) if active > 0 && !range.contains(active) => {
+                        return Response::Rejected(format!(
+                            "the cluster speaks protocol {active}; {process} speaks {}..={}",
+                            range.min, range.max
+                        ));
+                    }
+                    Some(_) => {}
+                }
                 match self.write(&ControlEntry::AllocateId { process }).await {
                     Ok(ControlReply::Id(id)) => Response::Id(id),
                     Ok(ControlReply::Rejected(Rejection::NotInitialized)) => {
@@ -838,7 +1122,7 @@ impl<T: Transport> Inner<T> {
                 }
             }
             Request::RenewLease { process } => {
-                let known = self.group.read(|s| s.raft_id(&process).is_some());
+                let known = self.group().read(|s| s.raft_id(&process).is_some());
                 if !known {
                     return Response::Rejected(format!("{process} has no Raft id"));
                 }
@@ -854,7 +1138,7 @@ impl<T: Transport> Inner<T> {
                 name,
                 token,
             } => {
-                let current = self.group.read(|s| s.lease(&name).cloned());
+                let current = self.group().read(|s| s.lease(&name).cloned());
                 match current {
                     Some(r) if r.token == token && r.holder == process => {
                         self.confirm(Renew::Lease { name, token }).await
@@ -884,7 +1168,7 @@ impl<T: Transport> Inner<T> {
                 }
             }
             Request::Leave { process, shrink } => {
-                let Some(id) = self.group.read(|s| s.raft_id(&process)) else {
+                let Some(id) = self.group().read(|s| s.raft_id(&process)) else {
                     return Response::Left;
                 };
                 let mut state = self.leader_state();
@@ -912,10 +1196,18 @@ impl<T: Transport> Inner<T> {
     /// by `process` itself.
     async fn handle_lead(&self, process: ProcessId, name: String, ttl_ms: u64) -> Response {
         let (known, record) = self
-            .group
+            .group()
             .read(|s| (s.raft_id(&process).is_some(), s.lease(&name).cloned()));
         if !known {
             return Response::Rejected(format!("{process} has no Raft id"));
+        }
+        let hold = *self.grant_hold.lock().expect("grant hold lock");
+        if let Some(hold) = hold {
+            let left = left_until(hold, self.clock.now());
+            if !left.is_zero() {
+                let ms = u64::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u64::MAX);
+                return Response::Taken { retry_after_ms: ms };
+            }
         }
         let expected = {
             let mut state = self.leader_state();
@@ -978,7 +1270,7 @@ impl<T: Transport> Inner<T> {
             }
             // Also applies everything committed before: a lease grant committed under an
             // earlier leader is visible below.
-            let confirmed = self.group.ensure_leader().await;
+            let confirmed = self.group().ensure_leader().await;
             let now = self.clock.now();
             let mut state = self.leader_state();
             for (renew, reply) in batch {
@@ -990,7 +1282,7 @@ impl<T: Transport> Inner<T> {
                             Response::Renewed
                         }
                         Renew::Lease { name, token } => {
-                            let current = self.group.read(|s| s.lease(&name).map(|l| l.token));
+                            let current = self.group().read(|s| s.lease(&name).map(|l| l.token));
                             if current == Some(token)
                                 && !state.revoked.contains(&(name.clone(), token))
                             {
@@ -1013,7 +1305,8 @@ impl<T: Transport> Inner<T> {
 
     /// Reset the leader's volatile state whenever this node becomes leader.
     async fn track_leadership(self: Arc<Self>) {
-        let mut status = self.group.watch();
+        let mut groups = self.group.subscribe();
+        let mut status = groups.borrow_and_update().watch();
         let mut was_leader = false;
         loop {
             let is_leader = status.borrow_and_update().is_leader;
@@ -1024,12 +1317,26 @@ impl<T: Transport> Inner<T> {
                     // Every lease counts as renewed now: never judge one expired before its
                     // holder would.
                     state.since = Some(self.clock.now());
-                    tracing::info!(id = self.group.id(), "became control leader");
+                    tracing::info!(id = self.group().id(), "became control leader");
                 }
                 was_leader = is_leader;
             }
-            if status.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = status.changed() => {
+                    if changed.is_err() {
+                        // This replica stopped: wait for the next one, if any.
+                        if groups.changed().await.is_err() {
+                            return;
+                        }
+                        status = groups.borrow_and_update().watch();
+                    }
+                }
+                changed = groups.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    status = groups.borrow_and_update().watch();
+                }
             }
         }
     }
@@ -1072,6 +1379,9 @@ impl<T: Transport> Inner<T> {
     async fn reconcile_loop(self: Arc<Self>) {
         loop {
             tokio::time::sleep(self.settings.reconcile_every).await;
+            if let Err(e) = self.follow_recovery().await {
+                tracing::debug!(error = %e, "following a control recovery");
+            }
             // A membership change that never completes must not stop repair for good.
             match tokio::time::timeout(RECONCILE_TIMEOUT, self.reconcile()).await {
                 Ok(Ok(())) => {}
@@ -1087,14 +1397,25 @@ impl<T: Transport> Inner<T> {
     /// has exited, or that has been unreachable for `replace_after`; grow to `voters`;
     /// move a voter out of a zone that holds two when a free zone has a live node.
     async fn reconcile(&self) -> Result<(), ControlError> {
-        let status = self.group.status();
+        let status = self.group().status();
         if !status.is_leader {
             return Ok(());
         }
-        let me = self.group.id();
-        let processes: BTreeMap<RaftNodeId, ProcessId> = self
-            .group
-            .read(|s| s.core().ids.iter().map(|(p, id)| (*id, *p)).collect());
+        let me = self.group().id();
+        if let Err(e) = self.raise_proto().await {
+            tracing::debug!(error = %e, "raising the protocol version");
+        }
+        // Ids from an earlier epoch belong to processes that haven't rejoined since a
+        // forced recovery: their replicas can't join this group.
+        let epoch = id_epoch(me);
+        let processes: BTreeMap<RaftNodeId, ProcessId> = self.group().read(|s| {
+            s.core()
+                .ids
+                .iter()
+                .filter(|(_, id)| id_epoch(**id) == epoch)
+                .map(|(p, id)| (*id, *p))
+                .collect()
+        });
 
         // Live nodes with a current Raft id: (data address, zone).
         let mut live: BTreeMap<RaftNodeId, (SocketAddr, Option<String>)> = BTreeMap::new();
@@ -1134,7 +1455,9 @@ impl<T: Transport> Inner<T> {
 
         // A learner at the start of a round is left over from an interrupted change.
         if !status.learners.is_empty() {
-            self.group.remove_learners(status.learners.clone()).await?;
+            self.group()
+                .remove_learners(status.learners.clone())
+                .await?;
             return Ok(());
         }
 
@@ -1189,7 +1512,7 @@ impl<T: Transport> Inner<T> {
                     .find(|v| live.contains_key(v) && !replace.iter().any(|(r, _)| r == *v))
             {
                 tracing::info!(to, "control leader leaving: transferring leadership");
-                self.group.transfer_leader(to).await?;
+                self.group().transfer_leader(to).await?;
                 return Ok(());
             }
             if let Some(new) = pick(&staying) {
@@ -1197,7 +1520,7 @@ impl<T: Transport> Inner<T> {
                 self.promote(new, &live, staying).await?;
             } else if may_shrink && !staying.is_empty() {
                 tracing::info!(out, "removing a control voter with no replacement");
-                self.group.change_voters(staying).await?;
+                self.group().change_voters(staying).await?;
             }
             return Ok(());
         }
@@ -1240,7 +1563,7 @@ impl<T: Transport> Inner<T> {
         mut staying: BTreeSet<RaftNodeId>,
     ) -> Result<(), ControlError> {
         let (addr, _) = live[&new];
-        let added = tokio::time::timeout(CATCH_UP_TIMEOUT, self.group.add_learner(new, addr))
+        let added = tokio::time::timeout(CATCH_UP_TIMEOUT, self.group().add_learner(new, addr))
             .await
             .map_err(|_| ControlError::Unavailable(format!("learner {new} didn't catch up")))
             .and_then(|added| added.map_err(ControlError::from));
@@ -1250,7 +1573,7 @@ impl<T: Transport> Inner<T> {
             return Err(e);
         }
         staying.insert(new);
-        self.group.change_voters(staying).await?;
+        self.group().change_voters(staying).await?;
         Ok(())
     }
 }
