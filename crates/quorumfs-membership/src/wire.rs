@@ -10,7 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
