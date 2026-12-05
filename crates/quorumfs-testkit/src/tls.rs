@@ -1,6 +1,6 @@
 use quorumfs_transport::{DEFAULT_SERVER_NAME, TlsConfig};
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
 
 /// A node's certificate, key and cluster CA, as PEM.
@@ -16,8 +16,7 @@ pub struct NodePem {
 
 /// A throwaway cluster CA for tests.
 pub struct TestCa {
-    cert: Certificate,
-    key: KeyPair,
+    ca: CertifiedIssuer<'static, KeyPair>,
 }
 
 impl TestCa {
@@ -26,8 +25,8 @@ impl TestCa {
         let key = KeyPair::generate().expect("key generation");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let cert = params.self_signed(&key).expect("CA certificate");
-        Self { cert, key }
+        let ca = CertifiedIssuer::self_signed(params, key).expect("CA certificate");
+        Self { ca }
     }
 
     /// A node certificate carrying the default server name.
@@ -39,13 +38,11 @@ impl TestCa {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let cert = params
-            .signed_by(&key, &self.cert, &self.key)
-            .expect("node certificate");
+        let cert = params.signed_by(&key, &self.ca).expect("node certificate");
         NodePem {
             cert: cert.pem(),
             key: key.serialize_pem(),
-            ca: self.cert.pem(),
+            ca: self.ca.pem(),
         }
     }
 

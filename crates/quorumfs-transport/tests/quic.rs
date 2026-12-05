@@ -8,7 +8,7 @@ use quorumfs_transport::{
     Handshake, QuicTransport, ServiceId, TlsConfig, Transport, TransportError,
 };
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
 
 const ECHO: ServiceId = ServiceId(7);
@@ -16,8 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A cluster CA that issues node certificates.
 struct Ca {
-    cert: Certificate,
-    key: KeyPair,
+    ca: CertifiedIssuer<'static, KeyPair>,
 }
 
 impl Ca {
@@ -25,8 +24,9 @@ impl Ca {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let cert = params.self_signed(&key).unwrap();
-        Self { cert, key }
+        Self {
+            ca: CertifiedIssuer::self_signed(params, key).unwrap(),
+        }
     }
 
     fn node_tls(&self, name: &str) -> TlsConfig {
@@ -36,8 +36,8 @@ impl Ca {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
-        TlsConfig::from_pem(cert.pem(), key.serialize_pem(), self.cert.pem()).unwrap()
+        let cert = params.signed_by(&key, &self.ca).unwrap();
+        TlsConfig::from_pem(cert.pem(), key.serialize_pem(), self.ca.pem()).unwrap()
     }
 }
 
