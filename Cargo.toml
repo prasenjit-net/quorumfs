@@ -36,8 +36,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-pki-types = { version = "1.9", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 # Foca 2.0 takes a rand 0.10 generator.
 rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 thiserror = "2"
@@ -52,7 +52,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Model tests of state machines (dev only).
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Certificate generation: the dev-insecure feature and tests.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
