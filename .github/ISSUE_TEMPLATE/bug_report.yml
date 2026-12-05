@@ -1,0 +1,36 @@
+name: Bug report
+description: Something doesn't behave as DESIGN.md or the docs say.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: A minimal program, test or steps. A failing `quorumfs-testkit` simulation test is ideal.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: quorumfs commit or version, enabled features, and `rustc --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: cluster
+    attributes:
+      label: Cluster
+      description: Number of nodes, profile (extensions), discovery method, and any faults involved (crashes, partitions, pauses).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant `tracing` output, if any.
+      render: text
