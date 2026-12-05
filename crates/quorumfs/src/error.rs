@@ -47,7 +47,7 @@ pub enum Error {
     Timeout,
     /// Fewer nodes can hold a copy than the cache's or namespace's `replicas`: too few
     /// nodes, or too few with room in their `cache_memory` or `store_memory`.
-    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[cfg(any(feature = "cache", feature = "kv", feature = "volumes"))]
     #[error("fewer nodes can take a copy than the replicas asked for")]
     NotEnoughReplicas,
     /// The nodes' cache memory can't hold the cache's `max_bytes` times its `replicas`.
@@ -56,16 +56,16 @@ pub enum Error {
     NotEnoughCapacity,
     /// The key plus value is larger than the cache's `max_entry_bytes`, or a write's data
     /// is larger than the namespace's `max_write_bytes`.
-    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[cfg(any(feature = "cache", feature = "kv", feature = "volumes"))]
     #[error("larger than the cache's max_entry_bytes or the namespace's max_write_bytes")]
     TooLarge,
     /// No cache or namespace by that name.
-    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[cfg(any(feature = "cache", feature = "kv", feature = "volumes"))]
     #[error("no such cache or namespace")]
     NotFound,
     /// The cache or namespace exists with other settings, or the namespace as another
     /// kind.
-    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[cfg(any(feature = "cache", feature = "kv", feature = "volumes"))]
     #[error("it exists with other settings")]
     ConfigMismatch,
     /// `put_if` found another version.
@@ -75,28 +75,34 @@ pub enum Error {
         /// The entry's version; `None` if absent.
         current: Option<crate::CacheVersion>,
     },
-    /// A KV `put_if` or `delete_if` found the key at another version.
-    #[cfg(feature = "kv")]
-    #[error("version mismatch: the key is at {current:?}")]
-    KvVersionMismatch {
-        /// The key's version; `None` if absent.
+    /// A conditional write to a KV namespace or a volume (`put_if`, `delete_if`,
+    /// `write_if`) found the key or file at another version.
+    #[cfg(any(feature = "kv", feature = "volumes"))]
+    #[error("version mismatch: it is at {current:?}")]
+    NamespaceVersionMismatch {
+        /// The key's or file's version; `None` if absent.
         current: Option<crate::Version>,
     },
+    /// The path breaks the volume path rules: UTF-8, `/`-separated, no leading `/`, no
+    /// empty, `.` or `..` segments, 1 to 1,024 bytes.
+    #[cfg(feature = "volumes")]
+    #[error("invalid path")]
+    InvalidPath,
     /// The key is empty or longer than 1024 bytes.
-    #[cfg(any(feature = "cache", feature = "kv"))]
+    #[cfg(any(feature = "cache", feature = "kv", feature = "volumes"))]
     #[error("invalid key")]
     InvalidKey,
     /// The write would take the namespace past its `max_bytes`.
-    #[cfg(feature = "kv")]
+    #[cfg(any(feature = "kv", feature = "volumes"))]
     #[error("the namespace's max_bytes would be exceeded")]
     QuotaExceeded,
     /// A newer lease holder has written to the namespace with a higher fencing token.
-    #[cfg(feature = "kv")]
+    #[cfg(any(feature = "kv", feature = "volumes"))]
     #[error("fenced by a newer lease holder")]
     Fenced,
     /// `force_recover` was refused: a majority of the namespace's replicas is alive (the
     /// caller may be cut off from them), or none is.
-    #[cfg(feature = "kv")]
+    #[cfg(any(feature = "kv", feature = "volumes"))]
     #[error("recovery refused: {0}")]
     RecoveryRefused(String),
     /// A socket or runtime error.

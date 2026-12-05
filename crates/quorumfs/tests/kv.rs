@@ -134,7 +134,7 @@ async fn conditional_writes_transactions_fences_and_watches() {
     let v1 = on_a.put_if("jobs/lock", None, "a").await.unwrap();
     let taken = on_b.put_if("jobs/lock", None, "b").await;
     assert!(
-        matches!(taken, Err(Error::KvVersionMismatch { current: Some(v) }) if v == v1),
+        matches!(taken, Err(Error::NamespaceVersionMismatch { current: Some(v) }) if v == v1),
         "{taken:?}"
     );
     let v2 = on_b.put_if("jobs/lock", Some(v1), "b").await.unwrap();

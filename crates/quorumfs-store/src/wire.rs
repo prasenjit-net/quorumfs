@@ -62,6 +62,44 @@ pub(crate) enum Request {
         after: Option<u64>,
         wait_ms: u64,
     },
+    /// Read up to `len` bytes of a key's value from `offset`.
+    Read {
+        ns: u64,
+        epoch: u64,
+        key: Bytes,
+        offset: u64,
+        len: u64,
+        mode: ReadMode,
+    },
+    /// List up to `limit` keys under `prefix`, after `after`, without their values.
+    List {
+        ns: u64,
+        epoch: u64,
+        prefix: Bytes,
+        after: Option<Bytes>,
+        limit: u32,
+        mode: ReadMode,
+    },
+}
+
+/// A piece of a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Piece {
+    pub(crate) data: Bytes,
+    pub(crate) version: Version,
+    /// The whole value's length.
+    pub(crate) len: u64,
+}
+
+/// A listed key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    /// The key.
+    pub key: Bytes,
+    /// Its version.
+    pub version: Version,
+    /// Its value's length in bytes.
+    pub len: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,6 +190,17 @@ pub(crate) enum Response {
         through: u64,
         resync: bool,
     },
+    /// A piece of a value, if the key is present.
+    Piece {
+        found: Option<Piece>,
+        revision: u64,
+    },
+    /// Listed keys.
+    Keys {
+        keys: Vec<KeyInfo>,
+        more: bool,
+        revision: u64,
+    },
 }
 
 impl Request {
@@ -163,7 +212,9 @@ impl Request {
             | Request::Scan { epoch, .. }
             | Request::Survivor { epoch, .. }
             | Request::Range { epoch, .. }
-            | Request::Watch { epoch, .. } => *epoch = to,
+            | Request::Watch { epoch, .. }
+            | Request::Read { epoch, .. }
+            | Request::List { epoch, .. } => *epoch = to,
             Request::Table { .. } | Request::Leader(_) => {}
         }
     }

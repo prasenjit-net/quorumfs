@@ -148,6 +148,10 @@ pub enum StoreError {
     /// The key is empty or longer than 1,024 bytes.
     #[error("invalid key")]
     InvalidKey,
+    /// The path breaks the volume path rules: UTF-8, `/`-separated, no leading `/`, no
+    /// empty, `.` or `..` segments, 1 to 1,024 bytes.
+    #[error("invalid path")]
+    InvalidPath,
     /// A conditional write found the key at another version ([`Version::ABSENT`] if
     /// absent).
     #[error("version mismatch: the key is at {current:?}")]

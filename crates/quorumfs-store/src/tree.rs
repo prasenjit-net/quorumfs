@@ -569,6 +569,39 @@ impl Value {
         self.chunks.iter()
     }
 
+    /// Up to `len` bytes of the value from `offset`: free within one chunk, a copy
+    /// otherwise.
+    pub fn slice(&self, offset: u64, len: u64) -> Bytes {
+        let end = offset.saturating_add(len).min(self.len);
+        if offset >= end {
+            return Bytes::new();
+        }
+        let mut pieces = Vec::new();
+        let mut at = 0u64;
+        for chunk in &self.chunks {
+            let next = at + chunk.len() as u64;
+            if next > offset && at < end {
+                let from = offset.saturating_sub(at) as usize;
+                let to = (end - at).min(chunk.len() as u64) as usize;
+                pieces.push(chunk.slice(from..to));
+            }
+            at = next;
+            if at >= end {
+                break;
+            }
+        }
+        match pieces.len() {
+            1 => pieces.pop().expect("one piece"),
+            _ => {
+                let mut all = BytesMut::with_capacity((end - offset) as usize);
+                for piece in pieces {
+                    all.extend_from_slice(&piece);
+                }
+                all.freeze()
+            }
+        }
+    }
+
     /// The whole value as one buffer: free for a single chunk, a copy otherwise.
     pub fn to_bytes(&self) -> Bytes {
         match self.chunks.len() {
@@ -626,9 +659,20 @@ const HISTORY_BYTES: u64 = 16 << 20;
 
 /// Whether `key` follows `kind`'s key rules.
 pub fn valid_key(kind: NamespaceKind, key: &[u8]) -> bool {
+    let sized = !key.is_empty() && key.len() <= MAX_KEY_BYTES;
     match kind {
-        NamespaceKind::Kv | NamespaceKind::Volume => !key.is_empty() && key.len() <= MAX_KEY_BYTES,
+        NamespaceKind::Kv => sized,
+        NamespaceKind::Volume => sized && valid_path(key),
     }
+}
+
+/// Whether `path` is a volume path: UTF-8, `/`-separated, with no leading `/`, no empty
+/// segments, and no `.` or `..` segments. (Length is checked separately.)
+pub fn valid_path(path: &[u8]) -> bool {
+    std::str::from_utf8(path).is_ok_and(|p| {
+        p.split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    })
 }
 
 fn entry_bytes(key: &[u8], value: &Value) -> u64 {

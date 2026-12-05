@@ -22,6 +22,7 @@ tracing.workspace = true
 [dev-dependencies]
 postcard.workspace = true
 quorumfs-kv.workspace = true
+quorumfs-volume.workspace = true
 
 [lints]
 workspace = true

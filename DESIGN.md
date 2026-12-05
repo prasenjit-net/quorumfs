@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 14 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 15 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -205,7 +205,7 @@ let kv = cluster.kv("config",                      // open, or create if missing
 
 let v1 = kv.put("feature/dark-mode", "on").await?;            // -> Version
 let e = kv.get("feature/dark-mode").await?;                   // Option<KvEntry { value, version }>
-kv.put_if("feature/dark-mode", Some(v1), "off").await?;       // Err(KvVersionMismatch { current }) if changed
+kv.put_if("feature/dark-mode", Some(v1), "off").await?;       // Err(NamespaceVersionMismatch { current }) if changed
 kv.put_if("lock/init", None, "node-a").await?;                // create only if absent
 kv.delete("feature/old").await?;
 let page = kv.scan("feature/", None, 100).await?;             // ordered prefix scan, paged by cursor
@@ -288,7 +288,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 - `CacheRead`: `Primary` (the partition's primary; never older than a completed write) and `Nearest` (the closest copy; may be stale). With a near cache, a plain `get` reads the near cache first.
 - Errors are typed:
   - Always: `ProfileMismatch`, `NotEnabled`, `NoReplacementTarget`, `Timeout`, `Shutdown`.
-  - Store and cache: `NotEnoughReplicas`, `TooLarge`, `NotFound`, `ConfigMismatch`, `InvalidKey`, and a version mismatch: `VersionMismatch { current }` for the cache, `KvVersionMismatch { current }` for KV, since their versions differ.
+  - Store and cache: `NotEnoughReplicas`, `TooLarge`, `NotFound`, `ConfigMismatch`, `InvalidKey`, and a version mismatch: `VersionMismatch { current }` for the cache, `NamespaceVersionMismatch { current }` for KV namespaces and volumes, since their versions differ.
   - Store: also `QuotaExceeded`, `Fenced`.
   - Volumes: also `InvalidPath`.
   - Cache: also `NotEnoughCapacity`.
@@ -574,6 +574,8 @@ A stream that breaks off before its end marker installs nothing. The control gro
 
 Each read result carries the revision it was served at.
 
+**Large values.** A reply must fit in one transport message (16 MiB), but a value grown by appends may not. Reads therefore fetch a value in pieces of up to 4 MiB, each a separate read with the same mode, and keep them only if every piece has the same version; if the value changes midway, the read starts over. Scan pages stop early once they carry 4 MiB of values. `list` returns keys with their versions and lengths but no values.
+
 **Watches.** Each replica keeps a history of recent changes, recorded as it applies them: each change's revision, key and what happened (`Put { value }`, `Append { data }`, `Delete`, or `Move { from }` on the new key with a `Delete` on the old one). The history is local to the replica, not replicated state, and is capped at `max_log_bytes / 2`, dropping whole revisions from the front. A snapshot install empties it, since the changes it covers never passed through the replica.
 
 - **Serving:** a watch is a sequence of long polls to the closest replica, as for `Local` reads: "changes under this prefix after revision r". The replica answers once it has some, or after 2 s with none and the revision it has reached, so a quiet watch still moves forward. One answer carries whole revisions, up to a quarter of the transport's message limit.
@@ -719,9 +721,9 @@ Feature `kv`. The `Kv` handle (crate `quorumfs-kv`) turns calls into namespace c
 | --- | --- |
 | `get(key)`, `get_with(key, mode)` | The entry, or `None`. |
 | `put(key, value)` | Replace or create; returns the new version. |
-| `put_if(key, expected, value)` | Write only if the version equals `expected` (`None` = absent); otherwise `KvVersionMismatch { current }`. A transaction underneath: `when(version == expected).then(put).otherwise(version)`. |
+| `put_if(key, expected, value)` | Write only if the version equals `expected` (`None` = absent); otherwise `NamespaceVersionMismatch { current }`. A transaction underneath: `when(version == expected).then(put).otherwise(version)`. |
 | `append(key, data)` | Append to the value, creating it if absent. |
-| `delete(key)`, `delete_if(key, expected)` | Remove; deleting an absent key succeeds and returns `Version(0)`. `delete_if` fails with `KvVersionMismatch { current }` unless the key is at `expected`. |
+| `delete(key)`, `delete_if(key, expected)` | Remove; deleting an absent key succeeds and returns `Version(0)`. `delete_if` fails with `NamespaceVersionMismatch { current }` unless the key is at `expected`. |
 | `scan(prefix, cursor, limit)`, `range(start..end, cursor, limit)` | Ordered keys and entries, one page at a time; each page is consistent at its revision, but pages may see different revisions. |
 | `txn()` | `when(Compare…)` conditions, then `then(Op…)` or `otherwise(Op…)`; all-or-nothing in one log entry, returning `TxnResult { succeeded, responses, revision }`. Ops run in order and see each other's writes. The keys and data of the whole transaction count against `max_write_bytes`, and so do the values it reads (`TooLarge`); the quota is checked after the last op. Nested transactions aren't allowed. |
 | `put_fenced(&lease, key, value)`, `txn().fenced(&lease)` | As above, plus the namespace's fence check for that lease. |
@@ -752,11 +754,11 @@ Feature `volumes`. A volume is a namespace of kind `Volume`. `quorumfs-volume` i
 | `append(path, bytes)` | `Append` |
 | `rename(from, to)` | `Move` |
 | `delete(path)` | `Delete` |
-| `read(path)` | `get`, returning `FileContent` |
-| `list(prefix)` | prefix scan of keys only, all pages |
-| `watch(prefix)`, `watch_from(prefix, revision)` | namespace watch, mapped to `FsEvent { revision, path, kind: Written \| Deleted }` plus `Resync` |
+| `read(path)` | a read in pieces, returning `FileContent`: a cheap handle on the pieces that implements `Buf`, with `version()`, `len()` and `to_bytes()` |
+| `list(prefix)` | a prefix scan of keys only, all pages, returning the paths |
+| `watch(prefix)`, `watch_from(prefix, revision)` | namespace watch, mapped to `FsEvent::Written { revision, path }` (a put, an append, or a rename's target), `FsEvent::Deleted { revision, path }` (a delete, or a rename's source) and `FsEvent::Resync { revision }` |
 
-**Paths.** A path is UTF-8 and `/`-separated, with no leading `/`, no empty segments, no `.` or `..` segments, and at most 1,024 bytes; anything else is `InvalidPath`. The rules are checked in the volume API and again in apply for `Volume` namespaces, so no client version can store an invalid path. The namespace is flat: directories are implicit prefixes, `list(prefix)` returns every path that starts with `prefix`, and `rename` moves one file.
+**Paths.** A path is UTF-8 and `/`-separated, with no leading `/`, no empty segments, no `.` or `..` segments, and at most 1,024 bytes; anything else is `InvalidPath`. A `list` or `watch` prefix is empty, a path, or a path followed by `/`. The rules are checked in the volume API and again in apply for `Volume` namespaces, so no client version can store an invalid path. The namespace is flat: directories are implicit prefixes, `list(prefix)` returns every path that starts with `prefix`, and `rename` moves one file.
 
 **What volumes add over a KV namespace.**
 
@@ -1105,7 +1107,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M9 — File system (volumes complete)**
 
-- [ ] `.with(Volumes)`; `Volume` namespaces with path rules checked in apply; `write`, `write_if`, `write_fenced`, `append`, `rename`, `delete`, `read`, `list`, `watch`; `FileContent`, `FsEvent`.
+- [x] `.with(Volumes)`; `Volume` namespaces with path rules checked in apply; `write`, `write_if`, `write_fenced`, `append`, `rename`, `delete`, `read`, `list`, `watch`; `FileContent`, `FsEvent`.
 
 * Exit:
   - A proptest of random file operations matches a model `BTreeMap`.
@@ -1236,6 +1238,14 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 15: M9 file system (volumes complete)**
+
+- **Facade:** `.with(Extension::Volumes)` with the `volumes` feature; `cluster.volume()` and `open_volume()`; `Volume`, `VolumeConfig`, `FileContent`, `FsEvent` and `FsWatch`. `store_memory` is required with either store extension, and one budget serves both kinds.
+- **Errors:** the KV version-mismatch error is renamed `NamespaceVersionMismatch { current }`, since volumes' `write_if` reports it too. Volumes add `InvalidPath`.
+- **Reads:** values are read in pieces of one version, so a file larger than one transport message can be read (see [Namespace state machine](#namespace-state-machine)). `list` sends keys without values.
+- **Watches:** KV and volume watches share one change stream in the store. A rename shows as `Deleted` on its source and `Written` on its target.
+- **Not yet:** `min_alive` and `leader()`/`NamespaceFence`, for volumes and KV alike.
 
 **Revision 14: M8 key-value store complete**
 

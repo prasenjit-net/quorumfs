@@ -28,7 +28,7 @@ tokio = { workspace = true, features = ["macros", "time"] }
 # Core only by default; each extension is opt-in (DESIGN.md, Profiles and extensions).
 default = []
 kv = ["dep:quorumfs-store", "dep:quorumfs-kv", "dep:bytes"]
-volumes = ["dep:quorumfs-store", "dep:quorumfs-volume"]
+volumes = ["dep:quorumfs-store", "dep:quorumfs-volume", "dep:bytes"]
 cache = ["dep:quorumfs-cache", "dep:bytes"]
 k8s = ["quorumfs-membership/k8s"]
 mdns = ["quorumfs-membership/mdns"]

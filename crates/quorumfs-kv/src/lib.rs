@@ -8,14 +8,12 @@
 //!
 //! Internal crate: use the `quorumfs` crate with the `kv` feature.
 
-use std::collections::VecDeque;
 use std::ops::{Bound, RangeBounds};
-use std::time::Duration;
 
 use bytes::Bytes;
 use quorumfs_store::{
-    Change, Namespace, NamespaceKind, NamespaceSpec, Outcome, StoreOp, StoreReply, TxnResponse,
-    WATCH_WAIT,
+    Change, ChangeItem, Changes, Namespace, NamespaceKind, NamespaceSpec, Outcome, StoreOp,
+    StoreReply, TxnResponse,
 };
 use quorumfs_transport::Transport;
 
@@ -220,73 +218,41 @@ impl KvEvent {
 /// replaced, resuming after the last revision it delivered.
 #[derive(Debug)]
 pub struct KvWatch<T: Transport> {
-    kv: Kv<T>,
-    prefix: Bytes,
-    after: u64,
-    epoch: Option<u64>,
-    ready: VecDeque<KvEvent>,
+    changes: Changes<T>,
 }
 
 impl<T: Transport> KvWatch<T> {
     /// The revision the watch has delivered changes through.
     pub fn revision(&self) -> u64 {
-        self.after
+        self.changes.revision()
     }
 
     /// The next change. Fails only once the namespace is gone ([`KvError::NotFound`]) or
     /// the node shuts down; other failures are retried.
     pub async fn next(&mut self) -> Result<KvEvent, KvError> {
-        loop {
-            if let Some(event) = self.ready.pop_front() {
-                return Ok(event);
-            }
-            let page = match self
-                .kv
-                .ns
-                .changes(&self.prefix, Some(self.after), WATCH_WAIT)
-                .await
-            {
-                Ok(page) => page,
-                Err(e @ (KvError::NotFound | KvError::Shutdown)) => return Err(e),
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            if self.epoch.is_some_and(|e| e != page.epoch) || page.resync {
-                // A recovered namespace's revisions don't continue the old changes, and a
-                // replica past them can't replay them.
-                self.epoch = Some(page.epoch);
-                self.after = page.through;
-                return Ok(KvEvent::Resync {
-                    revision: page.through,
-                });
-            }
-            self.epoch = Some(page.epoch);
-            for e in page.events {
-                self.ready.push_back(match e.change {
-                    Change::Put { value } => KvEvent::Put {
-                        revision: e.revision,
-                        key: e.key,
-                        value,
-                    },
-                    Change::Append { data } => KvEvent::Append {
-                        revision: e.revision,
-                        key: e.key,
-                        data,
-                    },
-                    Change::Delete => KvEvent::Delete {
-                        revision: e.revision,
-                        key: e.key,
-                    },
-                    // KV namespaces take no moves.
-                    Change::Move { .. } => KvEvent::Resync {
-                        revision: e.revision,
-                    },
-                });
-            }
-            self.after = self.after.max(page.through);
-        }
+        Ok(match self.changes.next().await? {
+            ChangeItem::Resync(revision) => KvEvent::Resync { revision },
+            ChangeItem::Change(e) => match e.change {
+                Change::Put { value } => KvEvent::Put {
+                    revision: e.revision,
+                    key: e.key,
+                    value,
+                },
+                Change::Append { data } => KvEvent::Append {
+                    revision: e.revision,
+                    key: e.key,
+                    data,
+                },
+                Change::Delete => KvEvent::Delete {
+                    revision: e.revision,
+                    key: e.key,
+                },
+                // KV namespaces take no moves.
+                Change::Move { .. } => KvEvent::Resync {
+                    revision: e.revision,
+                },
+            },
+        })
     }
 }
 
@@ -403,13 +369,8 @@ impl<T: Transport> Kv<T> {
 
     /// Watch the keys under `prefix` from now on.
     pub async fn watch(&self, prefix: &[u8]) -> Result<KvWatch<T>, KvError> {
-        let page = self.ns.changes(prefix, None, Duration::ZERO).await?;
         Ok(KvWatch {
-            kv: self.clone(),
-            prefix: Bytes::copy_from_slice(prefix),
-            after: page.through,
-            epoch: Some(page.epoch),
-            ready: VecDeque::new(),
+            changes: self.ns.watch(prefix).await?,
         })
     }
 
@@ -417,11 +378,7 @@ impl<T: Transport> Kv<T> {
     /// replica no longer holds them, the watch starts with [`KvEvent::Resync`].
     pub fn watch_from(&self, prefix: &[u8], revision: u64) -> KvWatch<T> {
         KvWatch {
-            kv: self.clone(),
-            prefix: Bytes::copy_from_slice(prefix),
-            after: revision,
-            epoch: None,
-            ready: VecDeque::new(),
+            changes: self.ns.watch_from(prefix, revision),
         }
     }
 

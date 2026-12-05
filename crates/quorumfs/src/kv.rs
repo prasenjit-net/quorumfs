@@ -9,14 +9,11 @@ use quorumfs_kv::KvError;
 use quorumfs_store::NamespaceSpec;
 use quorumfs_transport::QuicTransport;
 
-pub use quorumfs_kv::{
-    Cmp, Compare, KvEntry, KvEvent, KvPage, Op, OpResult, ReadMode, TxnResult, Version,
-};
-pub use quorumfs_store::Recovery;
+pub use quorumfs_kv::{Cmp, Compare, KvEntry, KvEvent, KvPage, Op, OpResult, TxnResult};
 
 use crate::lease::AbortOnDrop;
 use crate::runtime::RuntimeHost;
-use crate::{Error, Lease};
+use crate::{Error, Lease, ReadMode, Version};
 
 /// A KV namespace's settings, fixed when it is created. Every node that opens the
 /// namespace with [`Cluster::kv`](crate::Cluster::kv) must pass the same ones.
@@ -73,30 +70,6 @@ impl KvConfig {
     pub fn replace_after(mut self, grace: std::time::Duration) -> Self {
         self.spec.replace_after = grace;
         self
-    }
-}
-
-impl From<KvError> for Error {
-    fn from(e: KvError) -> Self {
-        match e {
-            KvError::NotEnoughReplicas => Error::NotEnoughReplicas,
-            KvError::TooLarge => Error::TooLarge,
-            KvError::NotFound => Error::NotFound,
-            KvError::ConfigMismatch => Error::ConfigMismatch,
-            KvError::InvalidKey => Error::InvalidKey,
-            KvError::QuotaExceeded => Error::QuotaExceeded,
-            KvError::Fenced => Error::Fenced,
-            KvError::NotEnabled => Error::NotEnabled,
-            KvError::Timeout => Error::Timeout,
-            KvError::Shutdown => Error::Shutdown,
-            KvError::Config(msg) => Error::Config(msg),
-            KvError::NoReplacementTarget => Error::NoReplacementTarget,
-            KvError::RecoveryRefused(why) => Error::RecoveryRefused(why),
-            KvError::VersionMismatch { current } => Error::KvVersionMismatch {
-                current: (current != Version::ABSENT).then_some(current),
-            },
-            other => Error::Config(other.to_string()),
-        }
     }
 }
 
@@ -225,7 +198,7 @@ impl Kv {
     }
 
     /// Write `key` only if it is at version `expected`; `None` writes it only if absent.
-    /// Returns its new version, or fails with [`Error::KvVersionMismatch`] carrying the
+    /// Returns its new version, or fails with [`Error::NamespaceVersionMismatch`] carrying the
     /// version it is at.
     pub async fn put_if(
         &self,
@@ -239,7 +212,7 @@ impl Kv {
     }
 
     /// Remove `key` only if it is at version `expected`. Returns the delete's version, or
-    /// fails with [`Error::KvVersionMismatch`] carrying the version it is at.
+    /// fails with [`Error::NamespaceVersionMismatch`] carrying the version it is at.
     pub async fn delete_if(
         &self,
         key: impl AsRef<[u8]>,

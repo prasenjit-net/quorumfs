@@ -10,7 +10,6 @@ repository.workspace = true
 bytes.workspace = true
 quorumfs-store.workspace = true
 quorumfs-transport.workspace = true
-tokio = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

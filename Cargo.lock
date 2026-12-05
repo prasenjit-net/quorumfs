@@ -754,7 +754,6 @@ dependencies = [
  "bytes",
  "quorumfs-store",
  "quorumfs-transport",
- "tokio",
 ]
 
 [[package]]
@@ -821,6 +820,7 @@ dependencies = [
  "quorumfs-raft",
  "quorumfs-store",
  "quorumfs-transport",
+ "quorumfs-volume",
  "rcgen",
  "tokio",
  "tracing",
@@ -845,7 +845,11 @@ dependencies = [
 name = "quorumfs-volume"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "proptest",
+ "quorumfs-raft",
  "quorumfs-store",
+ "quorumfs-transport",
 ]
 
 [[package]]

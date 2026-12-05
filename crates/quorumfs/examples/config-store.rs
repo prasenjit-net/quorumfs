@@ -93,7 +93,7 @@ async fn bump(config: &Kv, key: &str) -> Result<u64, Error> {
         };
         match config.put_if(key, expected, next.to_string()).await {
             Ok(_) => return Ok(next),
-            Err(Error::KvVersionMismatch { .. }) => continue,
+            Err(Error::NamespaceVersionMismatch { .. }) => continue,
             Err(e) => return Err(e),
         }
     }

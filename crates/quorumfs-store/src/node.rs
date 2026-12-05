@@ -28,7 +28,9 @@ use crate::tree::{
     ClientId, Command, NamespaceTree, Outcome, Refusal, Replay, StoreOp, StoreReply, TreeLimits,
     TreeSnapshot, WatchEvent, valid_key,
 };
-use crate::wire::{LeaderReply, LeaderRequest, Request, Response, STORE_SERVICE, ScanEntry};
+use crate::wire::{
+    KeyInfo, LeaderReply, LeaderRequest, Piece, Request, Response, STORE_SERVICE, ScanEntry,
+};
 
 /// Wait between attempts at something that should soon succeed.
 const RETRY: Duration = Duration::from_millis(50);
@@ -51,6 +53,11 @@ const LEASE_DRIFT: f64 = 1.1;
 pub const WATCH_WAIT: Duration = Duration::from_secs(2);
 /// About how many bytes of changes one watch reply carries.
 const WATCH_REPLY_BYTES: u64 = (quorumfs_transport::MAX_MESSAGE_BYTES / 4) as u64;
+/// The most bytes of values one read or scan reply carries (a scan always carries at
+/// least one entry).
+const READ_PIECE: u64 = (quorumfs_transport::MAX_MESSAGE_BYTES / 4) as u64;
+/// How many times a read of a value in pieces starts over when the value changes midway.
+const READ_RESTARTS: usize = 8;
 
 /// A node's store service settings.
 #[derive(Clone, Debug)]
@@ -464,6 +471,106 @@ impl<T: Transport> std::fmt::Debug for Namespace<T> {
     }
 }
 
+/// A value read in pieces: its pieces in order, which together are the whole value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueRead {
+    /// The value's pieces, in order.
+    pub pieces: Vec<Bytes>,
+    /// The value's version.
+    pub version: Version,
+    /// The value's length in bytes.
+    pub len: u64,
+}
+
+impl ValueRead {
+    /// The whole value as one buffer: free for a single piece, a copy otherwise.
+    pub fn to_bytes(&self) -> Bytes {
+        match self.pieces.len() {
+            0 => Bytes::new(),
+            1 => self.pieces[0].clone(),
+            _ => {
+                let mut all = bytes::BytesMut::with_capacity(self.len as usize);
+                for piece in &self.pieces {
+                    all.extend_from_slice(piece);
+                }
+                all.freeze()
+            }
+        }
+    }
+}
+
+/// A page of listed keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListPage {
+    /// The keys, in order.
+    pub keys: Vec<KeyInfo>,
+    /// Whether more keys follow: list again after the last one.
+    pub more: bool,
+    /// The revision the page was read at.
+    pub revision: u64,
+}
+
+/// One item of a [`Changes`] stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeItem {
+    /// A change to a key under the prefix.
+    Change(WatchEvent),
+    /// Changes were lost: the replica no longer held them, or the namespace was recovered
+    /// under a new epoch. Re-read; changes after this revision follow.
+    Resync(u64),
+}
+
+/// The changes to the keys under a prefix, in revision order, from the closest replica,
+/// moving to another if it fails.
+#[derive(Debug)]
+pub struct Changes<T: Transport> {
+    ns: Namespace<T>,
+    prefix: Bytes,
+    after: u64,
+    epoch: Option<u64>,
+    ready: VecDeque<WatchEvent>,
+}
+
+impl<T: Transport> Changes<T> {
+    /// The revision the stream has delivered changes through.
+    pub fn revision(&self) -> u64 {
+        self.after
+    }
+
+    /// The next change. Fails only once the namespace is gone ([`StoreError::NotFound`])
+    /// or the node shuts down; other failures are retried.
+    pub async fn next(&mut self) -> Result<ChangeItem, StoreError> {
+        loop {
+            if let Some(event) = self.ready.pop_front() {
+                return Ok(ChangeItem::Change(event));
+            }
+            let page = match self
+                .ns
+                .changes(&self.prefix, Some(self.after), WATCH_WAIT)
+                .await
+            {
+                Ok(page) => page,
+                Err(e @ (StoreError::NotFound | StoreError::Shutdown)) => return Err(e),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            if self.epoch.is_some_and(|e| e != page.epoch) || page.resync {
+                // A recovered namespace's revisions don't continue the old changes, and a
+                // replica past them can't replay them.
+                self.epoch = Some(page.epoch);
+                self.after = page.through;
+                self.ready.clear();
+                return Ok(ChangeItem::Resync(page.through));
+            }
+            self.epoch = Some(page.epoch);
+            self.ready.extend(page.events);
+            self.after = self.after.max(page.through);
+        }
+    }
+}
+
 /// Changes for a watch, from one replica.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchPage {
@@ -522,7 +629,14 @@ impl<T: Transport> Namespace<T> {
         if valid_key(self.record.kind, key) {
             Ok(())
         } else {
-            Err(StoreError::InvalidKey)
+            Err(self.invalid_key())
+        }
+    }
+
+    fn invalid_key(&self) -> StoreError {
+        match self.record.kind {
+            NamespaceKind::Kv => StoreError::InvalidKey,
+            NamespaceKind::Volume => StoreError::InvalidPath,
         }
     }
 
@@ -575,7 +689,7 @@ impl<T: Transport> Namespace<T> {
         match self.inner.route(&self.record, request, true).await? {
             Response::Written(reply) => match reply.outcome {
                 Outcome::Refused(refusal) => Err(match refusal {
-                    Refusal::InvalidKey => StoreError::InvalidKey,
+                    Refusal::InvalidKey => self.invalid_key(),
                     Refusal::TooLarge => StoreError::TooLarge,
                     Refusal::QuotaExceeded => StoreError::QuotaExceeded,
                     Refusal::NotFound => StoreError::NotFound,
@@ -596,12 +710,63 @@ impl<T: Transport> Namespace<T> {
         key: &[u8],
         mode: ReadMode,
     ) -> Result<(Option<(Bytes, Version)>, u64), StoreError> {
+        let (found, revision) = self.read(key, mode).await?;
+        Ok((found.map(|v| (v.to_bytes(), v.version)), revision))
+    }
+
+    /// Read `key`'s value with `mode`, in pieces that each fit in one message, and the
+    /// revision the first piece was read at. Every piece is of the same version: if the
+    /// value changes midway, the read starts over.
+    pub async fn read(
+        &self,
+        key: &[u8],
+        mode: ReadMode,
+    ) -> Result<(Option<ValueRead>, u64), StoreError> {
         self.inner.check_running()?;
         self.check_key(key)?;
-        let request = Request::Get {
+        let key = Bytes::copy_from_slice(key);
+        'restart: for _ in 0..READ_RESTARTS {
+            let (first, revision) = self.piece(&key, 0, mode).await?;
+            let Some(first) = first else {
+                return Ok((None, revision));
+            };
+            let (version, len) = (first.version, first.len);
+            let mut at = first.data.len() as u64;
+            let mut pieces = vec![first.data];
+            while at < len {
+                let (next, _) = self.piece(&key, at, mode).await?;
+                match next {
+                    Some(p) if p.version == version && !p.data.is_empty() => {
+                        at += p.data.len() as u64;
+                        pieces.push(p.data);
+                    }
+                    _ => continue 'restart,
+                }
+            }
+            return Ok((
+                Some(ValueRead {
+                    pieces,
+                    version,
+                    len,
+                }),
+                revision,
+            ));
+        }
+        Err(StoreError::Timeout)
+    }
+
+    async fn piece(
+        &self,
+        key: &Bytes,
+        offset: u64,
+        mode: ReadMode,
+    ) -> Result<(Option<Piece>, u64), StoreError> {
+        let request = Request::Read {
             ns: self.record.id,
             epoch: self.record.epoch,
-            key: Bytes::copy_from_slice(key),
+            key: key.clone(),
+            offset,
+            len: READ_PIECE,
             mode,
         };
         match self
@@ -609,8 +774,67 @@ impl<T: Transport> Namespace<T> {
             .route(&self.record, request, mode != ReadMode::Local)
             .await?
         {
-            Response::Value { found, revision } => Ok((found, revision)),
+            Response::Piece { found, revision } => Ok((found, revision)),
             other => Err(unexpected(other)),
+        }
+    }
+
+    /// List up to `limit` keys starting with `prefix`, after `after`, with their versions
+    /// and lengths but not their values.
+    pub async fn list(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+        mode: ReadMode,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.check_running()?;
+        let request = Request::List {
+            ns: self.record.id,
+            epoch: self.record.epoch,
+            prefix: Bytes::copy_from_slice(prefix),
+            after: after.map(Bytes::copy_from_slice),
+            limit,
+            mode,
+        };
+        match self
+            .inner
+            .route(&self.record, request, mode != ReadMode::Local)
+            .await?
+        {
+            Response::Keys {
+                keys,
+                more,
+                revision,
+            } => Ok(ListPage {
+                keys,
+                more,
+                revision,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Watch the keys under `prefix` from now on.
+    pub async fn watch(&self, prefix: &[u8]) -> Result<Changes<T>, StoreError> {
+        let page = self.changes(prefix, None, Duration::ZERO).await?;
+        Ok(Changes {
+            ns: self.clone(),
+            prefix: Bytes::copy_from_slice(prefix),
+            after: page.through,
+            epoch: Some(page.epoch),
+            ready: VecDeque::new(),
+        })
+    }
+
+    /// Watch the keys under `prefix`, replaying the changes after `revision` first.
+    pub fn watch_from(&self, prefix: &[u8], revision: u64) -> Changes<T> {
+        Changes {
+            ns: self.clone(),
+            prefix: Bytes::copy_from_slice(prefix),
+            after: revision,
+            epoch: None,
+            ready: VecDeque::new(),
         }
     }
 
@@ -718,6 +942,31 @@ impl<T: Transport> Namespace<T> {
             }),
             other => Err(unexpected(other)),
         }
+    }
+}
+
+/// A scan page, cut short once it carries [`READ_PIECE`] bytes of values (after at least
+/// one entry), so it fits in one message unless a single value doesn't.
+fn page_response(page: Vec<(Bytes, &crate::Value)>, more: bool, revision: u64) -> Response {
+    let mut entries = Vec::with_capacity(page.len());
+    let mut bytes = 0u64;
+    let total = page.len();
+    for (key, v) in page {
+        if !entries.is_empty() && bytes + v.len() > READ_PIECE {
+            break;
+        }
+        bytes += key.len() as u64 + v.len();
+        entries.push(ScanEntry {
+            key,
+            value: v.to_bytes(),
+            version: v.version(),
+        });
+    }
+    let more = more || entries.len() < total;
+    Response::Page {
+        entries,
+        more,
+        revision,
     }
 }
 
@@ -961,18 +1210,7 @@ impl<T: Transport> Inner<T> {
             } => match self.readable(ns, epoch, mode).await {
                 Ok(replica) => replica.group.read(|t| {
                     let (page, more) = t.scan(&prefix, after.as_deref(), limit as usize);
-                    Response::Page {
-                        entries: page
-                            .into_iter()
-                            .map(|(key, v)| ScanEntry {
-                                key,
-                                value: v.to_bytes(),
-                                version: v.version(),
-                            })
-                            .collect(),
-                        more,
-                        revision: t.revision(),
-                    }
+                    page_response(page, more, t.revision())
                 }),
                 Err(response) => response,
             },
@@ -989,13 +1227,45 @@ impl<T: Transport> Inner<T> {
                 Ok(replica) => replica.group.read(|t| {
                     let (page, more) =
                         t.range(&start, end.as_deref(), after.as_deref(), limit as usize);
-                    Response::Page {
-                        entries: page
+                    page_response(page, more, t.revision())
+                }),
+                Err(response) => response,
+            },
+            Request::Read {
+                ns,
+                epoch,
+                key,
+                offset,
+                len,
+                mode,
+            } => match self.readable(ns, epoch, mode).await {
+                Ok(replica) => replica.group.read(|t| Response::Piece {
+                    found: t.get(&key).map(|v| Piece {
+                        data: v.slice(offset, len.min(READ_PIECE)),
+                        version: v.version(),
+                        len: v.len(),
+                    }),
+                    revision: t.revision(),
+                }),
+                Err(response) => response,
+            },
+            Request::List {
+                ns,
+                epoch,
+                prefix,
+                after,
+                limit,
+                mode,
+            } => match self.readable(ns, epoch, mode).await {
+                Ok(replica) => replica.group.read(|t| {
+                    let (page, more) = t.scan(&prefix, after.as_deref(), limit as usize);
+                    Response::Keys {
+                        keys: page
                             .into_iter()
-                            .map(|(key, v)| ScanEntry {
+                            .map(|(key, v)| KeyInfo {
                                 key,
-                                value: v.to_bytes(),
                                 version: v.version(),
+                                len: v.len(),
                             })
                             .collect(),
                         more,

@@ -15,8 +15,8 @@
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available; the cluster's profile is chosen at run time.
 //!
-//! Status: milestone M8. The core is complete (membership, the control group, node
-//! leases, and leases with fencing tokens), and so are two extensions:
+//! Status: milestone M9. The core is complete (membership, the control group, node
+//! leases, and leases with fencing tokens), and so are the three extensions:
 //!
 //! - The cache, enabled with `.with(Extension::Cache)` and the `cache` feature:
 //!   partitions, replication, failover, rebalancing, hand-off on `leave()`, and near
@@ -24,10 +24,13 @@
 //! - The key-value store, enabled with `.with(Extension::Kv)` and the `kv` feature:
 //!   replicated namespaces placed across zones and used from any node, with conditional
 //!   writes, transactions, writes fenced by a lease, ranges, watches and three read modes.
-//!   Lost replicas are replaced, `leave()` hands replicas off, and `force_recover`
-//!   restarts a namespace that lost its majority.
+//! - Volumes, enabled with `.with(Extension::Volumes)` and the `volumes` feature: replicated
+//!   files with path rules, conditional and fenced writes, appends, atomic renames,
+//!   listings and watches. KV namespaces and volumes share the node's `store_memory`.
 //!
-//! Volumes come next (see `DESIGN.md` in the repository).
+//! In both stores, lost replicas are replaced, `leave()` hands replicas off, and
+//! `force_recover` restarts a namespace that lost its majority. Durability, upgrades and
+//! hardening come next (see `DESIGN.md` in the repository).
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -64,6 +67,10 @@ mod event;
 mod kv;
 mod lease;
 mod runtime;
+#[cfg(any(feature = "kv", feature = "volumes"))]
+mod store;
+#[cfg(feature = "volumes")]
+mod volume;
 
 #[cfg(feature = "cache")]
 pub use cache::{Cache, CacheConfig, CacheEntry, CacheRead, CacheVersion, NearCache};
@@ -74,16 +81,13 @@ pub use error::Error;
 pub use event::{ClusterEvent, Events};
 #[cfg(feature = "kv")]
 pub use kv::{
-    Cmp, Compare, Kv, KvConfig, KvEntry, KvEvent, KvPage, KvWatch, Op, OpResult, ReadMode,
-    Recovery, Txn, TxnResult, Version,
+    Cmp, Compare, Kv, KvConfig, KvEntry, KvEvent, KvPage, KvWatch, Op, OpResult, Txn, TxnResult,
 };
 pub use lease::{FencingToken, Lease};
 pub use quorumfs_membership::{Discovery, Extension, Member, NodeId, NodeMeta, ProcessId, Profile};
 pub use quorumfs_transport::TlsConfig;
 pub use runtime::Runtime;
-
-// Dependencies this crate builds on; they gain real uses in later milestones.
-#[cfg(all(feature = "volumes", not(feature = "kv")))]
-use quorumfs_store as _;
+#[cfg(any(feature = "kv", feature = "volumes"))]
+pub use store::{ReadMode, Recovery, Version};
 #[cfg(feature = "volumes")]
-use quorumfs_volume as _;
+pub use volume::{FileContent, FsEvent, FsWatch, Volume, VolumeConfig};
