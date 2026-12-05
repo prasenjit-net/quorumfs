@@ -81,8 +81,9 @@ async fn a_lost_node_is_reported_under_replicated_until_repaired() {
             .gauge_max("quorumfs_memory_bytes", &[("pool", pool), ("kind", kind)])
             .unwrap_or_default()
     };
-    assert_eq!(memory("store", "budget"), STORE as f64);
-    assert_eq!(memory("cache", "budget"), CACHE as f64);
+    // Whole numbers of bytes, so the gauges hold them exactly.
+    assert!((memory("store", "budget") - STORE as f64).abs() < 0.5);
+    assert!((memory("cache", "budget") - CACHE as f64).abs() < 0.5);
     assert!(memory("store", "reserved") >= (4 << 20) as f64);
     assert!(memory("store", "used") > 0.0);
     assert!(memory("cache", "reserved") > 0.0);

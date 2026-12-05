@@ -156,6 +156,15 @@ mod tests {
         }
     }
 
+    /// Whether `actual` is `expected`, give or take rounding.
+    #[track_caller]
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{actual} is not {expected}"
+        );
+    }
+
     fn sample(leader: bool, namespaces: &[&str]) -> Sample {
         Sample {
             control_leader: leader,
@@ -182,18 +191,18 @@ mod tests {
             observer.record(sample(true, &["a"]), at(0));
             observer.record(sample(true, &["a", "b"]), at(5));
         });
-        assert_eq!(r.gauge("quorumfs_under_replicated", &ns), 2.0);
-        assert_eq!(r.gauge("quorumfs_under_replicated_seconds", &ns), 5.0);
-        assert_eq!(
+        assert_close(r.gauge("quorumfs_under_replicated", &ns), 2.0);
+        assert_close(r.gauge("quorumfs_under_replicated_seconds", &ns), 5.0);
+        assert_close(
             r.gauge("quorumfs_under_replicated", &[("kind", "partition")]),
-            0.0
+            0.0,
         );
-        assert_eq!(
+        assert_close(
             r.gauge(
                 "quorumfs_memory_bytes",
-                &[("pool", "store"), ("kind", "used")]
+                &[("pool", "store"), ("kind", "used")],
             ),
-            7.0
+            7.0,
         );
         assert!(
             r.histogram("quorumfs_repair_duration_seconds", &ns)
@@ -202,14 +211,16 @@ mod tests {
 
         // `a` is repaired after 8 s.
         let r = recorded(&recorder, || observer.record(sample(true, &["b"]), at(8)));
-        assert_eq!(r.gauge("quorumfs_under_replicated", &ns), 1.0);
-        assert_eq!(r.gauge("quorumfs_under_replicated_seconds", &ns), 3.0);
-        assert_eq!(r.histogram("quorumfs_repair_duration_seconds", &ns), [8.0]);
+        assert_close(r.gauge("quorumfs_under_replicated", &ns), 1.0);
+        assert_close(r.gauge("quorumfs_under_replicated_seconds", &ns), 3.0);
+        let repairs = r.histogram("quorumfs_repair_duration_seconds", &ns);
+        assert_eq!(repairs.len(), 1);
+        assert_close(repairs[0], 8.0);
 
         // Not the leader any more: nothing to report, and no repair recorded.
         let r = recorded(&recorder, || observer.record(sample(false, &["b"]), at(9)));
-        assert_eq!(r.gauge("quorumfs_under_replicated", &ns), 0.0);
-        assert_eq!(r.gauge("quorumfs_under_replicated_seconds", &ns), 0.0);
+        assert_close(r.gauge("quorumfs_under_replicated", &ns), 0.0);
+        assert_close(r.gauge("quorumfs_under_replicated_seconds", &ns), 0.0);
         assert!(
             r.histogram("quorumfs_repair_duration_seconds", &ns)
                 .is_empty()
