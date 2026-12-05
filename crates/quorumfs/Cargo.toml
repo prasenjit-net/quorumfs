@@ -1,0 +1,49 @@
+[package]
+name = "quorumfs"
+description = "Embeddable clustering for Rust apps: membership, leader election with fencing tokens, and optional replicated KV, volumes and a distributed cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+quorumfs-control.workspace = true
+quorumfs-membership.workspace = true
+quorumfs-raft.workspace = true
+quorumfs-transport.workspace = true
+quorumfs-store = { workspace = true, optional = true }
+quorumfs-kv = { workspace = true, optional = true }
+quorumfs-volume = { workspace = true, optional = true }
+quorumfs-cache = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+# Unpublished; cargo strips version-less dev-dependencies when publishing.
+quorumfs-testkit = { path = "../quorumfs-testkit" }
+tokio = { workspace = true, features = ["macros", "time"] }
+
+[features]
+# Core only by default; each extension is opt-in (DESIGN.md, Profiles and extensions).
+default = []
+kv = ["dep:quorumfs-store", "dep:quorumfs-kv", "dep:bytes"]
+volumes = ["dep:quorumfs-store", "dep:quorumfs-volume", "dep:bytes"]
+cache = ["dep:quorumfs-cache", "dep:bytes"]
+k8s = ["quorumfs-membership/k8s"]
+mdns = ["quorumfs-membership/mdns"]
+dev-insecure = ["quorumfs-transport/dev-insecure"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[[example]]
+name = "session-cache"
+required-features = ["cache"]
+
+[[example]]
+name = "config-store"
+required-features = ["kv"]

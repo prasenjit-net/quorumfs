@@ -1,0 +1,24 @@
+[package]
+name = "quorumfs-raft"
+description = "Shared Raft plumbing for quorumfs: log store, QUIC network, group routing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+openraft.workspace = true
+postcard.workspace = true
+quorumfs-transport.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

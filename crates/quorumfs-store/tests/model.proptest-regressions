@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3d332fa68d9fdd9e11af0224f67724a2abc601337aa02a664ef9006ffca62797 # shrinks to steps = [New { client: 0, op: Txn { compare: [Version { key: b"a", cmp: Less, version: Version(0) }], success: [], failure: [] }, fence: None }]
+cc 1ce1012a5b219f77b1bb3d86a62f42017ba1c01a1e12029aa7ead55fb3b93024 # shrinks to steps = [New { client: 0, op: Append { key: b"a", data: b"\0\0\0\0\0\0\0\0" }, fence: None }, New { client: 0, op: Put { key: b"c", value: b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }, fence: None }, New { client: 0, op: Put { key: b"b", value: b"\0\0\0\0\0\0\0\0\0\0\0\0\0" }, fence: None }, New { client: 0, op: Append { key: b"ab", data: b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }, fence: None }, New { client: 0, op: Append { key: b"a", data: b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }, fence: None }, New { client: 0, op: Append { key: b"a", data: b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }, fence: None }, New { client: 0, op: Put { key: b"b/2", value: b"" }, fence: None }, New { client: 0, op: Append { key: b"a", data: b"\0\0\0\0\0\0\0\0\0" }, fence: None }, New { client: 0, op: Txn { compare: [], success: [Append { key: b"a", data: b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }], failure: [] }, fence: None }, New { client: 0, op: Put { key: b"b/1", value: b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }, fence: Some(("x", 1)) }]

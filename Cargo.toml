@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/prasenjit-net/quorumfs"
+
+[workspace.dependencies]
+# Internal crates. Extensions depend on the core and never on each other (DESIGN.md, Crate layout).
+quorumfs-membership = { path = "crates/quorumfs-membership", version = "0.1.0" }
+quorumfs-transport = { path = "crates/quorumfs-transport", version = "0.1.0" }
+quorumfs-raft = { path = "crates/quorumfs-raft", version = "0.1.0" }
+quorumfs-control = { path = "crates/quorumfs-control", version = "0.1.0" }
+quorumfs-store = { path = "crates/quorumfs-store", version = "0.1.0" }
+quorumfs-kv = { path = "crates/quorumfs-kv", version = "0.1.0" }
+quorumfs-volume = { path = "crates/quorumfs-volume", version = "0.1.0" }
+quorumfs-cache = { path = "crates/quorumfs-cache", version = "0.1.0" }
+
+# Pinned exactly (M0): the design depends on their trait and method names.
+foca = { version = "=2.0.0", default-features = false, features = ["std", "tracing", "postcard-codec"] }
+# Default features would pull in clap; keep only what quorumfs uses.
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
+
+# Runtime, networking and encoding.
+bytes = "1"
+tokio = { version = "1.43", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pki-types = { version = "1.9", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+hmac = "0.12"
+sha2 = "0.10"
+# Foca 2.0 takes a rand 0.10 generator.
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+thiserror = "2"
+# Stream helpers for openraft's apply stream; openraft already depends on it.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tracing = "0.1"
+# Persistent maps and chunk vectors for namespaces' O(1) snapshots: the maintained fork of
+# `im`, with the same API.
+imbl = { version = "7", default-features = false }
+# The cache's key-to-partition hash (DESIGN.md, Partitions and the partition table).
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# Model tests of state machines (dev only).
+proptest = { version = "1", default-features = false, features = ["std"] }
+# Certificate generation: the dev-insecure feature and tests.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

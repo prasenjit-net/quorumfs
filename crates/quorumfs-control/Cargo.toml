@@ -1,0 +1,25 @@
+[package]
+name = "quorumfs-control"
+description = "Control group, leases and the extension registry for quorumfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+postcard.workspace = true
+quorumfs-membership.workspace = true
+quorumfs-raft.workspace = true
+quorumfs-transport.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

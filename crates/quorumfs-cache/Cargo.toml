@@ -1,0 +1,23 @@
+[package]
+name = "quorumfs-cache"
+description = "Partitioned in-memory cache for quorumfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+postcard.workspace = true
+quorumfs-control.workspace = true
+quorumfs-membership.workspace = true
+quorumfs-raft.workspace = true
+quorumfs-transport.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+xxhash-rust.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 3, 2026 · @PP · Revision 5 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 16 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -69,7 +69,7 @@ Nothing touches disk unless a snapshot sink is configured, and caches never do. 
 | Memory option | — | `.store_memory(bytes)` | `.store_memory(bytes)`, shared with `kv` | `.cache_memory(bytes)` |
 | Handles | `Cluster`, `Lease` | `Kv` | `Volume` | `Cache` |
 | Control extension | — | `Store` | `Store` | `Cache` |
-| Extra crates | — | `quorumfs-store`, `quorumfs-kv`, `im` | `quorumfs-store`, `quorumfs-volume`, `im` | `quorumfs-cache`, `xxhash-rust` |
+| Extra crates | — | `quorumfs-store`, `quorumfs-kv`, `imbl` | `quorumfs-store`, `quorumfs-volume`, `imbl` | `quorumfs-cache`, `xxhash-rust` |
 
 The core always includes discovery, gossip, `cluster.events()`, the control group, node leases and `cluster.lead()`.
 
@@ -83,8 +83,8 @@ The core always includes discovery, gossip, `cluster.events()`, the control grou
 **Enforcing one profile per cluster.**
 
 - The bootstrap node records the profile in the control group next to `cluster_id`.
-- Every node advertises its profile in `NodeMeta` and in the first frame on each QUIC connection.
-- Gossip from a node with a different profile is dropped, as for a different `cluster_id`, and QUIC connections between profiles are refused.
+- Every node advertises its profile in `NodeMeta` and in the TLS handshake of each QUIC connection, as part of its ALPN protocol ids.
+- Gossip from a node with a different profile is dropped, as for a different `cluster_id`, and QUIC connections between profiles are refused. The receiver answers such gossip with a `ProfileReject` datagram, at most once a second per peer, so the sender learns why it can't join.
 - `join()` returns `ProfileMismatch` when the seeds belong to a cluster with another profile. A `.bootstrap()` node that finds such a cluster also returns `ProfileMismatch` instead of joining it.
 - No Raft or cache traffic ever crosses profiles.
 
@@ -156,11 +156,14 @@ Everything is async on tokio, and handles can be used from any runtime. Names be
 use quorumfs::{Cluster, Discovery, TlsConfig};
 
 let cluster = Cluster::builder()
-    .gossip_key(cluster_key)                       // HMAC key for gossip
+    .cluster_id("myapp")                           // gossip from other clusters is dropped
+    .gossip_key(cluster_key)                       // HMAC key for gossip, ≥ 16 bytes
     .tls(TlsConfig::from_pem(cert, key, ca)?)      // mTLS for QUIC
     .gossip_bind("0.0.0.0:7946")                   // Foca over UDP
+    .gossip_advertise(pod_ip_7946)                 // needed when binding 0.0.0.0
     .data_bind("0.0.0.0:7947")                     // Raft and cache traffic over QUIC
-    .discovery(Discovery::Dns("myapp.svc.cluster.local"))
+    .data_advertise(pod_ip_7947)
+    .discovery(Discovery::Dns("myapp.svc.cluster.local".into()))
     .tag("zone", "us-west-2a")
     .join().await?;                                // a new cluster: .bootstrap() on exactly one node
 
@@ -170,8 +173,9 @@ lease.lost().await;                                // resolves if leadership is 
 lease.release().await?;
 
 let mut members = cluster.events();                // NodeUp, NodeDown, Isolated, ...
-let health = cluster.health().await;               // joined, node lease held
+let health = cluster.health().await;               // node lease held, control role
 cluster.leave().await?;                            // hand off duties, then exit
+cluster.leave_with(LeaveOptions { shrink: true }).await?; // or run a copy short if no node can take over
 ```
 
 **Choosing extensions** (each behind its feature)
@@ -201,7 +205,7 @@ let kv = cluster.kv("config",                      // open, or create if missing
 
 let v1 = kv.put("feature/dark-mode", "on").await?;            // -> Version
 let e = kv.get("feature/dark-mode").await?;                   // Option<KvEntry { value, version }>
-kv.put_if("feature/dark-mode", Some(v1), "off").await?;       // Err(VersionMismatch { current }) if changed
+kv.put_if("feature/dark-mode", Some(v1), "off").await?;       // Err(NamespaceVersionMismatch { current }) if changed
 kv.put_if("lock/init", None, "node-a").await?;                // create only if absent
 kv.delete("feature/old").await?;
 let page = kv.scan("feature/", None, 100).await?;             // ordered prefix scan, paged by cursor
@@ -215,8 +219,8 @@ let r = kv.txn()                                              // atomic, multi-k
     .commit().await?;                                         // TxnResult { succeeded, responses }
 
 kv.put_fenced(&lease, "jobs/current", job).await?;            // Err(Fenced) if a newer holder wrote
-let mut events = kv.watch("feature/").await?;                 // Stream<Item = KvEvent>, each with a revision
-let mut resumed = kv.watch_from("feature/", last_revision).await?;
+let mut events = kv.watch("feature/").await?;                 // events.next().await: Option<Result<KvEvent>>
+let mut resumed = kv.watch_from("feature/", last_revision);   // replays after last_revision first
 let fresh = kv.get_with("feature/x", ReadMode::Local).await?;
 ```
 
@@ -268,7 +272,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 **Operator calls** (not part of normal app flow):
 
 - Always: `cluster.force_recover_control(assert_dead)`.
-- With the store: `cluster.force_recover(name)`, `cluster.restore_namespace(name, sink, snapshot_id)`, `cluster.delete_namespace(name)`. These work on KV namespaces and volumes alike.
+- With the store: `cluster.force_recover(name)`, `cluster.restore_namespace(name)`, `cluster.restore_all()`, `cluster.delete_namespace(name)`. These work on KV namespaces and volumes alike. The sink is the node's, set with `ClusterBuilder::snapshot_sink`.
 - With the cache: `cluster.delete_cache(name)`.
 
 **Behavior and errors:**
@@ -284,7 +288,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 - `CacheRead`: `Primary` (the partition's primary; never older than a completed write) and `Nearest` (the closest copy; may be stale). With a near cache, a plain `get` reads the near cache first.
 - Errors are typed:
   - Always: `ProfileMismatch`, `NotEnabled`, `NoReplacementTarget`, `Timeout`, `Shutdown`.
-  - Store and cache: `NotEnoughReplicas`, `TooLarge`, `NotFound`, `ConfigMismatch`, `VersionMismatch { current }`, `InvalidKey`.
+  - Store and cache: `NotEnoughReplicas`, `TooLarge`, `NotFound`, `ConfigMismatch`, `InvalidKey`, and a version mismatch: `VersionMismatch { current }` for the cache, `NamespaceVersionMismatch { current }` for KV namespaces and volumes, since their versions differ.
   - Store: also `QuotaExceeded`, `Fenced`.
   - Volumes: also `InvalidPath`.
   - Cache: also `NotEnoughCapacity`.
@@ -296,7 +300,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 
 **Identity: address, incarnation, renewal.** When a node is declared down, Foca calls `renew()` so the node can rejoin at once, and reports the new identity as `Rename`. A real restart is also reported as `Rename`. quorumfs must tell these apart: a renewed node still has all its RAM, while a restarted one has none. So the identity carries two counters:
 
-- `incarnation` changes only when the process starts. It is `max(now_unix_ms, seen + 1)`, where `seen` is the highest incarnation any reachable seed has recorded for this address, asked over QUIC before the first announce. A wall clock that stepped backwards therefore can't make the new process look older than the old one.
+- `incarnation` changes only when the process starts. It is `max(now_unix_ms, seen + 1)`, where `seen` is the highest incarnation any reachable seed has recorded for this address, asked before the first announce. The query and its answer travel as authenticated gossip datagrams rather than over QUIC, because seeds are known only by their gossip addresses until their `NodeMeta` arrives. With no seed answering within 1 s, the node uses its wall clock alone. A wall clock that stepped backwards therefore can't make the new process look older than the old one.
 - `renewal` starts at 0 and only `renew()` increments it.
 
 ```rust
@@ -325,35 +329,37 @@ A renewed identity always wins over the one it replaces, as Foca requires.
 
 - Features: `std`, `tracing`, `postcard-codec`.
 - Config: `Config::new_lan(cluster_size)`, re-applied with `set_config` as the cluster grows.
-- Join: `announce` to each seed from `Discovery` until the `Active` notification, then re-announce to seeds every 30 s to heal partitions. Gossip from a node with a different `cluster_id` or profile is dropped.
-- Gossip auth: Foca ships no authentication or encryption. Each datagram is sent as `(cluster_id, profile, sender, unix_ms, counter, payload, mac)`, where `mac` is HMAC-SHA256 over the other fields with the shared cluster key. Receivers drop a datagram with a bad MAC, a timestamp outside ±30 s, or a `(sender, counter)` already seen in that window. Gossip carries no stored data, so integrity is enough.
+- Join: `announce` to each seed from `Discovery` every second until the `Active` notification, then every 30 s to heal partitions. Seeds are resolved again before each announce. A seed's identity isn't known yet, so the announce goes to a placeholder identity at its address (incarnation 0), which Foca accepts because it ignores a message's destination. Gossip from a node with a different `cluster_id` or profile is dropped.
+- `cluster_id` is a builder setting that every node of a cluster shares; gossip carries an 8-byte hash of it.
+- Gossip auth: Foca ships no authentication or encryption. Each datagram is sent as `(cluster_id, profile, sender, unix_ms, counter, payload, mac)`, where `mac` is HMAC-SHA256 over the other fields with the shared cluster key. Receivers check the MAC first, then drop a datagram from another cluster or profile, with a timestamp outside ±30 s, or with a `(sender, counter)` already seen in that window. Counters start at a random value, so a restarted process doesn't repeat its previous life's counters. Gossip carries no stored data, so integrity is enough. A node whose wall clock is more than 30 s off can't gossip at all.
 
-**Node metadata broadcast.** Each node publishes a small `NodeMeta` via `add_broadcast`. Core fields: Raft address, zone tag, `cluster_id`, profile, supported protocol range and a version counter. Each extension adds a section: the store adds store memory in use and the number of hosted namespaces; the cache adds cache memory in use and the number of partition copies held. The `BroadcastHandler` keeps the newest version per node. Keep it under a few hundred bytes so it fits in a datagram. Placement reads memory reservations from the control group, not from `NodeMeta`; the usage figures are for observability.
+**Node metadata broadcast.** Each node publishes a small `NodeMeta` via `add_broadcast`. Core fields: data (Raft) address, tags (including `zone`), profile, supported protocol range and a version counter; `cluster_id` is already in every datagram's envelope. Each extension adds a section: the store adds store memory in use and the number of hosted namespaces; the cache adds cache memory in use and the number of partition copies held. The `BroadcastHandler` keeps the newest `(incarnation, version)` per address. The encoded broadcast is capped at 512 bytes so it fits in a datagram. Foca disseminates a broadcast only a few times, so a node that joins later would never see older ones: every second, each node asks live peers whose metadata it lacks to send it directly. Placement reads memory reservations from the control group, not from `NodeMeta`; the usage figures are for observability.
 
 The core handles each notification first, then passes it to each extension in the profile.
 
 | Foca notification | Core action | Store action | Cache action |
 | --- | --- | --- | --- |
-| `MemberUp` | Mark the process alive; it becomes a candidate control voter. | Add to the replica candidate pool. If its `ProcessId` was waiting out a grace timer, cancel it. | Add to the partition candidate pool; the control leader plans a rebalance. |
-| `MemberDown` | Start the `replace_after` timer for a control voter on that process. | Start the `replace_after` grace timer for its replicas. | Handles read its partitions from backups. Failover waits for its node lease to expire. |
-| `Rename`, same incarnation | The same process renewed after a false suspicion. Cancel timers; replace nothing. | Same: cancel grace timers. | Nothing: its partitions moved only if its node lease expired. |
-| `Rename`, new incarnation | The process restarted with empty RAM. Replace its control-voter seat now. | Treat its replicas as lost now; no grace period. | Its copies are empty: fail its partitions over now. |
+| `MemberUp` | Mark the process alive; it becomes a candidate control voter. | Add to the replica candidate pool once it holds a node lease. | Add to the partition candidate pool; the control leader plans a rebalance. |
+| `MemberDown` | Start the `replace_after` timer for a control voter on that process. | Nothing yet: its replicas are replaced once its node lease has been expired for `replace_after`. | Handles read its partitions from backups. Failover waits for its node lease to expire. |
+| `Rename`, same incarnation | The same process renewed after a false suspicion. Cancel timers; replace nothing. | Nothing: a pause shorter than `replace_after` replaces nothing. | Nothing: its partitions moved only if its node lease expired. |
+| `Rename`, new incarnation | The process restarted with empty RAM. Replace its control-voter seat now. | Its old process leaves the control group's id map: replace its replicas now, with no grace period. | Its copies are empty: fail its partitions over now. |
 | `Idle` | No live peers visible. Emit `Isolated`. | Writes stop by themselves once a namespace loses Raft quorum or its leader loses the node lease. | Primaries stop serving once their node lease lapses. |
 | `Active` / `Rejoin` | Joined, or rejoined under a renewed identity. Re-register with the control group. | — | — |
 | `Defunct` | Declared down with no renewal available. Can't happen while `renew()` always returns `Some`; log it as a bug and restart the membership task. | — | — |
-| `ProbeFailed` | Metrics only; suspicion handles the rest. | — | — |
 
 ## Consensus with openraft
 
-The control group is one [openraft](https://docs.rs/openraft/latest/openraft/docs/getting_started/index.html) instance in every profile, and with the store, each namespace is another. Caches don't use Raft for their data. openraft gives election, log replication, membership changes and snapshot transfer. quorumfs targets the openraft 0.10 line, which introduces `RaftNetworkV2` and the `leader_id_adv` / `leader_id_std` modules. Pin the exact version in M0. If 0.10 is still in alpha then, expect API churn and keep openraft types inside `quorumfs-raft`. Trait and method names below follow 0.10; check them against the pinned version.
+The control group is one [openraft](https://docs.rs/openraft/latest/openraft/docs/getting_started/index.html) instance in every profile, and with the store, each namespace is another. Caches don't use Raft for their data. openraft gives election, log replication, membership changes and snapshot transfer. quorumfs pins openraft `=0.10.2`, which has `RaftNetworkV2` and the `leader_id_adv` / `leader_id_std` modules. Its default features are off, and only `serde` and `tokio-rt` are on, because the defaults pull in `clap`. openraft types stay inside `quorumfs-raft`, so an upgrade touches one crate. Trait and method names below were checked against 0.10.2 in M0.
 
-**Shared Raft plumbing** (`quorumfs-raft`, core): `MemLogStore`, the QUIC `RaftNetworkV2`, `GroupRouter`, snapshot streaming, and the node-ID rules. It is generic over the state machine; the control group and namespaces each supply their own.
+**Shared Raft plumbing** (`quorumfs-raft`, core): `MemLogStore`, the QUIC `RaftNetworkV2`, `GroupRouter`, snapshot transfer, and the node-ID rules. Every group shares one type config: commands and replies are opaque bytes that each state machine encodes itself. It is generic over the state machine; the control group and namespaces each supply their own.
 
-**Log store (`RaftLogStorage`).** `MemLogStore` is a `BTreeMap<u64, Entry>` plus the vote, all in memory. It implements the log reader, log state, append, truncate, purge and save-vote methods; callbacks fire right after the in-memory write. It tracks unpurged log bytes and triggers a snapshot (`raft.trigger().snapshot()`) at half its group's log cap. At the cap, new writes wait, up to their deadline, until the purge frees space. The control group's cap is fixed at 16 MiB; a namespace's is `max_log_bytes`.
+**Log store (`RaftLogStorage`).** `MemLogStore` is a `BTreeMap<u64, Entry>` plus the vote, all in memory. It implements `get_log_reader`, `get_log_state`, `append`, `truncate_after`, `purge` and `save_vote`; callbacks fire right after the in-memory write. It tracks unpurged log bytes and triggers a snapshot (`raft.trigger().snapshot()`) at half its group's log cap. At the cap, new writes wait, up to their deadline, until the purge frees space. The control group's cap is fixed at 16 MiB; a namespace's is `max_log_bytes`.
 
 **Network (`RaftNetworkV2`).** `append_entries`, `vote` and `full_snapshot` run over QUIC (quinn). Every message carries a `GroupId`: the control group, or a namespace id plus namespace epoch. One connection per peer pair serves all groups, and cache traffic too. A `GroupRouter` on the receiving side dispatches to the right `Raft` handle. It drops messages for any group, epoch or `RaftNodeId` that is not in this node's current assignment.
 
 **Snapshots.** A state machine builds a snapshot as an in-memory handle with no serialization, so snapshotting often costs little. Serialization happens only when a snapshot is streamed to a peer or to a sink. The transport writes a header (format version, group, epoch, last log id, membership) and then the state machine's records, on one QUIC stream. The receiver rebuilds state as records arrive, so neither side holds a second serialized copy. In 0.10, the network implementation chooses the snapshot data type: quorumfs uses the handle and streams it in `full_snapshot`. A node installs at most one snapshot at a time.
+
+> **Status (M2):** snapshots are still sent as one serialized message of up to 16 MiB, which covers the control group, whose log is capped at 16 MiB. Streaming, as described above, comes with namespaces in M6, whose snapshots can be far larger.
 
 **Leader IDs.** Groups use openraft's default `leader_id_adv`, where a leader id is `(term, node_id)`. These ids are totally ordered, and a term can have more than one leader. A term alone therefore never identifies a leader. Anything used as a fence uses the full leader id (see [Namespace leaders](#namespace-leaders)).
 
@@ -362,7 +368,7 @@ The control group is one [openraft](https://docs.rs/openraft/latest/openraft/doc
 - A Raft node ID is a `u64` allocated by the control group: `(cluster_epoch << 48) | index`, where `index` is the log index of an `AllocateId` entry. The cluster epoch is bumped whenever the control group is force-recovered. IDs therefore stay unique even though a recovered control group's log indexes start over. IDs are never reused.
 - The control group keeps the map `ProcessId → RaftNodeId`. A renewal keeps its Raft ID, and a restart always gets a new one.
 - A restarted node never rejoins a group under its old ID with an empty log; that could let it vote twice in one term.
-- When a node is removed from a group, it is told, and it shuts that Raft instance down instead of letting it campaign with stale membership.
+- A voter removed from the control group keeps its replica, under the same ID and with the same log, so the leader may add it back later. Pre-vote keeps it from disrupting the group meanwhile: its peers refuse to vote while they hear from a leader. A removed namespace replica is told, and shuts its Raft instance down instead of campaigning with stale membership.
 
 **Tuning starting points.** Groups span zones by default, so the defaults are safe across zones: `heartbeat_interval` 100 ms and `election_timeout_min/max` 500/1000 ms. Single-zone deployments may use 50 ms and 150/300 ms. Keep the heartbeat under half the minimum election timeout. Snapshots are triggered by log bytes, with `SnapshotPolicy::LogsSinceLast` as a backstop. Keep `max_in_snapshot_log_to_keep` small, and raise `install_snapshot_timeout` for large namespaces.
 
@@ -391,6 +397,15 @@ Entries are `ControlEntry`: core entries such as `AllocateId`, `GrantLease`, `Re
 - **Snapshots:** the control snapshot holds the core state, then one section per extension: `(ExtId, format version, bytes)`.
 - **Core only:** the registry is empty and no extension code is linked.
 
+**Members and repair.** Every node runs a control replica under its own Raft ID, but only the voters, plus a learner while it is being promoted, are members of the group. Each node publishes its Raft ID in `NodeMeta.raft_id`, which is how nodes find control members to send requests to. The leader checks the voter set every 500 ms and makes at most one change per round. In order, it:
+
+1. drops learners left over from an interrupted change;
+2. replaces a voter that is leaving, whose process exited (its `ProcessId` no longer maps to that ID), or that gossip has reported down for `replace_after`;
+3. grows the group to 3 voters;
+4. moves a voter out of a zone that holds two, when a free zone has a live node.
+
+A replacement is added as a learner, waits until it catches up, and is then swapped in by one membership change. A node that fails to catch up is passed over for 30 s.
+
 Every node in a cluster runs the same profile, so every voter applies the same entries identically. Control logs from different profiles are not compatible, which is one reason profile mismatches are refused at join.
 
 **`ControlExtension` (internal trait).** An extension supplies:
@@ -404,15 +419,23 @@ Every node in a cluster runs the same profile, so every voter applies the same e
 
 Extension entries carry their own preconditions, such as an expected record version, an expected partition epoch, or a budget check. Apply rejects any entry whose preconditions no longer hold. An entry proposed by a leader that has since been deposed can still commit under the next leader, and these checks keep such an entry from acting on stale decisions. `Store` and `Cache` are the only implementations in v1; the trait isn't public until the open question about plugins is settled.
 
-**Bootstrap.** A new cluster starts when `.bootstrap()` is called on exactly one node, which also fixes the cluster's profile. That node first listens for one gossip round:
+**Bootstrap.** A new cluster starts when `.bootstrap()` is called on exactly one node, which also fixes the cluster's profile. That node first listens to gossip for 3 s for peers that publish a Raft ID:
 
 - If an existing cluster with the same profile is visible, the node joins it.
 - If an existing cluster with another profile is visible, the node returns `ProfileMismatch`.
 - Otherwise, it generates a `cluster_id`, records the profile, sets `cluster_epoch = 1`, and takes Raft ID `1 << 48` (later IDs use log indexes above 0). It then initializes a one-voter control group and grows it to 3 voters as nodes join.
 
-Nodes without `.bootstrap()` never initialize a group; they wait for the control group to assign them an ID. Deriving the bootstrapper automatically was rejected: two nodes partitioned at startup could both pick themselves.
+Nodes without `.bootstrap()` never initialize a group; they wait for the control group to assign them an ID, and `join()` returns once it has. An ID request is an RPC to the control leader, which writes `AllocateId`. A process asking again gets the same ID. A newer incarnation at the same address gets a new ID, and the older process's entry is dropped. Deriving the bootstrapper automatically was rejected: two nodes partitioned at startup could both pick themselves.
 
 **Recovering the control group.** If the control group loses its majority, an operator calls `cluster.force_recover_control(assert_dead)` on a surviving control voter, naming the lost voters' `ProcessId`s. The call fails if any of them is visible in gossip. Otherwise, it starts a new one-voter control group from the survivor's state with `cluster_epoch + 1` and grows it back to 3. IDs, tokens and partition epochs carry the cluster epoch in their top bits, so nothing allocated after recovery can collide with, or sort below, anything allocated before. The new leader waits a full node-lease and lease TTL before treating any lease as expired. Entries committed only on the lost majority, such as a lease grant, may be gone, and the result says so. Each extension then reconciles its state with what nodes actually hold: namespace records (see [Namespace coordination](#namespace-coordination)) and the cache partition table (see [Failover and rebalancing](#failover-and-rebalancing)).
+
+As built (M10):
+
+- The survivor applies every entry in its log, committed or not, as namespace recovery does, then seeds a new group at that index under Raft id `(cluster_epoch + 1) << 48`. Recovery is refused unless the cluster speaks protocol 2, and unless the voters not named in `assert_dead`, with the survivor, are fewer than a majority. The lost processes are evicted, and the recovery is recorded in the core state.
+- Other nodes see a control member of a newer epoch in gossip, ask its leader for an id (an id from an older epoch is replaced, not returned), and start a new replica under it. Until then they keep their old ids, so their node leases renew as before. Voter repair only promotes ids of the current epoch.
+- The survivor grants no lease for one node-lease TTL: a lease never outlives its holder's node lease, so by then every holder the lost leader knew of has seen its lease end.
+- Store: the table's generation jumps to `cluster_epoch << 48`, so nodes adopt it at once. A node whose previous view held a record the new table lacks, or holds at a lower version, reports it (`Adopt`); the leader takes it unless the namespace was deleted (deletes leave a tombstone from protocol 2 on) or its record changed since the recovery. Replicas of a reported record keep running until the leader answers. Limitation: a record changed on both sides of the recovery keeps the survivor's version, and its group's voters may then disagree with the record until an operator recovers the namespace.
+- Cache: the lost voters may have moved partitions the survivor doesn't know of, so every assigned partition starts a new lineage under the new epoch, empty, with its primary as the only in-sync copy; failover then replaces lost primaries. Cached data is dropped rather than risk serving a stale copy.
 
 > **Operator responsibility:** only call this when the named voters are known to be gone, for example because their processes were terminated. If they are merely partitioned, two control groups will exist.
 
@@ -425,8 +448,9 @@ Core, every profile.
 Every node holds a node lease from the control group, renewed every `node_lease_ttl / 3`.
 
 - **Validity:** a node treats its lease as valid until `ttl − lease_margin` after it sent the last renewal that succeeded.
-- **Renewals are RPCs to the control leader, not log writes.** The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable()` per batch. Then it acknowledges them and records the receive time in volatile memory.
+- **Renewals are RPCs to the control leader, not log writes.** Control RPCs (ID allocation, renewals, `leave()`) use their own transport service; any member answers a request it can't serve with the leader's address. The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable(ReadPolicy::ReadIndex)` per batch. Then it acknowledges them and records the receive time in volatile memory.
 - **Leader changes:** a new control leader treats every lease as renewed at the moment it became leader, so it never judges a lease expired before its holder would.
+- **Lapses are final:** a renewal sent after the node lease ran out starts a new node-lease epoch. Leases taken under the old epoch stay lost even though the node lease is valid again.
 - **Eviction:** an evicted process's lease is never renewed again, and it must restart to rejoin.
 
 What depends on the node lease:
@@ -443,11 +467,17 @@ App-level leaders are leases in the control group, and each grant carries a fenc
 - **`lead(name)`, or `lead_with(name, ttl)`** (default TTL 10 s): the control leader checks its volatile table. If the lease is free, or its holder hasn't renewed for a full TTL by the leader's monotonic clock, the leader proposes `GrantLease { name, holder, ttl, expected: Option<FencingToken> }`.
   - Apply grants only if the current token equals `expected` (compare-and-set), so neither racing grants nor a deposed leader's proposal can grant twice.
   - The token is `(cluster_epoch << 48) | index`, where `index` is the log index of the grant.
-- **Renewal:** every `ttl / 3`, by RPC, batched and leader-confirmed like node leases.
-- **When the holder treats the lease as lost:** at `ttl − lease_margin` after sending its last successful renewal, or when it loses its node lease.
+  - Every `lead` returns a new grant with a new token. A process that leads a name it already holds loses its old handle before the request is sent, and the leader replaces the grant at once.
+  - The leader records when it proposes each grant, and a lease expires no earlier than a full TTL after that. This covers the moment between the grant applying and its holder's first renewal being recorded.
+  - Before proposing a takeover, the leader revokes the expired token: it never renews that token again, even while the new grant is still committing.
+  - The TTL must be longer than `lease_margin`.
+- **Names:** 1 to 256 bytes. Names starting with `quorumfs/` are reserved for quorumfs itself.
+- **Renewal:** every `ttl / 3`, by RPC, batched and leader-confirmed like node leases. After confirming, the leader checks that the token is still current and not revoked.
+- **When the holder treats the lease as lost:** at `ttl − lease_margin` after sending its last successful renewal, or when it loses its node lease. Loss is final: the handle never counts as held again, and the holder calls `lead` for a new grant.
 - **New control leader:** waits a full TTL from its election before granting any lease that wasn't released.
 - **`lease.lost()`** resolves on a failed renewal past the margin, loss of the node lease, `leave()`, or removal of this node.
-- **`lease.release()`** frees it immediately with a `ReleaseLease { name, token }` write.
+- **`lease.release()`** frees it immediately with a `ReleaseLease { name, token }` write. `leave()` releases the node's leases the same way.
+- **Health:** `cluster.health()` reports whether the node has joined, holds its node lease, and leads or votes in the control group. `Health::is_ready()` is the node lease alone, so a lone bootstrap node is ready too.
 
 **Using the token.**
 
@@ -490,10 +520,14 @@ pub enum StoreOp {
 
 pub enum Compare {
     Version { key: Key, cmp: Cmp, version: Version },  // Version(0) = absent
-    Value   { key: Key, cmp: Cmp, value: Bytes },
+    Value   { key: Key, cmp: Cmp, value: Bytes },      // fails if the key is absent
 }
+pub enum Cmp { Equal, NotEqual, Less, Greater }
 
-pub enum TxnOp { Get { key: Key }, Put { key: Key, value: Bytes }, Delete { key: Key }, Append { key: Key, data: Bytes } }
+pub enum TxnOp {
+    Get { key: Key }, Put { key: Key, value: Bytes }, Delete { key: Key }, Append { key: Key, data: Bytes },
+    Version { key: Key },                          // the version alone: what put_if reports on a mismatch
+}
 // + impl Display for Command
 
 openraft::declare_raft_types!(
@@ -511,7 +545,7 @@ openraft::declare_raft_types!(
 <a id="fenced-writes"></a>**Fenced writes.** Each namespace keeps a fence table: `lease name → highest token seen`. A command with `fence = (name, token)` is checked against it:
 
 - If `token` is lower than the entry, apply rejects the command with `Fenced` and changes nothing.
-- Otherwise, apply records `token` and applies the op.
+- Otherwise, apply applies the op, and records `token` unless the op was refused (for example with `QuotaExceeded`): a refused command changes nothing, the fence table included.
 
 The table is replicated state, so the check holds under any pause: a holder that wakes up after its lease passed to someone else can't overwrite the new holder's writes. Fence entries live as long as the namespace; their count is bounded by the number of distinct lease names used against it.
 
@@ -519,27 +553,42 @@ The table is replicated state, so the check holds under any pause: a holder that
 
 **State machine (`RaftStateMachine`).** `NamespaceTree` holds:
 
-- `im::OrdMap<Key, Value>`;
+- `imbl::OrdMap<Key, Value>`;
 - the session table and the fence table;
 - `last_applied` and the last membership.
 
 ```rust
-pub struct Value { chunks: im::Vector<Bytes>, len: u64, version: Version }
+pub struct Value { chunks: imbl::Vector<Bytes>, len: u64, version: Version }
 ```
 
 `Put` stores the entry's `Bytes` as a single chunk. `Append` pushes a chunk, so it costs O(appended bytes), not O(value size). When a value passes 64 chunks, the replica merges small chunks. That merge only changes the local representation, never a result. Reads return a cheap clone of the chunk list that implements `Buf`. A snapshot handle is a clone of the persistent map plus both tables, and is streamed as records.
+
+**Streamed snapshots.** A state machine's snapshot type is its own cheap handle (`SnapshotData`), not bytes. To send one, the leader opens one transport stream to the follower. The first frame is a header (group, target, vote, snapshot meta). Each record after it is encoded only as it is sent, with backpressure. The follower rebuilds the snapshot record by record (`SnapshotBuilder`), so neither side holds a second encoded copy of the state. A namespace snapshot's records are:
+
+- a header (format, revision, bytes used);
+- one record per key, carrying the first 1 MiB of the value and sharing the stored buffers;
+- one more record per further MiB;
+- the sessions, then the fences.
+
+A stream that breaks off before its end marker installs nothing. The control group's snapshot stays one encoded blob, sent in 1 MiB records.
 
 **Quota.** `max_bytes` caps the sum of key and value sizes. A write that would pass it fails with `QuotaExceeded`. In a transaction, the size after all ops is what counts.
 
 **Reads.**
 
-- `Linearizable`: `ensure_linearizable()` on the leader, or `read_log_id` from the leader plus wait-for-apply on a follower. Either way, the leader must hold a valid node lease.
+- `Linearizable`: `ensure_linearizable(ReadPolicy::ReadIndex)` on the leader, or `get_read_log_id(ReadPolicy::ReadIndex)` from the leader plus wait-for-apply on a follower. Either way, the leader must hold a valid node lease.
 - `Lease`: `ReadPolicy::LeaseRead`. This is only safe under the timing assumptions, so prefer `Linearizable` unless latency demands otherwise.
 - `Local`: read the local `NamespaceTree`, which may be stale.
 
 Each read result carries the revision it was served at.
 
-**Watches.** Each event carries the revision that produced it. `watch_from(prefix, revision)` replays events after `revision` from the replica's unpurged log. If that part of the log has already been purged, the stream starts with a `Resync` event and the caller should re-read the prefix. If the replica serving a watch is removed or replaced, the watch moves to another replica and resumes from its last revision.
+**Large values.** A reply must fit in one transport message (16 MiB), but a value grown by appends may not. Reads therefore fetch a value in pieces of up to 4 MiB, each a separate read with the same mode, and keep them only if every piece has the same version; if the value changes midway, the read starts over. Scan pages stop early once they carry 4 MiB of values. `list` returns keys with their versions and lengths but no values.
+
+**Watches.** Each replica keeps a history of recent changes, recorded as it applies them: each change's revision, key and what happened (`Put { value }`, `Append { data }`, `Delete`, or `Move { from }` on the new key with a `Delete` on the old one). The history is local to the replica, not replicated state, and is capped at `max_log_bytes / 2`, dropping whole revisions from the front. A snapshot install empties it, since the changes it covers never passed through the replica.
+
+- **Serving:** a watch is a sequence of long polls to the closest replica, as for `Local` reads: "changes under this prefix after revision r". The replica answers once it has some, or after 2 s with none and the revision it has reached, so a quiet watch still moves forward. One answer carries whole revisions, up to a quarter of the transport's message limit.
+- **Resync:** if the replica no longer holds every change after r, it answers `Resync` with its revision. The caller should re-read the prefix and carry on after that revision. A watch also resyncs when the namespace's epoch changes, since a recovered group's revisions don't continue the old changes.
+- **Failover:** if the replica fails or is replaced, the next poll goes to another one and resumes after the last revision delivered. A replica that is behind the caller holds the poll until it catches up.
 
 ### Namespace coordination
 
@@ -552,12 +601,33 @@ The control leader runs placement, repair, `leave()` hand-offs, `force_recover`,
 
 **Store entries** (`Store::Entry`), each applied only if its preconditions still hold:
 
-- `CreateNamespace`: rejected if the name exists, or if the profile lacks the kind's extension (a `Kv` namespace without `kv`, or a `Volume` without `volumes`).
-- `DeleteNamespace`.
-- `Reserve { node, bytes, record_version }`: applies only if the reservation fits and the record is unchanged.
-- `SetVoters { name, voters, record_version }`.
-- `Release { node, bytes }`.
-- `FenceNamespace { name, new_epoch, evict, record_version }`.
+- `Budget { process, bytes }`, `Forget { process }`: a node's `store_memory`, recorded when it starts and dropped once it has exited holding no replica.
+- `CreateNamespace { name, kind, spec, placement }`: creates the record and reserves memory on every placed node in one entry. If the name exists with the same kind and settings, it opens it instead. It is refused if the name exists otherwise (`ConfigMismatch`) or if the profile lacks the kind's extension (a `Kv` namespace without `kv`, or a `Volume` without `volumes`). It is also refused if the placement no longer fits: a node has no budget or no room left, or the placement doesn't name `replicas` distinct nodes. Each replica gets a Raft node id `(cluster_epoch << 48) | n` from a counter in the store state, never reused.
+- `DeleteNamespace`: removes the record, which releases its reservations; each replica's node stops its group when it sees the record gone.
+- Repair entries, each applied only if the record is still at the version it was planned against:
+  - `BeginChange { name, version, add, remove }`: starts a change of voters (add a replica, remove one, or replace one with another), one at a time per namespace. It allocates the new replica's Raft id and reserves its memory, if it fits.
+  - `AbandonChange { name, version }`: gives up on the replica being added, because its node died or is leaving.
+  - `FinishChange { name, version, voters }`: the namespace's leader reports its group's voters once the change has committed. They become the record's voters, and the change ends.
+  - `Drain { process, shrink, draining }`: marks a node as leaving, or clears the mark.
+  - `Recover { name, version, survivor }`: starts the namespace again under a new epoch (see [Recovering a stalled namespace](#namespace-config-and-failure-semantics)).
+- **Reservations follow the records:** a node's reserved memory is computed from the records that name it, as a voter or as the replica being added. A finished, abandoned or recovered change releases memory by changing the record, so no separate release entry exists and none can be missed.
+
+**Placement.** The control leader plans each new namespace:
+
+- **Candidates:** nodes with a budget, a live process, a valid node lease and known tags.
+- **Order:** it takes one node per `spread_by` zone first, then any node with room, least reserved first.
+- **Serial:** it plans one namespace at a time, so namespaces created together spread out instead of piling onto the same least-loaded nodes.
+- **Retry:** apply checks the placement again. If it no longer fits, which only happens after a control-leader change, the leader plans again.
+
+**Starting a group.** Each node pulls the store table from the control leader, as cache nodes do, and starts a replica for every record that names it. The voter with the lowest Raft id initializes the group with every voter, once it knows their addresses; the others wait for the leader to reach them.
+
+**Routing.** Each node's store service runs on transport service 5.
+
+- **Writes and `Linearizable` reads:** a node that holds no replica, or a follower, sends them to the namespace's leader. It tries its last known leader, then the replicas, and follows `NotLeader` hints.
+- **`Local` reads:** they try this node's own replica, then replicas in its zone.
+- **Lease check:** a leader serves writes and linearizable reads only while it holds a node lease.
+- **Retries:** a call retries for up to `request_timeout` (30 s), resending the same command, which applies once.
+- **`acked`:** each node's store handle is one client. A command's `acked` is one below its oldest outstanding seq, so the session table keeps only results the client may still ask for.
 
 **Leader changes.** A new control leader rebuilds its working state from scratch:
 
@@ -567,16 +637,16 @@ The control leader runs placement, repair, `leave()` hand-offs, `force_recover`,
 
 **Namespace records vs Raft membership.** Each namespace's Raft membership is the truth about who holds its data. The record is the coordinator's copy, updated after every change. After a control-group recovery, every node reports the groups it hosts with their memberships, and the control leader reconciles records to them before resuming repairs.
 
-**Replacing a dead replica.**
+**Replacing a dead replica.** The control leader plans each change and records it; the namespace's leader makes it in the Raft group.
 
-1. Trigger: the grace timer fires for a `MemberDown` process, or a `Rename` arrives with a new incarnation.
-2. The control leader picks a target node that isn't already a voter and fits `spread_by` and unreserved memory. It commits `Reserve`, so two placements can't both take the last free space.
-3. The namespace leader calls `add_learner(new_id, node, blocking = true)`; the snapshot streams first, then the log tail.
+1. Trigger: a voter's process has exited (a restart allocates a new id, and the old process leaves the control group's id map), or the control leader has seen its node lease expired for the namespace's `replace_after`. A pause shorter than that replaces nothing.
+2. The control leader picks a target node that isn't already a replica and fits `spread_by` and unreserved memory: a zone the remaining voters don't cover first, then the least reserved. It commits `BeginChange`, which reserves the target's memory, so two placements can't both take the last free space. Placements and repairs are planned one at a time.
+3. The target node sees the change in the table and starts an empty replica. The namespace's leader calls `add_learner(new_id, node, blocking = true)`; the snapshot streams first, then the log tail.
 4. Once the learner has caught up, one `change_membership` call promotes it and removes the dead ID. openraft uses joint consensus internally.
-5. The control leader commits `SetVoters` and `Release` for the dead replica's reservation. It then tells the removed node to drop the group if that node is still running.
-6. All membership changes for a group run through one serialized queue on its leader, because concurrent calls can interleave into an unintended config. If the namespace leader or the control leader changes mid-repair, the repair restarts at step 3 from the group's actual membership. Before retrying, any reservation for a target that never joined is released.
+5. The leader reports the group's voters with `FinishChange`. The removed node stops its replica as soon as its table no longer names it; a node never restarts a replica id it has stopped, since that replica's state is gone.
+6. Each group runs one membership change at a time, from its leader, and only while its membership is settled (not joint, and applied). If the namespace leader or the control leader changes mid-repair, the next leader carries on from the group's actual membership. A learner left from an abandoned change is removed; a change the record missed is reported. If the target dies or starts leaving, the control leader abandons the change, and the leader drops the learner unless it is already a voter.
 
-If no target exists, the namespace stays under-replicated with `NamespaceDegraded` raised, and the control leader retries whenever a `MemberUp` adds capacity.
+If no target exists, the namespace stays under-replicated and the control leader retries every round (every 500 ms). A namespace short of `replicas` voters, after a shrinking leave or a recovery, grows back the same way, with no voter removed.
 
 ![Replacing a lost replica in five stages, and the repair window during which the namespace runs one replica short](docs/diagrams/06-replica-repair.svg)
 
@@ -593,8 +663,8 @@ Every write is Raft-committed, so a namespace accepts writes only while a majori
 | `max_log_bytes` | `u64` | `max_bytes / 4`, min 16 MiB | Cap on the unpurged log. A snapshot is triggered at half; writes wait at the cap. |
 | `default_read` | `ReadMode` | `Linearizable` | Read mode when the caller does not pass one. |
 | `spread_by` | `Option<String>` | `Some("zone")` | Node tag replicas are spread across when possible. |
-| `replace_after` | `Duration` | 30 s | Grace before a `MemberDown` replica is replaced. Restarts are replaced immediately. |
-| `snapshot_sink` | `Option<Sink>` | `None` | Periodic export of namespace snapshots to a directory or custom store. |
+| `replace_after` | `Duration` | 30 s | How long a replica's node may go without a node lease before the replica is replaced. Restarts are replaced immediately. |
+| `snapshot_sink` | node setting | `None` | Periodic export of every namespace's snapshot, with its kind and settings, to a `SnapshotSink` (`DirSink`, or a custom store). Set per node on the builder, with `snapshot_every` (30 s); every node needs the same sink. |
 
 `NamespaceDegraded` fires when fewer than `replicas` voters are live, and clears when repair finishes.
 
@@ -615,13 +685,14 @@ Every write is Raft-committed, so a namespace accepts writes only while a majori
 
 **Recovering a stalled namespace.** `cluster.force_recover(name)` is an explicit operator call. The control leader runs it, and it requires a control-group quorum.
 
-1. The control leader classifies each voter. A voter is lost if its node lease has expired, and alive if its node still holds one. If the alive voters form a majority, the call is refused: the group isn't lost, the caller's side is just partitioned from it.
-2. It commits `FenceNamespace`, which bumps the record's epoch and evicts the lost processes. Their node leases are never renewed again, and they must restart, under a new incarnation, to rejoin.
-3. It waits `node_lease_ttl × (1 + max_clock_drift)`. By then, any lost voter that is still running has stopped acknowledging writes and `Linearizable` reads.
-4. It picks the most up-to-date survivor (the highest last log id, including uncommitted entries) and starts a fresh group under new Raft IDs and the new epoch, seeded with `install_full_snapshot()`. Normal repair then restores the replica count.
-5. The result names the old group's last known commit index and the survivor's, so the caller knows which writes may be gone.
+1. The control leader classifies each voter. A voter is lost if its process has exited or its node lease has expired, and alive if its node still holds one. If the alive voters form a majority, the call is refused with `RecoveryRefused`: the group isn't lost, the caller's side is just partitioned from it. It is refused too if no voter is alive.
+2. It evicts the lost processes (`ControlEntry::Evict`). Their node leases are never renewed again, and they must restart, under a new incarnation, to rejoin.
+3. It waits `node_lease_ttl × 1.1` (10% clock drift). By then, any lost voter that is still running has stopped acknowledging writes and `Linearizable` reads.
+4. It asks each surviving replica how far its log goes, picks the one with the highest last log index, and commits `Recover`. The record moves to a new epoch, with that survivor as its only voter under a new Raft id. Repair then adds replicas back.
+5. The survivor builds the new group's starting state from its old replica: the applied state, plus every command still in its log, committed or not. It starts the new group with `install_full_snapshot()` at that index, so revisions carry on from it, then elects itself.
+6. The result (`Recovery { epoch, revision, committed }`) gives the revision the namespace starts again from, and the last revision the survivor knew to be committed. Writes acknowledged up to `committed` are kept; later ones may be gone.
 
-Survivors shut down their old Raft instances, and `GroupRouter` drops traffic for the old epoch. A lost voter that pauses between its lease check and sending an acknowledgement (see [Assumptions](#overview)) can still acknowledge a write that the new group doesn't have.
+Survivors shut down their old Raft instances, and `GroupRouter` drops traffic for the old epoch, since the epoch is part of the group's id. Handles follow the record to the new epoch. A lost voter that pauses between its lease check and sending an acknowledgement (see [Assumptions](#overview)) can still acknowledge a write that the new group doesn't have.
 
 ![force_recover in five steps, when it is refused, and the namespace before and after recovery](docs/diagrams/07-force-recover.svg)
 
@@ -630,7 +701,7 @@ Survivors shut down their old Raft instances, and `GroupRouter` drops traffic fo
 - **Per replica:** at placement, the control leader reserves `max_bytes + max_log_bytes` against the target's budget.
 - **Snapshot headroom:** each node also keeps headroom equal to its largest hosted `max_bytes`, for its one in-flight snapshot install. A lagging follower briefly holds both its old map and the incoming one.
 - **Placement:** fails if reservations plus headroom would exceed the budget.
-- **Not reserved:** session tables, fence tables, watch buffers and QUIC buffers are bounded by config but not counted, so set the budget below the process memory limit.
+- **Not reserved:** session tables, fence tables, watch histories (up to `max_log_bytes / 2` per replica, mostly sharing buffers with the stored values) and QUIC buffers are bounded by config but not counted, so set the budget below the process memory limit.
 
 ### Namespace leaders
 
@@ -658,13 +729,13 @@ Feature `kv`. The `Kv` handle (crate `quorumfs-kv`) turns calls into namespace c
 | --- | --- |
 | `get(key)`, `get_with(key, mode)` | The entry, or `None`. |
 | `put(key, value)` | Replace or create; returns the new version. |
-| `put_if(key, expected, value)` | Write only if the version equals `expected` (`None` = absent); otherwise `VersionMismatch { current }`. |
+| `put_if(key, expected, value)` | Write only if the version equals `expected` (`None` = absent); otherwise `NamespaceVersionMismatch { current }`. A transaction underneath: `when(version == expected).then(put).otherwise(version)`. |
 | `append(key, data)` | Append to the value, creating it if absent. |
-| `delete(key)`, `delete_if(key, expected)` | Remove; deleting an absent key succeeds and returns `Version(0)`. |
+| `delete(key)`, `delete_if(key, expected)` | Remove; deleting an absent key succeeds and returns `Version(0)`. `delete_if` fails with `NamespaceVersionMismatch { current }` unless the key is at `expected`. |
 | `scan(prefix, cursor, limit)`, `range(start..end, cursor, limit)` | Ordered keys and entries, one page at a time; each page is consistent at its revision, but pages may see different revisions. |
-| `txn()` | `when(Compare…)` conditions, then `then(Op…)` or `otherwise(Op…)`; all-or-nothing in one log entry, returning `TxnResult { succeeded, responses, revision }`. Nested transactions aren't allowed. |
+| `txn()` | `when(Compare…)` conditions, then `then(Op…)` or `otherwise(Op…)`; all-or-nothing in one log entry, returning `TxnResult { succeeded, responses, revision }`. Ops run in order and see each other's writes. The keys and data of the whole transaction count against `max_write_bytes`, and so do the values it reads (`TooLarge`); the quota is checked after the last op. Nested transactions aren't allowed. |
 | `put_fenced(&lease, key, value)`, `txn().fenced(&lease)` | As above, plus the namespace's fence check for that lease. |
-| `watch(prefix)`, `watch_from(prefix, revision)` | Stream of `KvEvent { revision, key, kind: Put { value, version } \| Delete }`, plus `Resync`. |
+| `watch(prefix)`, `watch_from(prefix, revision)` | A `KvWatch` whose `next()` gives `KvEvent::Put { revision, key, value }`, `Append { revision, key, data }`, `Delete { revision, key }` or `Resync { revision }`. A key's version after a put or append is `Version(revision)`. Appends carry the appended data, not the whole value, so an event stays as small as the write. |
 
 **Guarantees.**
 
@@ -691,11 +762,11 @@ Feature `volumes`. A volume is a namespace of kind `Volume`. `quorumfs-volume` i
 | `append(path, bytes)` | `Append` |
 | `rename(from, to)` | `Move` |
 | `delete(path)` | `Delete` |
-| `read(path)` | `get`, returning `FileContent` |
-| `list(prefix)` | prefix scan of keys only, all pages |
-| `watch(prefix)`, `watch_from(prefix, revision)` | namespace watch, mapped to `FsEvent { revision, path, kind: Written \| Deleted }` plus `Resync` |
+| `read(path)` | a read in pieces, returning `FileContent`: a cheap handle on the pieces that implements `Buf`, with `version()`, `len()` and `to_bytes()` |
+| `list(prefix)` | a prefix scan of keys only, all pages, returning the paths |
+| `watch(prefix)`, `watch_from(prefix, revision)` | namespace watch, mapped to `FsEvent::Written { revision, path }` (a put, an append, or a rename's target), `FsEvent::Deleted { revision, path }` (a delete, or a rename's source) and `FsEvent::Resync { revision }` |
 
-**Paths.** A path is UTF-8 and `/`-separated, with no leading `/`, no empty segments, no `.` or `..` segments, and at most 1,024 bytes; anything else is `InvalidPath`. The rules are checked in the volume API and again in apply for `Volume` namespaces, so no client version can store an invalid path. The namespace is flat: directories are implicit prefixes, `list(prefix)` returns every path that starts with `prefix`, and `rename` moves one file.
+**Paths.** A path is UTF-8 and `/`-separated, with no leading `/`, no empty segments, no `.` or `..` segments, and at most 1,024 bytes; anything else is `InvalidPath`. A `list` or `watch` prefix is empty, a path, or a path followed by `/`. The rules are checked in the volume API and again in apply for `Volume` namespaces, so no client version can store an invalid path. The namespace is flat: directories are implicit prefixes, `list(prefix)` returns every path that starts with `prefix`, and `rename` moves one file.
 
 **What volumes add over a KV namespace.**
 
@@ -720,7 +791,7 @@ Keys follow the KV rules: 1 to 1,024 arbitrary bytes, otherwise `InvalidKey`.
 - **One stream per partition:** a primary streams a partition's writes, for every cache, to the partition's backups. A backup in position `i` receives only the caches whose `replicas` is above `i`.
 - **Epochs:** every table change for a partition increments its epoch. Epochs carry `cluster_epoch` in their top bits, like tokens, so they never go backwards, including across control-group recovery.
 - **Placement:** the control leader assigns primaries and backups evenly across nodes, spreads a partition's copies across `spread_by` values (zones) when possible, and keeps every node within its cache budget.
-- **Distribution:** the control leader pushes each committed table change to every node. A request sent with a stale table reaches a node that isn't the primary, which answers `NotOwner { epoch }`; the handle refreshes its table and resends.
+- **Distribution:** every node pulls the table from the control leader every 200 ms, sending the generation it has, and at once when a request finds it stale. A request sent with a stale table reaches a node that isn't the primary, which answers `NotOwner { epoch }`; the handle refreshes its table and resends.
 
 ### Writes and reads
 
@@ -731,7 +802,8 @@ Keys follow the KV rules: 1 to 1,024 arbitrary bytes, otherwise `InvalidKey`.
 - **Retries apply once:** the session table of recent results per client is part of the partition's replicated state, so a resent `put_if` or `delete` takes effect once, even across a failover.
 - **Versions:** a `CacheVersion` is `(partition epoch, sequence)`, compared lexicographically, and the sequence restarts with each new epoch. A key's versions therefore only grow, across failovers too. `put_if(key, None, value)` creates only if absent.
 - **Slow backups:** if a backup doesn't acknowledge within `backup_timeout`, the primary proposes `ShrinkInSync { partition, epoch, process }` and waits for it to commit before acknowledging writes without that backup. Only in-sync copies can be promoted, so dropping a backup can never lose an acknowledged write. A backup that catches up rejoins with `ExpandInSync`.
-- **Reads:** `CacheRead::Primary` reads the primary, which returns only acknowledged writes; within the timing assumptions it never returns a value older than a completed write. `CacheRead::Nearest` reads the closest copy (same zone first), which may be stale. While a partition's primary is unreachable, primary reads fall back to an in-sync backup.
+- **Reads:** `CacheRead::Primary` reads the primary, and is linearizable per key within the timing assumptions. While a partition's primary is unreachable, primary reads wait for failover: a backup may hold a write the primary never applied, or, once dropped from the in-sync set, miss one, so reading it could go back in time. `CacheRead::Nearest` reads the closest in-sync copy (this node's own first), which may be stale, and stays available meanwhile.
+- **Primary tenures:** a primary serves a partition only within a tenure, started on a table freshly fetched from the control leader and tied to the epoch of its node lease. Any lapse of the node lease, even one renewed later, ends the tenure, so a primary that was paused past failover serves nothing until it has learned the new table.
 - **TTL and eviction:** the primary decides both, and streams expiries and evictions to backups like deletes. TTLs travel as remaining durations, so no wall clock is involved. Each copy of a partition holds at most its share of the cache's `max_bytes` (`max_bytes / cache_partitions`), and the primary evicts approximately least-recently-used entries to stay under it. A full cache evicts; it never fails a write with `QuotaExceeded`.
 
 ![Cache write path through the primary and in-sync backups, near-cache invalidation, and failover when a primary's node lease expires](docs/diagrams/11-cache-write-and-failover.svg)
@@ -741,7 +813,7 @@ Keys follow the KV rules: 1 to 1,024 arbitrary bytes, otherwise `InvalidKey`.
 A cache created with `near_cache(NearCache::new(max_bytes).max_staleness(d))` keeps a local copy of recently read entries on every node, so repeat reads skip the network. Whether a cache has a near cache, and its size and staleness, are fixed when the cache is created.
 
 - **Filling:** a `get` that misses the near cache reads the primary and keeps the result locally.
-- **Invalidation:** a node subscribes to the primaries of the partitions it holds near entries for. Each primary sends key invalidations after it acknowledges writes and deletes, and after expiries and evictions. A node drops all near entries of a partition when the partition's epoch changes or its subscription breaks.
+- **Invalidation:** a near read subscribes the node to the partition's primary for `max_staleness`. Each primary sends key invalidations, on their own transport service, after it acknowledges writes and deletes, and after expiries and evictions. A node drops all near entries of a partition when the partition's epoch changes, and drops a read's result if an invalidation for the partition arrived while the read was in flight.
 - **Bounded staleness:** invalidations are best-effort, so every near entry also expires `max_staleness` after it was read from the primary. A near read is never older than that.
 - **Own writes:** a node's own write or delete updates or drops its near entry before the call returns, so a node always reads its own writes.
 - **Bypass:** `get_with(key, CacheRead::Primary)` skips the near cache.
@@ -751,11 +823,11 @@ A cache created with `near_cache(NearCache::new(max_bytes).max_staleness(d))` ke
 
 The control leader runs these. Every table change is a control-group entry whose precondition is the partition's expected epoch, so a deposed leader's stale change can't apply.
 
-- **Primary lost:** when the primary's process restarts (`Rename` with a new incarnation), or the control leader judges its node lease expired and then waits `node_lease_ttl × max_clock_drift` more, the leader promotes an in-sync backup, bumps the epoch and commits the new table. By then the old primary has stopped serving, because its node lease has lapsed. The leader prefers the backup with the highest version, which may also hold writes that were never acknowledged. Writes to the partition wait, up to their deadline, until the promotion. Primary reads fall back to backups meanwhile.
+- **Primary lost:** when the primary's process restarts (`Rename` with a new incarnation), or the control leader judges its node lease expired and then waits `node_lease_ttl × max_clock_drift` more, the leader promotes an in-sync backup, bumps the epoch and commits the new table. By then the old primary has stopped serving, because its node lease has lapsed. The leader prefers the backup with the highest version, which may also hold writes that were never acknowledged. Writes and primary reads to the partition wait, up to their deadline, until the promotion; `Nearest` reads are served from backups meanwhile.
 - **Backup lost:** the primary drops it from the in-sync set, as for a slow backup. The control leader then assigns a new backup, which copies the partition from the primary, follows its live writes, and joins the in-sync set.
 - **No copy left:** with `replicas = 1`, or when no in-sync backup survives, the control leader assigns a new, empty primary. The partition's entries are lost, in every cache.
-- **Node joins:** the control leader moves partitions to it a few at a time until placement is even. A moving partition gets the new node as an extra copy, which copies the partition, follows its live writes, joins the in-sync set, and then replaces the old copy with one table change.
-- **`leave()`:** the node hands each of its partition copies off the same way before it exits, so no partition runs a copy short.
+- **Node joins:** the control leader moves partitions to it, up to `max_moves` (16) at a time, until copies per node differ by at most one, never putting two copies in one zone where there weren't before. A moving partition gets the new node as its joining copy (`Join`), which holds the position of the copy it replaces: it copies the partition from the primary, follows its live writes, and joins the in-sync set. The primary then swaps it in with one table change. When the primary hands off its own copy, it stops serving the partition at that epoch first, for good, so the old and new primaries never serve at once.
+- **`leave()`:** the node is marked draining (`Drain`), takes no new copies, and hands each of its copies off the same way before it leaves, so no partition runs a copy short. If no copy moves for 10 s, or every other node already holds a copy of each of its partitions, `leave()` fails with `NoReplacementTarget`, unless `shrink` lets it go anyway.
 - **Control-group recovery:** every node reports the partitions it holds with their epochs and versions, and the new control leader rebuilds the table from the highest epoch per partition before it makes any other change.
 
 ### Cache config and failure semantics
@@ -785,7 +857,7 @@ The control leader runs these. Every table change is a control-group entry whose
 | Event | Outcome |
 | --- | --- |
 | A backup dies | Writes to its partitions pause for up to `backup_timeout`, then continue on the remaining copies. A new backup is filled from the primary. |
-| A primary dies | Writes to its partitions wait until its node lease expires (about `node_lease_ttl`), then an in-sync backup is promoted. Reads are served from backups meanwhile. A restart fails over at once. |
+| A primary dies | Writes to its partitions wait until its node lease expires (about `node_lease_ttl`), then an in-sync backup is promoted. `Nearest` reads are served from backups meanwhile; primary reads wait. A restart fails over at once. |
 | Every copy of a partition dies | That partition's entries are lost, in every cache. A new, empty primary is assigned. |
 | A node leaves with `leave()` | Its partition copies are handed off first; nothing is lost. |
 | A network partition | Primaries on the side without the control group lose their node leases and stop serving; the side with it promotes backups. |
@@ -840,18 +912,20 @@ Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoRep
 
 Wire and log encodings use postcard, which is not self-describing, so compatibility is explicit:
 
-- **Version negotiation:** every node advertises a supported range `[min_proto, max_proto]` and its profile in `NodeMeta` and in the first frame on each QUIC connection. Peers with no overlapping version, or a different profile, refuse to connect.
+- **Version negotiation:** every node advertises a supported range `[min_proto, max_proto]` and its profile in `NodeMeta`. On QUIC it offers one ALPN id per version, `quorumfs/{version}/{profile}/{cluster tag}`, newest first. Peers with no overlapping version, another profile or another cluster share no id, so the TLS handshake itself fails (`no_application_protocol`) and no request is ever sent.
 - **Activating new versions:** the control group records `active_proto`. It is raised by a Raft write only after every member supports the new version. No node proposes a `StoreOp` variant, `Compare` variant, control or extension entry, cache message, or other message newer than `active_proto`.
 - **Encoding rules:** enum variants are append-only. Never add fields to an existing message or entry; add a new variant or message instead. Extension entries are tagged by their fixed `ExtId`, so each extension evolves its own encoding independently.
 - **Partition hash:** the key-to-partition hash and its seed never change within a major version; changing them would move every cache key.
 - **Snapshot formats:** snapshot streams and sink snapshots start with a format version, and readers support the current and previous formats. Control snapshots version each extension section separately.
 - **Supported upgrades:** rolling upgrades between adjacent minor versions (N ↔ N+1) within a profile. Features new in N+1 activate only once no N node remains.
 
+As built (M10): protocol 2 is the first raise. It brings forced control recovery, sink restores (`Restore` and `Adopt` store entries), store deletion tombstones, control snapshot format 2 (the core records recoveries) and store section format 2. The control leader raises `active_proto` to the highest version every gossip member speaks, and refuses a Raft id to a node whose range doesn't include the active version. A new cluster starts at the newest version its bootstrap node speaks, so a cluster that must admit older nodes is bootstrapped by one of them. `ApplyContext` carries `active_proto`, so apply behavior that older nodes lack (tombstones) waits for it; `ControlExtension::snapshot_format(proto)` and `snapshot(proto)` write a section every node speaking `proto` can read. Sink blobs start with a magic and a format version (1).
+
 **Changing profile.** A cluster's profile can't change in place. To add or remove an extension, bootstrap a new cluster with the new profile, a new `cluster_id` and new ports, and move the app over. Lease tokens start over there, so external systems that check tokens must accept the new cluster's tokens; resetting their high-water mark is the app's decision. To keep KV data or volumes, export them with a snapshot sink and restore them into the new cluster with `restore_namespace`. Caches start empty in the new cluster.
 
 ## Security
 
-- **Transport:** QUIC uses mutual TLS. Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. A self-signed mode exists only behind the `dev-insecure` feature.
+- **Transport:** QUIC uses mutual TLS 1.3 (rustls with aws-lc-rs). Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. Peers are dialled by IP address, so certificates are checked against one shared DNS name, `quorumfs` by default (`TlsConfig::server_name` changes it): every node certificate carries it as a subject alternative name. A self-signed mode exists only behind the `dev-insecure` feature.
 - **Gossip:** authenticated with HMAC and replay protection, as described under Foca. `cluster_id` and profile keep clusters that share a network apart.
 - **Operator calls:** `force_recover*`, `restore_namespace`, `delete_namespace` and `delete_cache` are Rust calls inside the app. quorumfs exposes no remote admin endpoint, so access control is the app's job.
 - **Data access:** any node in the cluster can read and write every namespace and every cache; there is no per-namespace or per-cache access control in v1.
@@ -873,8 +947,9 @@ quorumfs/
 │   ├── quorumfs/              # public facade: Cluster, Lease, errors, runtime; Kv behind `kv`,
 │   │                          #   Volume behind `volumes`, Cache behind `cache`
 │   ├── quorumfs-membership/   # Foca runtime, NodeId, NodeMeta, gossip auth, discovery providers
-│   ├── quorumfs-transport/    # Transport trait; QUIC pool, framing, version/profile handshake, routing
-│   ├── quorumfs-raft/         # MemLogStore, RaftNetworkV2, GroupRouter, snapshot streaming (generic)
+│   ├── quorumfs-transport/    # Transport trait; QUIC pool, framing, version/profile handshake, routing;
+│   │                          #   DatagramSocket and Clock, so tests can swap the network and time
+│   ├── quorumfs-raft/         # MemLogStore, RaftNetworkV2, GroupRouter, Group, snapshots (generic)
 │   ├── quorumfs-control/      # ControlState, extension registry, ControlExtension, IDs, node leases, leases
 │   ├── quorumfs-store/        # Store extension, NamespaceTree, sessions, fences, namespace manager,
 │   │                          #   placement/repair/recovery, forwarding, watches, sinks
@@ -882,7 +957,7 @@ quorumfs/
 │   ├── quorumfs-volume/       # file API over store namespaces: path rules, FileContent, FsEvent
 │   ├── quorumfs-cache/        # Cache extension, partition table, partition manager, in-sync replication,
 │   │                          #   failover, rebalancing, eviction, near cache, Cache API
-│   └── quorumfs-testkit/      # simulated cluster and network, fault injection, history checkers
+│   └── quorumfs-testkit/      # simulated cluster, network and clocks, fault injection, history checkers
 └── examples/
     ├── leader-job.rs          # core only (default features)
     ├── session-cache.rs       # cache (--features cache)
@@ -895,20 +970,26 @@ quorumfs/
 | Dependency | Needed by | Used for |
 | --- | --- | --- |
 | `tokio` | core | Runtime, timers, channels |
-| `foca` 2 (`std`, `tracing`, `postcard-codec`), pinned in M0 | core | SWIM membership |
-| `openraft` 0.10 (`serde`), pinned in M0 | core | Raft for the control group and namespaces |
-| `quinn` + `rustls` | core | QUIC transport with mutual TLS |
+| `foca` `=2.0.0` (default features off; `std`, `tracing`, `postcard-codec`) | core | SWIM membership |
+| `openraft` `=0.10.2` (default features off; `serde`, `tokio-rt`) | core | Raft for the control group and namespaces |
+| `quinn` + `rustls` (aws-lc-rs provider) | core | QUIC transport with mutual TLS |
 | `serde` + `postcard` | core | Wire and snapshot encoding |
 | `hmac` + `sha2` | core | Gossip authentication |
 | `bytes` | core | Shared buffers |
-| `hickory-resolver` | core | DNS discovery |
+| `tokio-util` (`time`) | core | `DelayQueue` for Foca's timers |
+| `rand` 0.10 | core | Foca's random choices (Foca 2.0 takes a rand 0.10 generator) |
 | `tracing`, `metrics` | core | Observability |
 | `thiserror` | core | Error types |
-| `im` | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
+| `imbl` (the maintained fork of `im`) | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
 | `xxhash-rust` | `cache` | Key-to-partition hash |
 | `kube` | `k8s` feature | Kubernetes discovery |
 | `mdns-sd` | `mdns` feature | LAN discovery |
-| `proptest`, `turmoil` | dev | Property tests, simulated network |
+| `rcgen` | `dev-insecure` feature, testkit | Self-signed and test certificates |
+| `proptest` | dev | Property tests |
+
+DNS discovery uses the system resolver (`tokio::net::lookup_host`) instead of `hickory-resolver`: a headless service's records are all it needs.
+
+The workspace uses edition 2024 and an MSRV of Rust 1.88, the minimum both foca 2.0 and openraft 0.10 require. CI checks the MSRV.
 
 ## Milestones
 
@@ -925,29 +1006,29 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M0 — Workspace skeleton**
 
-- [ ] Create the workspace and crate stubs from the layout above; MSRV and edition pinned; `kv`, `volumes`, `cache`, `k8s`, `mdns`, `dev-insecure` features declared, with empty default features.
-- [ ] CI: `cargo fmt --check`, `clippy -D warnings`, and `cargo test` for five feature sets: none, `--features cache`, `--features kv`, `--features volumes`, and `--all-features`.
-- [ ] Pin exact `foca` and `openraft` versions; check every trait and method name in this doc against them and update the doc.
-- [ ] Check that the crate name is available; publish it with 0.1.0, not as a placeholder.
+- [x] Create the workspace and crate stubs from the layout above; MSRV and edition pinned; `kv`, `volumes`, `cache`, `k8s`, `mdns`, `dev-insecure` features declared, with empty default features.
+- [x] CI: `cargo fmt --check`, `clippy -D warnings`, and `cargo test` for five feature sets: none, `--features cache`, `--features kv`, `--features volumes`, and `--all-features`.
+- [x] Pin exact `foca` and `openraft` versions; check every trait and method name in this doc against them and update the doc. (`foca =2.0.0`, `openraft =0.10.2`.)
+- [ ] Check that the crate name is available; publish it with 0.1.0, not as a placeholder. (All ten names were free on Dec 3, 2026; publishing waits for 0.1.0 and a license.)
 
 * Exit: CI green on an empty workspace in all five feature sets.
 
 **M1 — Testkit and membership**
 
-- [ ] `Transport` trait with a QUIC implementation and a seeded in-memory simulation (drop, delay, duplicate, reorder, partition); controllable clocks with drift and pauses; history recorder.
-- [ ] Dedicated runtime and channel-based API plumbing.
-- [ ] `NodeId` with incarnation and renewal, seed query for `seen`, Foca runtime task over UDP, `DelayQueue` timers, gossip HMAC with replay window.
-- [ ] Static and DNS discovery; periodic re-announce to seeds.
-- [ ] `NodeMeta` broadcast with profile, and the `cluster.events()` stream.
+- [x] `Transport` trait with a QUIC implementation and a seeded in-memory simulation (drop, delay, duplicate, reorder, partition); controllable clocks with drift and pauses; history recorder.
+- [x] Dedicated runtime and channel-based API plumbing.
+- [x] `NodeId` with incarnation and renewal, seed query for `seen`, Foca runtime task over UDP, `DelayQueue` timers, gossip HMAC with replay window.
+- [x] Static and DNS discovery; periodic re-announce to seeds.
+- [x] `NodeMeta` broadcast with profile, and the `cluster.events()` stream.
 
 * Exit: 5 simulated nodes converge; a killed node is reported down; a restarted node produces `Rename` with a new incarnation, even after its wall clock steps backwards; a node paused past suspicion produces `Rename` with the same incarnation.
 
 **M2 — Control group**
 
-- [ ] `quorumfs-raft`: `MemLogStore` (passes openraft's storage test suite), QUIC `RaftNetworkV2`, `GroupRouter`, streamed snapshots.
-- [ ] `ControlState` with the extension registry: `Ext { id, payload }` entries and per-extension snapshot sections; explicit bootstrap recording `cluster_id`, profile and `cluster_epoch`; Raft ID allocation; `ProcessId → RaftNodeId` map.
-- [ ] Profile and version checks in gossip and the QUIC handshake; `ProfileMismatch` from `join()` and `.bootstrap()`.
-- [ ] Control-voter self-repair; control part of `leave()`; node leases.
+- [x] `quorumfs-raft`: `MemLogStore` (passes openraft's storage test suite), QUIC `RaftNetworkV2`, `GroupRouter`; snapshots in one message for now (streaming moves to M6).
+- [x] `ControlState` with the extension registry: `Ext { id, payload }` entries and per-extension snapshot sections; explicit bootstrap recording `cluster_id`, profile and `cluster_epoch`; Raft ID allocation; `ProcessId → RaftNodeId` map.
+- [x] Profile and version checks in gossip and the QUIC handshake; `ProfileMismatch` from `join()` and `.bootstrap()`.
+- [x] Control-voter self-repair; control part of `leave()`; node leases.
 
 * Exit:
   - The control group bootstraps on one node and grows to 3 voters across zones.
@@ -959,21 +1040,21 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M3 — Leases and fencing (core complete)**
 
-- [ ] `lead()`, compare-and-set grants, batched leader-confirmed renewal, `lost()`, `release()`, epoch-prefixed tokens, reserved `quorumfs/` names.
-- [ ] `health()`; the `leader-job` example.
+- [x] `lead()`, compare-and-set grants, batched leader-confirmed renewal, `lost()`, `release()`, epoch-prefixed tokens, reserved `quorumfs/` names.
+- [x] `health()`; the `leader-job` example.
 
 * Exit:
   - Under partitions and control-leader changes, tokens strictly increase and no two grants share a token.
   - With drift and pauses within the assumptions, no holder believes it holds a lease after the control leader would grant it to someone else.
-  - `leader-job` runs with default features, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `im`.
+  - `leader-job` runs with default features, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`.
 
 **M4 — Cache partitions and replication**
 
-- [ ] The `Cache` control extension: cache records and lifecycle (open or create, `ConfigMismatch`, `delete_cache`), the partition table with epochs, placement with zone spread, cache memory reservations.
-- [ ] Key hashing, routing with `NotOwner` refresh, sending commands from any node.
-- [ ] Primary-to-backup streaming with in-sync sets, `ShrinkInSync` and `ExpandInSync`, versions, retries applied once.
-- [ ] Failover on restart or node-lease expiry; TTLs and approximate-LRU eviction decided by the primary.
-- [ ] Cache API: `get`, `put`, `put_with_ttl`, `put_if`, `delete`, read modes.
+- [x] The `Cache` control extension: cache records and lifecycle (open or create, `ConfigMismatch`, `delete_cache`), the partition table with epochs, placement with zone spread, cache memory reservations.
+- [x] Key hashing, routing with `NotOwner` refresh, sending commands from any node.
+- [x] Primary-to-backup streaming with in-sync sets, `ShrinkInSync` and `ExpandInSync`, versions, retries applied once.
+- [x] Failover on restart or node-lease expiry; TTLs and approximate-LRU eviction decided by the primary.
+- [x] Cache API: `get`, `put`, `put_with_ttl`, `put_if`, `delete`, read modes.
 
 * Exit:
   - 256 partitions are spread evenly, and no two copies of a partition share a zone when zones allow.
@@ -984,22 +1065,23 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M5 — Cache complete**
 
-- [ ] Rebalancing when nodes join; partition hand-off in `leave()`.
-- [ ] Near cache: invalidation subscriptions, `max_staleness`, own-write handling.
-- [ ] The `session-cache` example.
+- [x] Rebalancing when nodes join; partition hand-off in `leave()`.
+- [x] Near cache: invalidation subscriptions, `max_staleness`, own-write handling.
+- [x] The `session-cache` example.
 
 * Exit:
   - Adding nodes moves partitions until placement is even, with writes continuing and none lost.
   - A rolling restart with `leave()` loses no acknowledged write.
   - Primary reads pass a per-key linearizability check under faults.
   - Near reads are never older than `max_staleness`, even with invalidations dropped, and a node always reads its own writes.
-  - `session-cache` runs with `--features cache`, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `im`.
+  - `session-cache` runs with `--features cache`, and the dependency tree contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `imbl`.
 
 **M6 — One replicated namespace**
 
-- [ ] `Command`, `StoreOp` (`Put`, `Append`, `Delete`, `Move`), session table, versions, `NamespaceTree` with chunked values and O(1) snapshots.
-- [ ] The `Store` control extension: namespace records and lifecycle (open or create, `ConfigMismatch`, `delete_namespace`), memory reservations with preconditions, placement with zone spread.
-- [ ] `.with(Kv)` and `store_memory`; basic `Kv` API (`get`, `put`, `delete`, `scan`); forwarding from nodes that hold no replica.
+- [x] `Command`, `StoreOp` (`Put`, `Append`, `Delete`, `Move`), session table, versions, `NamespaceTree` with chunked values and O(1) snapshots.
+- [x] Streamed snapshots in `quorumfs-raft`: a header, then records on one QUIC stream, with no second serialized copy (moved from M2).
+- [x] The `Store` control extension: namespace records and lifecycle (open or create, `ConfigMismatch`, `delete_namespace`), memory reservations with preconditions, placement with zone spread.
+- [x] `.with(Kv)` and `store_memory`; basic `Kv` API (`get`, `put`, `delete`, `scan`, and `append`); forwarding from nodes that hold no replica.
 
 * Exit:
   - A 3-replica namespace is placed on 3 distinct nodes across zones.
@@ -1011,9 +1093,9 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M7 — Repair, leave and recovery**
 
-- [ ] Foca events → grace timer, or immediate on restart → add learner → promote and remove.
-- [ ] Namespace part of `leave()`, with `leave_timeout` and `shrink`.
-- [ ] `force_recover()` with fencing; reconciliation after control-leader changes.
+- [x] Node lease expiry → grace timer, or immediate on restart → add learner → promote and remove.
+- [x] Namespace part of `leave()`, with `leave_timeout` and `shrink`.
+- [x] `force_recover()` with fencing; reconciliation after control-leader changes.
 
 * Exit:
   - 1,000 random kill/restart rounds, never more than one node down at a time: zero acknowledged writes lost.
@@ -1024,8 +1106,8 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M8 — Key-value store complete**
 
-- [ ] `put_if`, `delete_if`, `append`, `range`, `txn` with `Compare`, fence table with `put_fenced` and fenced transactions, `watch`/`watch_from` with `Resync`, read modes, quotas, size limits, key rules, typed errors.
-- [ ] The `config-store` example.
+- [x] `put_if`, `delete_if`, `append`, `range`, `txn` with `Compare`, fence table with `put_fenced` and fenced transactions, `watch`/`watch_from` with `Resync`, read modes, quotas, size limits, key rules, typed errors.
+- [x] The `config-store` example.
 
 * Exit:
   - A proptest of random command sequences, including transactions and retries, matches a model.
@@ -1035,7 +1117,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M9 — File system (volumes complete)**
 
-- [ ] `.with(Volumes)`; `Volume` namespaces with path rules checked in apply; `write`, `write_if`, `write_fenced`, `append`, `rename`, `delete`, `read`, `list`, `watch`; `FileContent`, `FsEvent`.
+- [x] `.with(Volumes)`; `Volume` namespaces with path rules checked in apply; `write`, `write_if`, `write_fenced`, `append`, `rename`, `delete`, `read`, `list`, `watch`; `FileContent`, `FsEvent`.
 
 * Exit:
   - A proptest of random file operations matches a model `BTreeMap`.
@@ -1046,10 +1128,10 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M10 — Durability, upgrades and security**
 
-- [ ] Snapshot sink trait with a directory implementation, covering namespaces and namespace records; `restore_namespace`; restore after bootstrap.
-- [ ] `force_recover_control()` with namespace-record and partition-table reconciliation.
-- [ ] Protocol ranges, `active_proto`, versioned snapshot formats and extension sections.
-- [ ] Mutual TLS on QUIC.
+- [x] Snapshot sink trait with a directory implementation, covering namespaces and namespace records; `restore_namespace`; restore after bootstrap.
+- [x] `force_recover_control()` with namespace-record and partition-table reconciliation.
+- [x] Protocol ranges, `active_proto`, versioned snapshot formats and extension sections.
+- [x] Mutual TLS on QUIC (done early, in M1: QUIC needs TLS anyway).
 
 * Exit:
   - A full cluster restart restores namespaces from the sink, losing only writes after the last snapshot.
@@ -1079,12 +1161,12 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - The key-to-partition hash against pinned test vectors.
 - Storage conformance: openraft's storage test suite on `MemLogStore` with `ControlState` holding no extension, `Store`, `Cache`, and both, and with `NamespaceTree`.
 - Determinism: control and namespace state hashes are compared at equal applied indexes throughout every simulation run.
-- Simulation: `quorumfs-testkit` runs N nodes in one process, all with the same profile. All traffic goes through the `Transport` trait's seeded simulation, with controllable clocks (drift, pauses). Use `turmoil` for the UDP gossip path where it fits. Running quinn itself under turmoil would need a custom `AsyncUdpSocket`, so QUIC is covered by a smaller set of real-network integration tests instead.
+- Simulation: `quorumfs-testkit` runs N nodes in one process, all with the same profile. All traffic goes through seeded simulations of the `Transport` and `DatagramSocket` traits, and every node reads time through its own `SimClock` (drift, wall-clock steps, pauses). Tests run under tokio's paused time, so minutes of simulated time take milliseconds. QUIC itself is covered by a smaller set of real-network integration tests on localhost, as is the public `Cluster` API.
 - History checking: every client op is logged with start time, end time and result.
   - Lease histories are checked for token order and overlap.
   - Namespace histories, both KV and volumes, are checked for linearizability over the whole namespace as one map, covering every operation, transactions included. The model applies each resent command once.
   - Cache histories are checked per key: primary reads and acknowledged writes for linearizability, and near-cache reads for staleness of at most `max_staleness`. The model allows entries to disappear only through expiry, eviction, or the loss of every copy of their partition.
-- Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `im`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `im`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`.
+- Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `imbl`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`.
 
 **Fault scenarios**
 
@@ -1166,6 +1248,107 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 16: M10 durability, upgrades and recovery**
+
+- **Snapshot sink:** a `SnapshotSink` trait (`put`, `get`, `remove`, `list`) and `DirSink`, set per node with `ClusterBuilder::snapshot_sink` and `snapshot_every`, not per namespace. Each namespace's leader copies its snapshot with the namespace's name, kind and settings, which stand in for its record. `restore_namespace(name)` takes no sink or snapshot id: the node's sink holds one snapshot per name. A restore places one replica, which seeds the group from the sink; repair adds the rest. `bootstrap()` of a new cluster with a sink restores every namespace in it. Deleting a namespace removes its snapshot.
+- **Control recovery:** `force_recover_control(assert_dead)` as described under [Control group](#control-group), with the store's and cache's reconciliation. The result reports the new cluster epoch and the index the group starts at, not which entries were lost: the survivor can't know.
+- **Upgrades:** `ProtoRange::CURRENT` is `1..=2`. See [Compatibility and upgrades](#compatibility-and-upgrades) for what protocol 2 brings and how it is raised.
+- **Tests:** the mixed N / N+1 test stands in for an N build with nodes capped at protocol 1, so it tests the negotiation and the gating, not old code. It runs the KV chaos suite; the negotiation alone runs in the core, cache and store profiles.
+
+**Revision 15: M9 file system (volumes complete)**
+
+- **Facade:** `.with(Extension::Volumes)` with the `volumes` feature; `cluster.volume()` and `open_volume()`; `Volume`, `VolumeConfig`, `FileContent`, `FsEvent` and `FsWatch`. `store_memory` is required with either store extension, and one budget serves both kinds.
+- **Errors:** the KV version-mismatch error is renamed `NamespaceVersionMismatch { current }`, since volumes' `write_if` reports it too. Volumes add `InvalidPath`.
+- **Reads:** values are read in pieces of one version, so a file larger than one transport message can be read (see [Namespace state machine](#namespace-state-machine)). `list` sends keys without values.
+- **Watches:** KV and volume watches share one change stream in the store. A rename shows as `Deleted` on its source and `Written` on its target.
+- **Not yet:** `min_alive` and `leader()`/`NamespaceFence`, for volumes and KV alike.
+
+**Revision 14: M8 key-value store complete**
+
+- **Conditional writes:** `put_if` and `delete_if` are transactions underneath, with a new `TxnOp::Version` (the facade's `Op::version`) reporting the current version on a mismatch. The facade's error is `KvVersionMismatch { current: Option<Version> }`, because the cache's `VersionMismatch` carries a `CacheVersion`.
+- **Transactions:** compares are `Version` or `Value` with `Cmp::{Equal, NotEqual, Less, Greater}`; a value compare fails on an absent key. A transaction that reads more than `max_write_bytes` of values is refused with `TooLarge`, so its reply always fits in one message.
+- **Fences:** a refused command no longer records its token.
+- **Watches:** served from each replica's bounded in-memory history by long polls, not replayed from the unpurged log (see [Namespace state machine](#namespace-state-machine)). Events carry what changed (`Append` carries the appended data), and a watch resyncs on an epoch change. `KvWatch::next()` returns `Option<Result<KvEvent>>`, ending with `NotFound` once the namespace is deleted.
+- **Reads:** `Lease` reads use openraft's `LeaseRead`, falling back to a quorum round trip once the leader lease has lapsed. Follower reads with `get_read_log_id` are still not used: `Linearizable` reads go to the leader.
+- **Ranges:** `range` takes any `RangeBounds` of keys; an inclusive end or exclusive start becomes the key with a zero byte appended.
+- **Tests:** a proptest drives random commands, with transactions, fences and retries, against a plain model, including the watch history and a snapshot round trip. The linearizability checker orders a whole namespace's history by revision.
+
+**Revision 13: M7 repair, leave and recovery**
+
+- **Repair entries:** `BeginChange`, `AbandonChange` and `FinishChange` replace `Reserve`, `SetVoters` and `Release`. Reservations are computed from the records, so a change that finishes, is abandoned or is overtaken by recovery releases its memory with the record. `Recover` replaces `FenceNamespace`; the eviction is a core `Evict` entry.
+- **Who does what:** the control leader plans; each namespace's leader makes the membership change and reports the result. The group's membership is the truth, and the record follows it.
+- **Trigger:** a replica is replaced once its process has exited, or once its node lease has been expired for the namespace's `replace_after` (new in `NamespaceSpec` and `KvConfig`, default 30 s), rather than on Foca's `MemberDown`: the lease is what decides whether a node may serve.
+- **Leaving:** `leave()` drains the node's replicas after its cache partitions and before the control group's part. A drain that stalls for 10 s fails with `NoReplacementTarget`; with `shrink`, a replica no node can take is removed instead, and the namespace grows back when a node returns.
+- **Recovery:** the survivor is the replica with the highest last log index, and the new group starts from its state with its unapplied log tail applied. It starts with the survivor as its only voter; repair adds the others.
+- **Control leadership:** the store treats a node as control leader only while it also holds a node lease. An evicted or cut-off leader may go on believing it leads, and must not serve its stale table.
+- **Not yet:** the `NamespaceDegraded` event, `ForgetClients` after a node leaves, and the one-snapshot-install-at-a-time limit per node. The exit test runs 8 kill/restart rounds in CI; `QUORUMFS_REPAIR_ROUNDS=1000` runs the full criterion.
+
+**Revision 12: M6 one replicated namespace**
+
+- **Persistent maps:** `imbl`, the maintained fork of `im` with the same API, replaces `im`, which has had no release since 2022.
+- **Transport streams:** `Transport` gains `stream`/`serve_streams`: ordered frames with backpressure, then one response. On QUIC that is one bidirectional stream of length-prefixed frames. In the simulation, frames arrive in order but stall for good if the hosts are cut off. A handler can tell a finished stream from one that broke off.
+- **Snapshots:** `StateMachine` snapshots are the state machine's own handles, streamed as records (see [Namespace state machine](#namespace-state-machine)). Raft messages carry at most half the transport's limit in entries: `GroupSettings::max_entry_bytes` sets `max_payload_entries`.
+- **Store entries:** creating a namespace reserves its replicas' memory in the same entry (`CreateNamespace { placement }`), so the separate `Reserve` waits for repair in M7. The control leader plans placements one at a time.
+- **Sessions:** a client is one node's store handle, `ClientId { node, handle }`. A command resent after its result was dropped is refused as `Stale` rather than applied again.
+- **Reads:** `Linearizable` reads go to the leader, which confirms leadership with `ensure_linearizable(ReadIndex)`. Follower reads with `get_read_log_id` wait for M8, and so does `Lease`, which is served as `Linearizable` until then.
+- **Results:** `delete` returns the delete's revision, or `Version(0)` for an absent key. `scan` pages carry a cursor and the revision they were read at.
+- **Not yet:** a namespace's leaving node isn't handed off in `leave()`, and a lost replica isn't replaced. Both come with repair in M7; until then, those namespaces run one replica short.
+
+**Revision 11: M5 cache complete**
+
+- **Moves:** a partition's table entry gains a joining copy, added by `Join` and swapped in by the primary with `Assign`. A primary handing off its own copy fences itself at the current epoch first. Draining nodes are listed in the table (`Drain`).
+- **Primary reads:** no longer fall back to backups while the primary is unreachable, so they are linearizable; `Nearest` reads stay available. Primary tenures start on a table fetched from the control leader and end at any lapse of the node lease (`Control::node_lease_epoch`).
+- **Versions:** a primary's sequence numbers carry across its tenures within one epoch.
+- **Near cache:** invalidations use their own transport service (4) and are best-effort; subscriptions last `max_staleness`; an invalidation arriving while a read is in flight keeps the read's result out. `get` uses the near cache; `get_with` bypasses it.
+- **Leaving:** a drain that stalls fails `leave()` with `NoReplacementTarget` instead of waiting out `leave_timeout`.
+- **Zones:** a node whose metadata (and so its zone) hasn't reached the control leader yet takes no new copies. Rebalancing also moves a copy that shares a zone with another copy of its partition, whenever a node in a free zone can take it.
+- **Moved:** rebuilding the partition table after control-group recovery stays with `force_recover_control` in M10, which doesn't exist yet.
+
+**Revision 10: M4 cache partitions and replication**
+
+- **Builder:** extensions are enabled with `.with(Extension::Cache)`; `Extension` is re-exported from the facade. `.cache_partitions(n)` sets the partition count on the bootstrap node. A cache node's `join()` and `bootstrap()` also wait until the control group has recorded its `cache_memory`. Cache calls on a cluster without the extension fail with `NotEnabled`.
+- **Control entries:** table changes are one batched `Table` entry of per-partition operations (`Assign`, `Shrink`, `Expand`), each a compare-and-set on the partition's epoch. A new epoch is the entry's unique id (`cluster_epoch << 48 | index`). `Setup` fixes the partition count, `Budget` records a node's `cache_memory`, and `Forget` drops an exited process that holds no copies.
+- **Distribution:** nodes pull the table from the control leader instead of the leader pushing it. A node that isn't a control voter finds the leader through a hint, then gossip, following `NotLeader { leader }` answers.
+- **Capacity check:** creation is refused unless the cluster has at least `replicas` cache nodes, and unless every node can take `ceil(cache_partitions / nodes) × replicas` copy shares on top of what it already reserves. Reservations are then counted from the table, by each copy's position.
+- **Zones:** placement spreads by the `spread_by` tag of the first cache created; per-cache spreading tags would need one table per tag.
+- **Replication:** a primary serialises writes per partition. Each primary's term on a partition is a per-process tenure, and backups follow it by sequence number; a backup that misses one, or a new tenure, gets a snapshot of the copy before it follows. Each copy records the lineage (the epoch it was reset at), so a copy left over from a lost partition is emptied before it rejoins.
+- **Failed shrink:** if `ShrinkInSync` can't commit, the primary stops serving the partition and re-syncs every backup before it serves again.
+- **Sessions:** each partition keeps the last result of up to 8,192 clients.
+- **Hash:** the partition seed is `0x7175_6f72_756d_6673` (`"quorumfs"`).
+- **Not yet:** rebalancing on join, hand-off in `leave()`, control-group recovery of the table, and the near cache move with the rest of the cache to M5.
+
+**Revision 9: M3 leases and fencing**
+
+- **Grants:** every `lead` is a new compare-and-set grant with a new token, including from the current holder, whose old handle is lost first. The leader revokes an expired token before proposing its takeover, and counts a lease's TTL from no earlier than its last proposed grant.
+- **Holder safety:** leases end with the node lease, and a renewal sent after the node lease lapsed starts a new node-lease epoch, so a lapse ends the node's leases for good.
+- **API:** `FencingToken` is a newtype over `u64`. `Health` has `joined`, `node_lease`, `control_leader` and `control_voter`, and `is_ready()` is the node lease alone. Lease names are 1 to 256 bytes, and the `quorumfs/` prefix is reserved.
+- **Snapshots:** the control snapshot's core section gained the lease table.
+- **Clocks:** control timing uses the injected `Clock`, so the simulation applies drift and pauses to leases. A paused simulated host now loses messages it sends as well as messages sent to it.
+- **Metadata:** gossip broadcasts of node metadata are best-effort, and a small cluster could miss an update for good. Each node now also pushes its metadata to three peers in turn every `meta_pull_interval`.
+- **Leaving:** the last control voter may leave with `shrink: true`, which ends the control group.
+
+**Revision 8: M2 control group**
+
+- **Profile checks:** gossip from another profile is answered with a rate-limited `ProfileReject`, which a node that hasn't joined yet turns into `ProfileMismatch`. On QUIC, the cluster, profile and protocol range are ALPN ids, so a mismatch fails the TLS handshake (`TransportError::Refused`) instead of being checked in a first frame.
+- **Control members:** every node runs a control replica and publishes its Raft ID in a new `NodeMeta.raft_id` field, but only the voters are members. A removed control voter keeps its replica instead of shutting it down, so it can be added back under the same ID and log.
+- **Repair rules:** the leader drops leftover learners and makes one voter change per round. A node that fails to catch up as a learner is skipped for 30 s.
+- **Leaving:** `leave()` withdraws the node's Raft ID from gossip before its replica stops. `LeaveOptions { shrink: true }` is reached through `leave_with`.
+- **Snapshots:** sent as one message for now; streaming moves to M6 with namespaces.
+- **Builder:** `node_lease_ttl`, `lease_margin` and `leave_timeout` are builder settings.
+
+**Revision 7: M1 membership**
+
+- **Builder:** `cluster_id` is a required setting, and `gossip_advertise` / `data_advertise` give the addresses peers use when a node binds `0.0.0.0`.
+- **Seen query:** travels as authenticated gossip datagrams, not QUIC, since seeds are known only by gossip address.
+- **NodeMeta:** carries tags instead of a single zone, drops the redundant `cluster_id`, is capped at 512 bytes, and is also pulled directly by nodes that missed its broadcast.
+- **TLS:** mutual TLS is implemented now (aws-lc-rs), with certificates checked against a shared server name.
+- **Testing and dependencies:** the testkit simulates both datagrams and requests itself, so `turmoil` is gone; DNS discovery uses the system resolver, so `hickory-resolver` is gone.
+
+**Revision 6: M0 version pins**
+
+- **Pinned:** `foca =2.0.0` and `openraft =0.10.2`, both with default features off; edition 2024 and MSRV 1.88.
+- **API names checked against the pins:** Foca's `ProbeFailed` notification exists only behind its `unstable-notifications` feature, which quorumfs doesn't enable, so its row is gone. `ensure_linearizable` and `get_read_log_id` (formerly `read_log_id`) take a read policy. The log store methods are named.
 
 **Revision 5: cache extension and composable profiles**
 
