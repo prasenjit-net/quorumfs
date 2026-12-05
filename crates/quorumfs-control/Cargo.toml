@@ -17,6 +17,7 @@ serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
+metrics.workspace = true
 
 [dev-dependencies]
 postcard.workspace = true

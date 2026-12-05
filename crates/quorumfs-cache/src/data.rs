@@ -228,6 +228,11 @@ impl PartitionData {
         self.caches.get(&cache).map_or(0, |d| d.bytes)
     }
 
+    /// Bytes held for every cache.
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.caches.values().map(|d| d.bytes).sum()
+    }
+
     /// Entries held for `cache`, expired ones included.
     #[cfg(test)]
     pub(crate) fn len(&self, cache: u64) -> usize {

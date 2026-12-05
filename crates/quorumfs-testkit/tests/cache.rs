@@ -9,7 +9,7 @@ use std::time::Duration;
 use quorumfs_cache::{CacheError, CacheNodeSettings, CacheSpec, CacheTable};
 use quorumfs_control::ControlSettings;
 use quorumfs_membership::{Extension, ProcessId, Profile};
-use quorumfs_testkit::{ClusterOptions, SimCluster};
+use quorumfs_testkit::{ClusterOptions, Metrics, SimCluster};
 
 const PARTITIONS: u32 = 256;
 const BUDGET: u64 = 64 << 20;
@@ -299,6 +299,7 @@ async fn verify_acked(c: &SimCluster, via: usize, logs: &Logs) -> usize {
 
 #[tokio::test(start_paused = true)]
 async fn a_paused_former_primary_serves_no_write_after_failover() {
+    let metrics = Metrics::capture();
     let c = cluster(5, 44).await;
     let cache0 = c.cache(0).create("web", spec(1 << 20, 2)).await.unwrap();
     settled(&c, 2).await;
@@ -359,10 +360,12 @@ async fn a_paused_former_primary_serves_no_write_after_failover() {
         c.cache(0).table().table[partition].primary(),
         Some(victim_process)
     );
+    assert!(metrics.counter("quorumfs_cache_failovers_total", &[]) >= 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_backup_leaves_the_in_sync_set_and_is_never_promoted() {
+    let metrics = Metrics::capture();
     let mut c = cluster(5, 45).await;
     let cache = c.cache(0).create("web", spec(1 << 20, 3)).await.unwrap();
     settled(&c, 3).await;
@@ -417,10 +420,12 @@ async fn a_slow_backup_leaves_the_in_sync_set_and_is_never_promoted() {
     assert_eq!((got.value.as_ref(), Some(got.version)), (&b"v4"[..], last));
     let _ = steady;
     c.heal();
+    assert!(metrics.counter("quorumfs_cache_in_sync_shrinks_total", &[]) >= 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn no_copy_or_node_goes_over_its_memory() {
+    let metrics = Metrics::capture();
     let budget = 1 << 20;
     let c = cluster_with(5, 46, budget).await;
     let max_bytes = 1 << 20;
@@ -470,6 +475,14 @@ async fn no_copy_or_node_goes_over_its_memory() {
     assert!(held > max_bytes, "only {held} bytes held");
     // The latest writes survived eviction.
     assert!(cache.get(b"k2999").await.unwrap().is_some());
+    let evictions = metrics.counter("quorumfs_cache_evictions_total", &[]);
+    assert!(evictions > 0);
+    // One cache, so every eviction carries its name.
+    let name = c.cache(0).table().caches.keys().next().cloned().unwrap();
+    assert_eq!(
+        metrics.counter("quorumfs_cache_evictions_total", &[("cache", &name)]),
+        evictions
+    );
 }
 
 // ---- M5: moves, drains, linearizable primary reads, near caches ----
@@ -833,6 +846,7 @@ async fn primary_reads_are_linearizable_under_faults() {
 #[tokio::test(start_paused = true)]
 async fn near_reads_stay_within_max_staleness_and_see_own_writes() {
     use quorumfs_cache::{NEAR_SERVICE, NearSpec};
+    let metrics = Metrics::capture();
     let c = cluster(3, 50).await;
     let staleness = Duration::from_millis(500);
     let near_spec = CacheSpec {
@@ -910,4 +924,14 @@ async fn near_reads_stay_within_max_staleness_and_see_own_writes() {
     assert!(reader.delete(key).await.unwrap());
     assert_eq!(reader.get(key).await.unwrap(), None);
     c.net.mute_service(NEAR_SERVICE, false);
+    // Near reads mostly hit; a miss reads the primary, which found the key or not.
+    let near = |result| metrics.counter("quorumfs_near_cache_reads_total", &[("result", result)]);
+    let (near_hits, near_misses) = (near("hit"), near("miss"));
+    assert!(
+        near_hits > 0 && near_misses > 0,
+        "{near_hits} hits, {near_misses} misses"
+    );
+    let primary = |result| metrics.counter("quorumfs_cache_reads_total", &[("result", result)]);
+    assert!(primary("hit") > 0 && primary("miss") > 0);
+    assert!(primary("hit") + primary("miss") >= near_misses);
 }

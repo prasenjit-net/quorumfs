@@ -169,6 +169,17 @@ pub(crate) struct Inner<T: Transport> {
     uploaded: Mutex<HashMap<(u64, u64), u64>>,
 }
 
+/// A node's store memory, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// What the node may reserve.
+    pub budget: u64,
+    /// What its replicas reserve: their data and logs, plus headroom for one snapshot.
+    pub reserved: u64,
+    /// What its replicas' data uses.
+    pub used: u64,
+}
+
 /// A node's store service.
 pub struct StoreNode<T: Transport> {
     pub(crate) inner: Arc<Inner<T>>,
@@ -248,6 +259,27 @@ impl<T: Transport> StoreNode<T> {
     /// The table as this node last saw it.
     pub fn table(&self) -> Arc<StoreTable> {
         self.inner.view()
+    }
+
+    /// This node's store memory: its budget, what its replicas reserve, and what their
+    /// data uses.
+    pub fn memory(&self) -> MemoryUse {
+        let replicas: Vec<Arc<Replica>> = self
+            .inner
+            .replicas
+            .lock()
+            .expect("replicas lock")
+            .values()
+            .cloned()
+            .collect();
+        MemoryUse {
+            budget: self.inner.settings.budget,
+            reserved: self.inner.view().reserved(&self.inner.process),
+            used: replicas
+                .iter()
+                .map(|r| r.group.read(NamespaceTree::used))
+                .sum(),
+        }
     }
 
     /// Wait until the control group has recorded this node's budget, so placement can give
@@ -767,7 +799,15 @@ impl<T: Transport> Namespace<T> {
                     Refusal::TooLarge => StoreError::TooLarge,
                     Refusal::QuotaExceeded => StoreError::QuotaExceeded,
                     Refusal::NotFound => StoreError::NotFound,
-                    Refusal::Fenced => StoreError::Fenced,
+                    Refusal::Fenced => {
+                        let kind = match self.record.kind {
+                            NamespaceKind::Kv => "kv",
+                            NamespaceKind::Volume => "volume",
+                        };
+                        metrics::counter!("quorumfs_fenced_writes_rejected_total", "kind" => kind)
+                            .increment(1);
+                        StoreError::Fenced
+                    }
                     // Its result was already dropped: what happened is unknown.
                     Refusal::Stale => StoreError::Timeout,
                     Refusal::Malformed => StoreError::Config("malformed command".into()),
@@ -1904,6 +1944,7 @@ impl<T: Transport> Inner<T> {
             // The command's envelope adds a little to its data.
             max_entry_bytes: spec.max_write_bytes + 4096,
             name: format!("ns-{name}"),
+            metrics_label: "namespace",
         }
     }
 

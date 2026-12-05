@@ -9,8 +9,8 @@ use quorumfs_control::{Control, ControlSettings};
 use crate::lease::{AbortOnDrop, Lease};
 use quorumfs_control::ControlExtension;
 use quorumfs_membership::{
-    Discovery, Extension, Member, Membership, MembershipConfig, NodeId, NodeMeta, Profile,
-    ProtoRange,
+    Discovery, Extension, Member, Membership, MembershipConfig, NodeId, NodeMeta, ProcessId,
+    Profile, ProtoRange,
 };
 use quorumfs_raft::GroupRouter;
 use quorumfs_transport::{
@@ -19,6 +19,7 @@ use quorumfs_transport::{
 };
 use tokio::task::AbortHandle;
 
+use crate::observe::{Observer, SAMPLE_EVERY, Sample};
 use crate::runtime::RuntimeHost;
 use crate::{Error, Events, Runtime};
 
@@ -497,9 +498,12 @@ impl ClusterBuilder {
             })
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        let inner = Arc::new(inner);
+        let observer = AbortOnDrop(host.handle.spawn(observe(Arc::downgrade(&inner))));
         Ok(Cluster {
             inner: Arc::new(Node {
-                inner: Arc::new(inner),
+                _observer: observer,
+                inner,
                 leave_timeout: self.leave_timeout,
                 host,
             }),
@@ -539,6 +543,13 @@ pub struct Health {
     pub control_leader: bool,
     /// This node is a control voter.
     pub control_voter: bool,
+    /// KV namespaces and volumes with fewer replicas than they need on processes gossip
+    /// sees: short of voters, or holding one on a node that is gone. Empty without `kv`
+    /// or `volumes`.
+    pub under_replicated_namespaces: Vec<String>,
+    /// Cache partitions with fewer in-sync copies than the caches need on processes gossip
+    /// sees. Empty without `cache`.
+    pub under_replicated_partitions: Vec<u32>,
 }
 
 impl Health {
@@ -581,6 +592,7 @@ pub struct Cluster {
 #[derive(Debug)]
 struct Node {
     // Field order is drop order: stop the tasks, then the runtime under them.
+    _observer: AbortOnDrop<()>,
     inner: Arc<Inner>,
     leave_timeout: Duration,
     host: Arc<RuntimeHost>,
@@ -610,6 +622,91 @@ impl Inner {
 impl Inner {
     fn store_node(&self) -> &quorumfs_store::StoreNode<QuicTransport> {
         self.store.as_ref().expect("checked by Cluster::store_node")
+    }
+}
+
+impl Inner {
+    /// Whether gossip sees `process`: this node, or a member.
+    fn alive(&self) -> impl Fn(&ProcessId) -> bool + use<> {
+        let mut alive: std::collections::HashSet<ProcessId> = self
+            .membership
+            .members()
+            .iter()
+            .map(|m| m.id.process())
+            .collect();
+        alive.insert(self.membership.local_id().process());
+        move |process| alive.contains(process)
+    }
+
+    /// The namespaces and partitions with fewer healthy copies than they need, as this
+    /// node sees them; `None` without the extension.
+    fn under_replicated(&self) -> (Option<Vec<String>>, Option<Vec<u32>>) {
+        #[allow(unused_variables)]
+        let alive = self.alive();
+        #[cfg(any(feature = "kv", feature = "volumes"))]
+        let namespaces = self
+            .store
+            .as_ref()
+            .map(|store| store.table().under_replicated(&alive));
+        #[cfg(not(any(feature = "kv", feature = "volumes")))]
+        let namespaces = None;
+        #[cfg(feature = "cache")]
+        let partitions = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.table().under_replicated(&alive));
+        #[cfg(not(feature = "cache"))]
+        let partitions = None;
+        (namespaces, partitions)
+    }
+
+    fn sample(&self) -> Sample {
+        let (namespaces, partitions) = self.under_replicated();
+        #[cfg(any(feature = "kv", feature = "volumes"))]
+        let store_memory = self.store.as_ref().map(|store| {
+            let m = store.memory();
+            crate::observe::Memory {
+                budget: m.budget,
+                reserved: m.reserved,
+                used: m.used,
+            }
+        });
+        #[cfg(not(any(feature = "kv", feature = "volumes")))]
+        let store_memory = None;
+        #[cfg(feature = "cache")]
+        let cache_memory = self.cache.as_ref().map(|cache| {
+            let m = cache.memory();
+            crate::observe::Memory {
+                budget: m.budget,
+                reserved: m.reserved,
+                used: m.used,
+            }
+        });
+        #[cfg(not(feature = "cache"))]
+        let cache_memory = None;
+        Sample {
+            control_leader: self.control.status().is_leader,
+            namespaces,
+            partitions,
+            store_memory,
+            cache_memory,
+        }
+    }
+}
+
+/// Sample this node's metrics every [`SAMPLE_EVERY`] until the cluster stops.
+async fn observe(inner: std::sync::Weak<Inner>) {
+    let mut observer = Observer::default();
+    let mut tick = tokio::time::interval(SAMPLE_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let sample = inner.sample();
+        drop(inner);
+        observer.record(sample, tokio::time::Instant::now());
     }
 }
 
@@ -669,11 +766,14 @@ impl Cluster {
     pub async fn health(&self) -> Health {
         let inner = &self.inner.inner;
         let status = inner.control.status();
+        let (namespaces, partitions) = inner.under_replicated();
         Health {
             joined: inner.membership.is_joined(),
             node_lease: inner.control.node_lease_valid(),
             control_leader: status.is_leader,
             control_voter: status.voters.contains(&inner.control.id()),
+            under_replicated_namespaces: namespaces.unwrap_or_default(),
+            under_replicated_partitions: partitions.unwrap_or_default(),
         }
     }
 

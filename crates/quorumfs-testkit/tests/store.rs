@@ -14,7 +14,7 @@ use quorumfs_store::{
     NamespaceKind, NamespaceSpec, StoreEntry, StoreEntryReply, StoreError, StoreNodeSettings,
     StoreRefusal,
 };
-use quorumfs_testkit::{ClusterOptions, SimCluster, SimTransport};
+use quorumfs_testkit::{ClusterOptions, Metrics, SimCluster, SimTransport};
 
 const BUDGET: u64 = 256 << 20;
 
@@ -269,6 +269,7 @@ async fn appender(handle: Kv<SimTransport>, key: String, logs: Logs) {
 
 #[tokio::test(start_paused = true)]
 async fn leader_failures_mid_write_lose_no_acknowledged_append_and_duplicate_none() {
+    let metrics = Metrics::capture();
     let mut c = cluster(5, 62, BUDGET).await;
     let ns = c
         .store(0)
@@ -355,6 +356,9 @@ async fn leader_failures_mid_write_lose_no_acknowledged_append_and_duplicate_non
         acked += log.acked.len();
     }
     assert!(acked >= 500, "only {acked} appends acknowledged");
+    // The first election, then one per killed leader at least.
+    let elections = metrics.counter("quorumfs_raft_elections_total", &[("group", "namespace")]);
+    assert!(elections >= 2, "{elections} namespace elections");
 }
 
 #[tokio::test(start_paused = true)]

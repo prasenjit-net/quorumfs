@@ -29,8 +29,8 @@ pub use config::{
     Version,
 };
 pub use node::{
-    ChangeItem, Changes, ListPage, Namespace, ScanPage, StoreNode, StoreNodeSettings, ValueRead,
-    WATCH_WAIT, WatchPage,
+    ChangeItem, Changes, ListPage, MemoryUse, Namespace, ScanPage, StoreNode, StoreNodeSettings,
+    ValueRead, WATCH_WAIT, WatchPage,
 };
 pub use placement::{Candidate, place, replacement};
 pub use sink::{DirSink, SINK_FORMAT, SinkSnapshot, SnapshotSink};

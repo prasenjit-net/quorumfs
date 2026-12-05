@@ -13,6 +13,7 @@
 mod clock;
 mod cluster;
 mod history;
+mod metrics;
 mod net;
 mod rng;
 mod tls;
@@ -20,5 +21,6 @@ mod tls;
 pub use clock::{SIM_EPOCH_MS, SimClock};
 pub use cluster::{ClusterOptions, DATA_PORT, GOSSIP_PORT, SIM_GOSSIP_KEY, SimCluster, SimNode};
 pub use history::{Call, Entry, History};
+pub use metrics::Metrics;
 pub use net::{Faults, SimNetwork, SimSocket, SimTransport};
 pub use tls::{NodePem, TestCa};

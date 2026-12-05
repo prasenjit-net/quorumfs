@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::errors::{ClientWriteError, Fatal, RaftError};
+use openraft::vote::RaftLeaderId;
 use openraft::{
     BasicNode, ChangeMembers, Config, RaftMetrics, ReadPolicy, ServerState, SnapshotPolicy,
 };
@@ -37,6 +38,8 @@ pub struct GroupSettings {
     pub max_entry_bytes: u64,
     /// Name in openraft's logs and errors.
     pub name: String,
+    /// The `group` label on this group's metrics, such as `control` or `namespace`.
+    pub metrics_label: &'static str,
 }
 
 impl Default for GroupSettings {
@@ -48,6 +51,7 @@ impl Default for GroupSettings {
             snapshot_every: None,
             max_entry_bytes: 16 << 10,
             name: "quorumfs".into(),
+            metrics_label: "group",
         }
     }
 }
@@ -218,6 +222,7 @@ impl<S: StateMachine> Group<S> {
             raft.clone(),
             log.clone(),
             settings.log_cap_bytes,
+            settings.metrics_label,
             tx,
         ));
 
@@ -423,19 +428,30 @@ impl<S: StateMachine> Group<S> {
     }
 }
 
-/// Publish status changes, and snapshot once the log holds half its cap.
+/// Publish status changes, count elections, and snapshot once the log holds half its cap.
 async fn watch_group<S: StateMachine>(
     raft: Raft<S>,
     log: MemLogStore,
     log_cap_bytes: usize,
+    metrics_label: &'static str,
     tx: watch::Sender<GroupStatus>,
 ) {
+    let elections = metrics::counter!("quorumfs_raft_elections_total", "group" => metrics_label);
     let mut metrics = raft.metrics();
+    let mut term = metrics.borrow_watched().current_term;
     // The snapshot index when we last asked for a snapshot: don't ask again until it moves.
     let mut asked_at: Option<Option<u64>> = None;
     loop {
         let (status, snapshot) = {
             let m = metrics.borrow_and_update();
+            // A newer term this node voted for itself in: it stood for election. Each
+            // election is counted once, by its candidate, so sums across nodes add up.
+            if m.current_term > term {
+                term = m.current_term;
+                if *m.vote.leader_id().node_id() == m.id {
+                    elections.increment(1);
+                }
+            }
             (GroupStatus::from_metrics(&m), m.snapshot.map(|id| id.index))
         };
         let stopped = status.stopped.is_some();

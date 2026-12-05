@@ -1,0 +1,53 @@
+The metrics quorumfs records, and how to export them.
+
+quorumfs records through the [`metrics`](https://docs.rs/metrics) facade. It records
+nothing until the app installs a recorder, for example the Prometheus exporter:
+
+```rust,ignore
+// metrics-exporter-prometheus: serve the metrics on http://0.0.0.0:9000/metrics.
+metrics_exporter_prometheus::PrometheusBuilder::new()
+    .with_http_listener(([0, 0, 0, 0], 9000))
+    .install()?;
+let cluster = quorumfs::Cluster::builder() /* ... */ .join().await?;
+```
+
+Install the recorder before starting the cluster: some counters are registered when a
+node starts.
+
+# Events
+
+Counted where they happen, once per event across the cluster, so sums over nodes are
+exact.
+
+| Metric | Type | Labels | Counts |
+| --- | --- | --- | --- |
+| `quorumfs_raft_elections_total` | counter | `group`: `control` or `namespace` | Elections, by the node that stood. Steady growth means unstable leadership: overloaded nodes, a flaky network, or a runtime that starves quorumfs (see [`Runtime`](crate::Runtime)). |
+| `quorumfs_lease_renewals_total` | counter | `lease`: `node` or `named`; `result`: `ok` or `failed` | Renewals of this node's node lease and of the leases it holds. Failures come before lost leases. |
+| `quorumfs_leases_lost_total` | counter | | Leases a holder lost: they lapsed before a renewal, or the control leader refused one. |
+| `quorumfs_fenced_writes_rejected_total` | counter | `kind`: `kv` or `volume` | Fenced writes refused because a newer holder of the lease had written. Each is a former leader acting late: a sign of pauses longer than the lease margin. |
+| `quorumfs_cache_reads_total` | counter | `cache`; `result`: `hit` or `miss` | Reads of a cache's primary copies: whether the key was there. The hit ratio is `hit / (hit + miss)`. |
+| `quorumfs_near_cache_reads_total` | counter | `cache`; `result`: `hit` or `miss` | Reads of a near cache: served locally (`hit`), or sent to the primary (`miss`, also counted in `quorumfs_cache_reads_total`). |
+| `quorumfs_cache_evictions_total` | counter | `cache` | Entries a primary evicted to make room for a write. |
+| `quorumfs_cache_failovers_total` | counter | | Partitions whose primary died, handed to an in-sync backup. |
+| `quorumfs_cache_in_sync_shrinks_total` | counter | | Backups a primary dropped from a partition's in-sync set for falling behind (`backup_timeout`). |
+
+# Sampled every second
+
+| Metric | Type | Labels | Value |
+| --- | --- | --- | --- |
+| `quorumfs_memory_bytes` | gauge | `pool`: `store` or `cache`; `kind`: `budget`, `reserved` or `used` | This node's memory: its budget, what placement reserved on it, and what its data uses. |
+| `quorumfs_under_replicated` | gauge | `kind`: `namespace` or `partition` | Namespaces (KV and volumes) and cache partitions with fewer healthy copies than they need. |
+| `quorumfs_under_replicated_seconds` | gauge | `kind` | How long the longest-standing one has been under-replicated. Alert when this stays up: repair isn't happening. |
+| `quorumfs_repair_duration_seconds` | histogram | `kind` | How long each one was under-replicated, recorded when it is whole again. |
+
+Only the control leader reports the under-replication metrics: every node sees the same
+tables, so the others report zero. Sum or max over nodes; both work. After the control
+leadership moves, the new leader times from its first sample.
+
+[`Cluster::health`](crate::Cluster::health) lists the under-replicated namespaces and
+partitions by name, on every node.
+
+# Labels
+
+Label values are bounded: extension and pool names, results, and cache names. Namespace
+names don't appear in labels.

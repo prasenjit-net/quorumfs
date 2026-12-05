@@ -10,6 +10,20 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+### Added
+
+- Metrics through the `metrics` crate: elections, lease renewals and losses, memory
+  budget, reservations and use, under-replication and repair durations, rejected fenced
+  writes, cache and near-cache hits and misses, evictions, failovers and in-sync shrinks.
+  The `quorumfs::guide::metrics` page lists them.
+- `Health` lists under-replicated namespaces and cache partitions.
+- `quorumfs::guide`: pages on choosing extensions and on metrics.
+- The `three-nodes` example: KV, volumes and a cache in one cluster.
+
+### Changed
+
+- Dependencies: postcard 1.2, hmac 0.13, sha2 0.11 and rcgen 0.14.
+
 ## [0.1.1] - 2026-12-05
 
 ### Added

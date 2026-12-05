@@ -44,6 +44,10 @@ thiserror = "2"
 # Stream helpers for openraft's apply stream; openraft already depends on it.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = "0.1"
+# Counters, gauges and histograms; the app installs a recorder (DESIGN.md, Metrics).
+metrics = "0.25"
+# Captures metrics in tests (dev only).
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 # Persistent maps and chunk vectors for namespaces' O(1) snapshots: the maintained fork of
 # `im`, with the same API.
 imbl = { version = "7", default-features = false }

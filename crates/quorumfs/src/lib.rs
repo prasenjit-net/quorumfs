@@ -13,27 +13,32 @@
 //! | `dev-insecure` | Self-signed TLS for local development. |
 //!
 //! Default features are empty, so a plain dependency builds the core only. A feature
-//! only makes an extension available; the cluster's profile is chosen at run time.
+//! only makes an extension available: each node adds it to its profile with
+//! [`ClusterBuilder::with`], and every node of a cluster runs the same profile.
+//! [`guide::choosing_extensions`] compares them and shows how to size their memory.
 //!
-//! Status: milestone M10. The core is complete (membership, the control group, node
-//! leases, and leases with fencing tokens), and so are the three extensions:
+//! # Where to start
 //!
-//! - The cache, enabled with `.with(Extension::Cache)` and the `cache` feature:
-//!   partitions, replication, failover, rebalancing, hand-off on `leave()`, and near
-//!   caches.
-//! - The key-value store, enabled with `.with(Extension::Kv)` and the `kv` feature:
-//!   replicated namespaces placed across zones and used from any node, with conditional
-//!   writes, transactions, writes fenced by a lease, ranges, watches and three read modes.
-//! - Volumes, enabled with `.with(Extension::Volumes)` and the `volumes` feature: replicated
-//!   files with path rules, conditional and fenced writes, appends, atomic renames,
-//!   listings and watches. KV namespaces and volumes share the node's `store_memory`.
+//! - [`Cluster::builder`] configures a node; the first node of a cluster calls
+//!   [`bootstrap`](ClusterBuilder::bootstrap), every other one
+//!   [`join`](ClusterBuilder::join).
+//! - [`Cluster::lead`] makes this process the leader of a name, with a [`FencingToken`]
+//!   that external systems can check.
+//! - With the extensions: `Cluster::kv`, `Cluster::volume` and `Cluster::cache` create or
+//!   open a store, usable from any node.
+//! - [`Cluster::health`] is a readiness probe and reports under-replicated namespaces and
+//!   partitions. [`Cluster::leave`] hands this node's duties to others before it stops.
+//! - [`guide::metrics`] lists the metrics quorumfs records through the `metrics` crate.
 //!
-//! In both stores, lost replicas are replaced, `leave()` hands replicas off, and
-//! `force_recover` restarts a namespace that lost its majority. With a snapshot sink,
-//! namespaces survive a restart of the whole cluster. `force_recover_control` restarts a
-//! control group that lost its majority, and nodes can be upgraded one at a time: the
-//! cluster speaks the newest protocol version every node does. Production hardening comes
-//! next (see `DESIGN.md` in the repository).
+//! # Guarantees
+//!
+//! KV namespaces and volumes keep every acknowledged write while a majority of their
+//! replicas lives, repair lost replicas on their own, and with a snapshot sink survive a
+//! restart of the whole cluster. Caches keep a write while one in-sync copy of its
+//! partition lives. Lease tokens and Raft ids are never reused, even across forced
+//! recovery. Nodes upgrade one at a time: the cluster speaks the newest protocol version
+//! every node does. `DESIGN.md` in the repository states every guarantee and the timing
+//! assumptions they rest on.
 //!
 //! ```no_run
 //! # async fn run(key: Vec<u8>, tls: quorumfs::TlsConfig) -> Result<(), quorumfs::Error> {
@@ -66,9 +71,11 @@ mod cache;
 mod cluster;
 mod error;
 mod event;
+pub mod guide;
 #[cfg(feature = "kv")]
 mod kv;
 mod lease;
+mod observe;
 mod runtime;
 #[cfg(any(feature = "kv", feature = "volumes"))]
 mod store;

@@ -112,6 +112,23 @@ impl CacheTable {
             .map(|(n, r)| (n.as_str(), r))
     }
 
+    /// The partitions with fewer in-sync copies on `alive` processes than the caches need
+    /// ([`target_copies`](Self::target_copies)). None while there are no caches.
+    pub fn under_replicated(&self, alive: impl Fn(&ProcessId) -> bool) -> Vec<u32> {
+        let target = self.target_copies();
+        if target == 0 {
+            return Vec::new();
+        }
+        (0u32..)
+            .zip(&self.table)
+            .filter(|(_, info)| {
+                let held = info.copies.iter().take(target);
+                held.filter(|p| info.is_in_sync(p) && alive(p)).count() < target
+            })
+            .map(|(partition, _)| partition)
+            .collect()
+    }
+
     /// The most copies any cache uses.
     pub fn target_copies(&self) -> usize {
         self.caches
@@ -581,5 +598,49 @@ impl ControlExtension for CacheState {
         self.state = postcard::from_bytes(section)
             .map_err(|e| ApplyError(format!("undecodable cache snapshot: {e}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(n: u8) -> ProcessId {
+        ProcessId {
+            addr: std::net::SocketAddr::from(([10, 0, 0, n], 7946)),
+            incarnation: 1,
+        }
+    }
+
+    fn partition(copies: &[u8], in_sync: &[u8]) -> PartitionInfo {
+        PartitionInfo {
+            copies: copies.iter().map(|n| process(*n)).collect(),
+            in_sync: in_sync.iter().map(|n| process(*n)).collect(),
+            ..PartitionInfo::default()
+        }
+    }
+
+    #[test]
+    fn under_replicated_counts_in_sync_copies_on_live_processes() {
+        let mut table = CacheTable {
+            partitions: 3,
+            table: vec![
+                partition(&[1, 2], &[1, 2]),
+                partition(&[2, 3], &[2]),
+                partition(&[3, 1], &[3, 1]),
+            ],
+            ..CacheTable::default()
+        };
+        // No caches: nothing needs a copy.
+        assert!(table.under_replicated(|_| true).is_empty());
+        let spec = CacheSpec {
+            replicas: 2,
+            ..CacheSpec::new(1 << 20)
+        };
+        table.caches.insert("c".into(), CacheRecord { id: 1, spec });
+        // Partition 1's backup is still catching up.
+        assert_eq!(table.under_replicated(|_| true), [1]);
+        // Process 3 is gone too: partition 2 loses its primary.
+        assert_eq!(table.under_replicated(|p| *p != process(3)), [1, 2]);
     }
 }

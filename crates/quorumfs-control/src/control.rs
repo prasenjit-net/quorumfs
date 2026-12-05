@@ -82,6 +82,7 @@ impl ControlSettings {
             reconcile_every: Duration::from_millis(500),
             group: GroupSettings {
                 name: "control".into(),
+                metrics_label: "control",
                 ..GroupSettings::default()
             },
             proto: ProtoRange::CURRENT,
@@ -1348,11 +1349,18 @@ impl<T: Transport> Inner<T> {
         let request = Request::RenewLease {
             process: self.process,
         };
+        let renewed = metrics::counter!(
+            "quorumfs_lease_renewals_total", "lease" => "node", "result" => "ok"
+        );
+        let failed = metrics::counter!(
+            "quorumfs_lease_renewals_total", "lease" => "node", "result" => "failed"
+        );
         loop {
             self.clock.until_running().await;
             let sent = self.clock.now();
             match self.request(&request).await {
                 Ok(Response::Renewed) => {
+                    renewed.increment(1);
                     self.lease.send_modify(|lease| {
                         // A renewal sent after the lease ran out starts a new epoch: leases
                         // taken under the old one stay lost.
@@ -1369,6 +1377,7 @@ impl<T: Transport> Inner<T> {
                     tokio::time::sleep(self.clock.to_runtime(wait)).await;
                 }
                 other => {
+                    failed.increment(1);
                     tracing::debug!(?other, "node lease renewal failed");
                     tokio::time::sleep(RETRY).await;
                 }
