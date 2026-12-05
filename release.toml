@@ -1,0 +1,21 @@
+# cargo-release settings for the whole workspace. RELEASING.md describes the process.
+#
+# Every published crate shares one version (the `[workspace.package]` version), so a
+# release bumps them together in one commit. `main` is protected, so cargo-release never
+# pushes or publishes from a laptop: the release commit lands through a pull request, and
+# pushing the `v*` tag afterwards makes the Release workflow publish to crates.io.
+
+shared-version = true
+consolidate-commits = true
+pre-release-commit-message = "Release {{version}}"
+
+# The release commit is made on a release branch; the tag is made on main after it merges.
+allow-branch = ["release/*", "main"]
+
+# One tag for the workspace, made by the `quorumfs` crate (see its [package.metadata.release]).
+tag = false
+tag-name = "v{{version}}"
+tag-message = "quorumfs {{version}}"
+
+publish = false
+push = false

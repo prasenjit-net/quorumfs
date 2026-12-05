@@ -2,17 +2,17 @@
 
 [![CI](https://github.com/prasenjit-net/quorumfs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/prasenjit-net/quorumfs/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![MSRV 1.88](https://img.shields.io/badge/rustc-1.88+-orange.svg)](Cargo.toml)
+[![MSRV 1.88](https://img.shields.io/badge/rustc-1.88+-orange.svg)](https://github.com/prasenjit-net/quorumfs/blob/main/Cargo.toml)
 
 Embeddable clustering for Rust apps. Link one crate, and your app's instances find each
 other, elect leaders with fencing tokens, and, if you want, share replicated key-value
 data, files and a distributed cache. No external servers to run.
 
-> **Status: pre-release.** Milestones M0–M10 of [`DESIGN.md`](DESIGN.md) are done.
+> **Status: pre-release.** Milestones M0–M10 of [`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) are done.
 > M11 (metrics, hardening, docs) comes before 0.1.0 on crates.io. Expect the API to
 > change until then.
 
-![The clustering core with three optional extensions](docs/diagrams/01-core-and-extensions.svg)
+![The clustering core with three optional extensions](https://raw.githubusercontent.com/prasenjit-net/quorumfs/main/docs/diagrams/01-core-and-extensions.svg)
 
 ## What you get
 
@@ -128,9 +128,9 @@ cargo run -p quorumfs --example session-cache --features cache # cache with near
 
 ## Design
 
-[`DESIGN.md`](DESIGN.md) is the source of truth: the architecture, every protocol,
+[`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) is the source of truth: the architecture, every protocol,
 failure semantics per extension, the milestones and the testing strategy. The diagrams
-in [`docs/diagrams`](docs/diagrams) illustrate it.
+in [`docs/diagrams`](https://github.com/prasenjit-net/quorumfs/tree/main/docs/diagrams) illustrate it.
 
 Correctness is tested in a deterministic simulation (`quorumfs-testkit`): whole clusters
 run on a simulated network under paused time, with crashes, pauses and partitions. The
@@ -138,14 +138,14 @@ tests check linearizability, model-based properties, and never reusing an id or 
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: see [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/prasenjit-net/quorumfs/blob/main/CONTRIBUTING.md). Security issues: see [SECURITY.md](https://github.com/prasenjit-net/quorumfs/blob/main/SECURITY.md).
 
 ## License
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/prasenjit-net/quorumfs/blob/main/LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](https://github.com/prasenjit-net/quorumfs/blob/main/LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
 
 at your option.
 

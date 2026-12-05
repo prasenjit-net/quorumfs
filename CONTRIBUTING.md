@@ -38,6 +38,8 @@ cargo +1.88 check --workspace --all-features --all-targets --locked   # MSRV
 
 - Keep each pull request to one logical change. Describe what changed and why, and how you
   tested it.
+- Add a line under **Unreleased** in `CHANGELOG.md` for any change users will notice.
 - `main` is protected: changes land through pull requests once every CI job passes.
+- Releases are cut by the maintainer: see [RELEASING.md](RELEASING.md).
 - By contributing, you agree that your contributions are dual licensed under MIT or
   Apache-2.0, as described in the README.
