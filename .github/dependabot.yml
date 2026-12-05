@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns: ["*"]
+        # foca and openraft are pinned exactly (DESIGN.md, M0 version pins); bump them by hand.
+        exclude-patterns: ["foca", "openraft"]
+    ignore:
+      - dependency-name: foca
+      - dependency-name: openraft
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

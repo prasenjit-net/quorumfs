@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 repository = "https://github.com/prasenjit-net/quorumfs"
+license = "MIT OR Apache-2.0"
+keywords = ["cluster", "raft", "gossip", "leader-election", "distributed"]
+categories = ["network-programming", "database", "concurrency"]
 
 [workspace.dependencies]
 # Internal crates. Extensions depend on the core and never on each other (DESIGN.md, Crate layout).

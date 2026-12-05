@@ -87,6 +87,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --all-features --no-deps --locked
 
+  package:
+    # Every published crate packages and builds on its own, as crates.io will see it.
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo publish --workspace --dry-run --locked
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
