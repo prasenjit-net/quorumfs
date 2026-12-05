@@ -10,6 +10,11 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+### Changed
+
+- The facade pins its internal crates exactly (`=0.2.x`), so a `quorumfs` release always
+  builds with the internal crates it was released with.
+
 ### Added
 
 - Documentation for coding agents: `llms.txt` (an index for LLMs), `llms-full.txt` (the
