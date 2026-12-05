@@ -10,6 +10,11 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+### Changed
+
+- The facade pins its internal crates exactly (`=0.2.x`), so a `quorumfs` release always
+  builds with the internal crates it was released with.
+
 ### Added
 
 - `certs` feature: `ClusterCa` makes a cluster CA, loads it back from PEM and issues node

@@ -32,7 +32,10 @@ Each command without `--execute` is a dry run: it prints what it would change.
 
 1. **Choose the version.** Read the `Unreleased` section of `CHANGELOG.md`. Before 1.0, a
    breaking change bumps the minor version (`0.1.x` to `0.2.0`), and anything else bumps
-   the patch.
+   the patch. CI's `semver-checks` job says whether the facade's API broke since the last
+   release; locally, `cargo semver-checks -p quorumfs --all-features --release-type patch`
+   passes only if a patch release is enough. The internal crates are pinned exactly by the
+   facade, so their changes never decide the version.
 
 2. **Make the release commit on a release branch.** Branch names must match `release/*`.
 
