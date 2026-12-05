@@ -55,9 +55,16 @@ async fn three_nodes(ca: &TestCa, cluster_id: &str, runtime: Runtime) -> Vec<Clu
 }
 
 /// Block every app worker thread for [`SATURATED`]: the app's own work hogging them.
+///
+/// Blocking inside async code is the point: it is the mistake runtime isolation guards
+/// against. Sleeping rather than spinning keeps the CPUs free for quorumfs's own threads,
+/// so the test measures isolation, not a starved machine.
 async fn saturate() {
     let blockers: Vec<_> = (0..APP_THREADS)
-        .map(|_| tokio::spawn(async { std::thread::sleep(SATURATED) }))
+        .map(|_| {
+            // Deliberately blocking (see above).
+            tokio::spawn(async { std::thread::sleep(SATURATED) }) // NOSONAR
+        })
         .collect();
     for blocker in blockers {
         blocker.await.unwrap();
