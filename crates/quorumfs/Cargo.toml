@@ -43,3 +43,7 @@ workspace = true
 [[example]]
 name = "session-cache"
 required-features = ["cache"]
+
+[[example]]
+name = "config-store"
+required-features = ["kv"]

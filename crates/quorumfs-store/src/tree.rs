@@ -4,13 +4,18 @@
 //! Every replica applies the same commands in the same order and reaches the same state
 //! and replies: apply depends only on the command, the state and the limits fixed when the
 //! namespace was created. Snapshots are O(1) clones of persistent maps, streamed as records.
+//!
+//! Each replica also keeps a bounded history of recent changes for watches. It is local to
+//! the replica, not replicated state: it never changes a reply or the state hash.
 
+use std::collections::VecDeque;
 use std::ops::Bound;
 
 use bytes::{Bytes, BytesMut};
 use imbl::{OrdMap, Vector};
 use quorumfs_raft::{ApplyError, SnapshotBuilder, SnapshotData, StateMachine};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::config::{MAX_KEY_BYTES, NamespaceKind, Version};
 
@@ -90,17 +95,381 @@ pub enum StoreOp {
         /// Its new key.
         to: Bytes,
     },
+    /// If every compare holds, run `success`, else `failure`: all in one revision, all or
+    /// nothing.
+    Txn {
+        /// The conditions.
+        compare: Vec<Compare>,
+        /// The ops run if every condition holds.
+        success: Vec<TxnOp>,
+        /// The ops run otherwise.
+        failure: Vec<TxnOp>,
+    },
 }
 
 impl StoreOp {
     fn data_bytes(&self) -> u64 {
-        let n = match self {
-            StoreOp::Put { key, value } => key.len() + value.len(),
-            StoreOp::Append { key, data } => key.len() + data.len(),
-            StoreOp::Delete { key } => key.len(),
-            StoreOp::Move { from, to } => from.len() + to.len(),
+        match self {
+            StoreOp::Put { key, value } => (key.len() + value.len()) as u64,
+            StoreOp::Append { key, data } => (key.len() + data.len()) as u64,
+            StoreOp::Delete { key } => key.len() as u64,
+            StoreOp::Move { from, to } => (from.len() + to.len()) as u64,
+            StoreOp::Txn {
+                compare,
+                success,
+                failure,
+            } => {
+                compare.iter().map(Compare::data_bytes).sum::<u64>()
+                    + success.iter().map(TxnOp::data_bytes).sum::<u64>()
+                    + failure.iter().map(TxnOp::data_bytes).sum::<u64>()
+            }
+        }
+    }
+
+    /// Every key the op names.
+    pub fn keys(&self) -> Vec<&Bytes> {
+        match self {
+            StoreOp::Put { key, .. } | StoreOp::Append { key, .. } | StoreOp::Delete { key } => {
+                vec![key]
+            }
+            StoreOp::Move { from, to } => vec![from, to],
+            StoreOp::Txn {
+                compare,
+                success,
+                failure,
+            } => compare
+                .iter()
+                .map(Compare::key)
+                .chain(success.iter().chain(failure).map(TxnOp::key))
+                .collect(),
+        }
+    }
+}
+
+/// How a [`Compare`] tests a key's version or value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Cmp {
+    /// Equal to the given one.
+    Equal,
+    /// Not equal to the given one.
+    NotEqual,
+    /// Lower than the given one (bytewise for values).
+    Less,
+    /// Higher than the given one (bytewise for values).
+    Greater,
+}
+
+impl Cmp {
+    fn holds<T: Ord + ?Sized>(self, have: &T, given: &T) -> bool {
+        match self {
+            Cmp::Equal => have == given,
+            Cmp::NotEqual => have != given,
+            Cmp::Less => have < given,
+            Cmp::Greater => have > given,
+        }
+    }
+}
+
+/// A transaction's condition on one key. Variants are append-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Compare {
+    /// The key's version against `version`; an absent key's version is
+    /// [`Version::ABSENT`].
+    Version {
+        /// The key.
+        key: Bytes,
+        /// How to compare.
+        cmp: Cmp,
+        /// The version compared with.
+        version: Version,
+    },
+    /// The key's value against `value`. Fails whatever `cmp` is if the key is absent.
+    Value {
+        /// The key.
+        key: Bytes,
+        /// How to compare.
+        cmp: Cmp,
+        /// The value compared with.
+        value: Bytes,
+    },
+}
+
+impl Compare {
+    /// Holds if `key` is at `version`.
+    pub fn version(key: impl AsRef<[u8]>, version: Version) -> Self {
+        Self::version_cmp(key, Cmp::Equal, version)
+    }
+
+    /// Holds if `key`'s version compares with `version` as `cmp` says.
+    pub fn version_cmp(key: impl AsRef<[u8]>, cmp: Cmp, version: Version) -> Self {
+        Compare::Version {
+            key: Bytes::copy_from_slice(key.as_ref()),
+            cmp,
+            version,
+        }
+    }
+
+    /// Holds if `key` is absent.
+    pub fn missing(key: impl AsRef<[u8]>) -> Self {
+        Self::version(key, Version::ABSENT)
+    }
+
+    /// Holds if `key` is present.
+    pub fn exists(key: impl AsRef<[u8]>) -> Self {
+        Self::version_cmp(key, Cmp::Greater, Version::ABSENT)
+    }
+
+    /// Holds if `key` is present and its value is `value`.
+    pub fn value(key: impl AsRef<[u8]>, value: impl Into<Bytes>) -> Self {
+        Self::value_cmp(key, Cmp::Equal, value)
+    }
+
+    /// Holds if `key` is present and its value compares with `value` as `cmp` says.
+    pub fn value_cmp(key: impl AsRef<[u8]>, cmp: Cmp, value: impl Into<Bytes>) -> Self {
+        Compare::Value {
+            key: Bytes::copy_from_slice(key.as_ref()),
+            cmp,
+            value: value.into(),
+        }
+    }
+
+    /// The key it tests.
+    pub fn key(&self) -> &Bytes {
+        match self {
+            Compare::Version { key, .. } | Compare::Value { key, .. } => key,
+        }
+    }
+
+    fn data_bytes(&self) -> u64 {
+        match self {
+            Compare::Version { key, .. } => key.len() as u64,
+            Compare::Value { key, value, .. } => (key.len() + value.len()) as u64,
+        }
+    }
+}
+
+/// One op of a transaction. Variants are append-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxnOp {
+    /// Read `key`, seeing the transaction's earlier ops.
+    Get {
+        /// The key.
+        key: Bytes,
+    },
+    /// Replace or create `key`.
+    Put {
+        /// The key.
+        key: Bytes,
+        /// The new value.
+        value: Bytes,
+    },
+    /// Remove `key`.
+    Delete {
+        /// The key.
+        key: Bytes,
+    },
+    /// Append to `key`'s value, creating it if absent.
+    Append {
+        /// The key.
+        key: Bytes,
+        /// The data to append.
+        data: Bytes,
+    },
+    /// Read `key`'s version only.
+    Version {
+        /// The key.
+        key: Bytes,
+    },
+}
+
+impl TxnOp {
+    /// Read `key`.
+    pub fn get(key: impl AsRef<[u8]>) -> Self {
+        TxnOp::Get {
+            key: Bytes::copy_from_slice(key.as_ref()),
+        }
+    }
+
+    /// Replace or create `key`.
+    pub fn put(key: impl AsRef<[u8]>, value: impl Into<Bytes>) -> Self {
+        TxnOp::Put {
+            key: Bytes::copy_from_slice(key.as_ref()),
+            value: value.into(),
+        }
+    }
+
+    /// Remove `key`.
+    pub fn delete(key: impl AsRef<[u8]>) -> Self {
+        TxnOp::Delete {
+            key: Bytes::copy_from_slice(key.as_ref()),
+        }
+    }
+
+    /// Append `data` to `key`'s value.
+    pub fn append(key: impl AsRef<[u8]>, data: impl Into<Bytes>) -> Self {
+        TxnOp::Append {
+            key: Bytes::copy_from_slice(key.as_ref()),
+            data: data.into(),
+        }
+    }
+
+    /// Read `key`'s version, without its value.
+    pub fn version(key: impl AsRef<[u8]>) -> Self {
+        TxnOp::Version {
+            key: Bytes::copy_from_slice(key.as_ref()),
+        }
+    }
+
+    /// The key it acts on.
+    pub fn key(&self) -> &Bytes {
+        match self {
+            TxnOp::Get { key }
+            | TxnOp::Put { key, .. }
+            | TxnOp::Delete { key }
+            | TxnOp::Append { key, .. }
+            | TxnOp::Version { key } => key,
+        }
+    }
+
+    fn data_bytes(&self) -> u64 {
+        match self {
+            TxnOp::Put { key, value: data } | TxnOp::Append { key, data } => {
+                (key.len() + data.len()) as u64
+            }
+            TxnOp::Get { key } | TxnOp::Delete { key } | TxnOp::Version { key } => key.len() as u64,
+        }
+    }
+}
+
+/// What one op of a transaction did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxnResponse {
+    /// A get: the value and version, if present.
+    Get(Option<(Bytes, Version)>),
+    /// A put or append: the key's new version.
+    Written(Version),
+    /// A delete: its revision, or [`Version::ABSENT`] if the key was absent.
+    Deleted(Version),
+    /// A version read: [`Version::ABSENT`] if absent.
+    Version(Version),
+}
+
+/// How a watched key changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    /// Replaced or created with `value`.
+    Put {
+        /// The new value.
+        value: Bytes,
+    },
+    /// `data` was appended, creating the key if absent.
+    Append {
+        /// The data appended.
+        data: Bytes,
+    },
+    /// Removed.
+    Delete,
+    /// Moved here from `from`, which has its own `Delete` event at the same revision.
+    Move {
+        /// The key it moved from.
+        from: Bytes,
+    },
+}
+
+/// One change to one key, at the revision that made it. The key's version after a put,
+/// append or move is `Version(revision)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchEvent {
+    /// The revision that made the change.
+    pub revision: u64,
+    /// The key changed.
+    pub key: Bytes,
+    /// What happened to it.
+    pub change: Change,
+}
+
+impl WatchEvent {
+    fn bytes(&self) -> u64 {
+        let data = match &self.change {
+            Change::Put { value: data } | Change::Append { data } | Change::Move { from: data } => {
+                data.len()
+            }
+            Change::Delete => 0,
         };
-        n as u64
+        (self.key.len() + data + 32) as u64
+    }
+}
+
+/// Changes a replica can replay to a watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Replay {
+    /// The changes under the prefix after the asked revision, in revision order, and the
+    /// revision they run through: the next call asks for changes after it.
+    Events {
+        /// The changes.
+        events: Vec<WatchEvent>,
+        /// The revision the changes are complete through.
+        through: u64,
+    },
+    /// The replica no longer holds the changes after the asked revision: they were
+    /// dropped from its history, or it installed a snapshot past them. Re-read, then
+    /// watch from `revision`.
+    Resync {
+        /// The replica's revision.
+        revision: u64,
+    },
+}
+
+/// A replica's recent changes, for watches.
+#[derive(Debug)]
+struct History {
+    /// The history holds every change after this revision.
+    from: u64,
+    events: VecDeque<WatchEvent>,
+    bytes: u64,
+    cap: u64,
+    /// The last applied revision, for watches waiting on it.
+    applied: watch::Sender<u64>,
+}
+
+impl History {
+    fn new(cap: u64) -> Self {
+        Self {
+            from: 0,
+            events: VecDeque::new(),
+            bytes: 0,
+            cap,
+            applied: watch::Sender::new(0),
+        }
+    }
+
+    fn record(&mut self, events: Vec<WatchEvent>) {
+        for event in events {
+            self.bytes += event.bytes();
+            self.events.push_back(event);
+        }
+        // Drop whole revisions from the front until the history fits.
+        while self.bytes > self.cap {
+            let Some(first) = self.events.pop_front() else {
+                break;
+            };
+            self.bytes -= first.bytes();
+            self.from = first.revision;
+            while self
+                .events
+                .front()
+                .is_some_and(|e| e.revision == first.revision)
+            {
+                let e = self.events.pop_front().expect("checked");
+                self.bytes -= e.bytes();
+            }
+        }
+    }
+
+    fn reset(&mut self, revision: u64) {
+        self.events.clear();
+        self.bytes = 0;
+        self.from = revision;
     }
 }
 
@@ -115,6 +484,13 @@ pub enum Outcome {
     Moved(Version),
     /// Refused; nothing changed.
     Refused(Refusal),
+    /// A transaction: whether its compares held, and what each op it ran did.
+    Txn {
+        /// Whether every compare held, so the `success` ops ran.
+        succeeded: bool,
+        /// One response per op run.
+        responses: Vec<TxnResponse>,
+    },
 }
 
 /// Why apply refused a command. Every replica refuses it alike.
@@ -122,7 +498,8 @@ pub enum Outcome {
 pub enum Refusal {
     /// A key breaks the namespace kind's key rules.
     InvalidKey,
-    /// The command's data is larger than `max_write_bytes`.
+    /// The command's data, or the values a transaction reads, are larger than
+    /// `max_write_bytes`.
     TooLarge,
     /// The namespace would pass `max_bytes`.
     QuotaExceeded,
@@ -241,7 +618,11 @@ pub struct TreeSnapshot {
 pub struct NamespaceTree {
     limits: TreeLimits,
     state: TreeSnapshot,
+    history: History,
 }
+
+/// The default cap on a replica's watch history, in bytes.
+const HISTORY_BYTES: u64 = 16 << 20;
 
 /// Whether `key` follows `kind`'s key rules.
 pub fn valid_key(kind: NamespaceKind, key: &[u8]) -> bool {
@@ -257,9 +638,16 @@ fn entry_bytes(key: &[u8], value: &Value) -> u64 {
 impl NamespaceTree {
     /// An empty namespace with `limits`.
     pub fn new(limits: TreeLimits) -> Self {
+        Self::with_history(limits, HISTORY_BYTES)
+    }
+
+    /// An empty namespace with `limits`, keeping up to `history_bytes` of recent changes
+    /// for watches.
+    pub fn with_history(limits: TreeLimits, history_bytes: u64) -> Self {
         Self {
             limits,
             state: TreeSnapshot::default(),
+            history: History::new(history_bytes),
         }
     }
 
@@ -281,6 +669,11 @@ impl NamespaceTree {
     /// Whether the namespace holds no keys.
     pub fn is_empty(&self) -> bool {
         self.state.entries.is_empty()
+    }
+
+    /// The highest fencing token `lease` has written with.
+    pub fn fence(&self, lease: &str) -> Option<u64> {
+        self.state.fences.get(lease).copied()
     }
 
     /// The value at `key`.
@@ -312,6 +705,70 @@ impl NamespaceTree {
             .collect();
         let more = matching.next().is_some();
         (page, more)
+    }
+
+    /// Up to `limit` entries with keys from `start` (inclusive) to `end` (exclusive, or no
+    /// end), in key order, after `after` if given; and whether more follow.
+    pub fn range(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> (Vec<(Bytes, &Value)>, bool) {
+        let from = match after {
+            Some(after) if after >= start => Bound::Excluded(after),
+            _ => Bound::Included(start),
+        };
+        let mut matching = self
+            .state
+            .entries
+            .range::<_, [u8]>((from, Bound::Unbounded))
+            .take_while(|(k, _)| end.is_none_or(|end| k.as_ref() < end));
+        let page: Vec<(Bytes, &Value)> = matching
+            .by_ref()
+            .take(limit)
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let more = matching.next().is_some();
+        (page, more)
+    }
+
+    /// The changes to keys under `prefix` after revision `after`, up to about `max_bytes`
+    /// of them (whole revisions; at least one if any), or [`Replay::Resync`] if this
+    /// replica no longer holds them all.
+    pub fn changes(&self, prefix: &[u8], after: u64, max_bytes: u64) -> Replay {
+        let h = &self.history;
+        if after < h.from {
+            return Replay::Resync {
+                revision: self.state.revision,
+            };
+        }
+        let mut events = Vec::new();
+        let mut through = self.state.revision.max(after);
+        let mut bytes = 0;
+        let start = h.events.partition_point(|e| e.revision <= after);
+        let mut last = None;
+        for e in h.events.range(start..) {
+            if last != Some(e.revision) {
+                if bytes >= max_bytes {
+                    // Stop between revisions: the next call starts at this one.
+                    through = last.expect("an event was taken");
+                    break;
+                }
+                last = Some(e.revision);
+            }
+            if e.key.starts_with(prefix) {
+                bytes += e.bytes();
+                events.push(e.clone());
+            }
+        }
+        Replay::Events { events, through }
+    }
+
+    /// Watch the applied revision.
+    pub fn applied(&self) -> watch::Receiver<u64> {
+        self.history.applied.subscribe()
     }
 
     /// A hash of the whole replicated state, equal on replicas at equal revisions.
@@ -381,97 +838,222 @@ impl NamespaceTree {
 
     fn apply_op(&mut self, index: u64, fence: Option<(String, u64)>, op: StoreOp) -> Outcome {
         let kind = self.limits.kind;
-        let keys_ok = match &op {
-            StoreOp::Put { key, .. } | StoreOp::Append { key, .. } | StoreOp::Delete { key } => {
-                valid_key(kind, key)
-            }
-            StoreOp::Move { from, to } => valid_key(kind, from) && valid_key(kind, to),
-        };
-        if !keys_ok {
+        if !op.keys().into_iter().all(|key| valid_key(kind, key)) {
             return Outcome::Refused(Refusal::InvalidKey);
         }
         if op.data_bytes() > self.limits.max_write_bytes {
             return Outcome::Refused(Refusal::TooLarge);
         }
-        if let Some((name, token)) = fence {
-            if self
-                .state
-                .fences
-                .get(&name)
-                .is_some_and(|seen| *seen > token)
-            {
-                return Outcome::Refused(Refusal::Fenced);
-            }
-            self.state.fences.insert(name, token);
+        if let Some((name, token)) = &fence
+            && self.state.fences.get(name).is_some_and(|seen| seen > token)
+        {
+            return Outcome::Refused(Refusal::Fenced);
         }
         let version = Version(index);
+        let mut events = Vec::new();
+        let outcome = match op {
+            StoreOp::Put { key, value } => {
+                self.run_one(TxnOp::Put { key, value }, version, &mut events)
+            }
+            StoreOp::Append { key, data } => {
+                self.run_one(TxnOp::Append { key, data }, version, &mut events)
+            }
+            StoreOp::Delete { key } => self.run_one(TxnOp::Delete { key }, version, &mut events),
+            StoreOp::Move { from, to } => self.move_key(from, to, version, &mut events),
+            StoreOp::Txn {
+                compare,
+                success,
+                failure,
+            } => self.txn(&compare, success, failure, version, &mut events),
+        };
+        if !matches!(outcome, Outcome::Refused(_)) {
+            // A refused command changes nothing, the fence table included.
+            if let Some((name, token)) = fence {
+                self.state.fences.insert(name, token);
+            }
+            self.history.record(events);
+        }
+        outcome
+    }
+
+    /// A single put, append or delete, checked against the quota.
+    fn run_one(&mut self, op: TxnOp, version: Version, events: &mut Vec<WatchEvent>) -> Outcome {
+        let used = self.used_after(&op);
+        if used > self.limits.max_bytes {
+            return Outcome::Refused(Refusal::QuotaExceeded);
+        }
+        match self.run(op, version, events) {
+            TxnResponse::Written(v) => Outcome::Written(v),
+            TxnResponse::Deleted(v) => Outcome::Deleted(v),
+            TxnResponse::Get(_) | TxnResponse::Version(_) => {
+                unreachable!("single ops are writes")
+            }
+        }
+    }
+
+    /// Bytes used once `op` runs.
+    fn used_after(&self, op: &TxnOp) -> u64 {
+        let s = &self.state;
+        let old = |key: &Bytes| s.entries.get(key).map(|v| entry_bytes(key, v));
+        match op {
+            TxnOp::Put { key, value } => {
+                s.used - old(key).unwrap_or(0) + (key.len() + value.len()) as u64
+            }
+            TxnOp::Append { key, data } => {
+                s.used + data.len() as u64 + old(key).map_or(key.len() as u64, |_| 0)
+            }
+            TxnOp::Delete { key } => s.used - old(key).unwrap_or(0),
+            TxnOp::Get { .. } | TxnOp::Version { .. } => s.used,
+        }
+    }
+
+    /// Run one op with no quota check.
+    fn run(&mut self, op: TxnOp, version: Version, events: &mut Vec<WatchEvent>) -> TxnResponse {
+        let used = self.used_after(&op);
+        let revision = version.0;
         let s = &mut self.state;
         match op {
-            StoreOp::Put { key, value } => {
-                let old = s.entries.get(&key).map_or(0, |v| entry_bytes(&key, v));
-                let used = s.used - old + key.len() as u64 + value.len() as u64;
-                if used > self.limits.max_bytes {
-                    return Outcome::Refused(Refusal::QuotaExceeded);
-                }
+            TxnOp::Get { key } => {
+                TxnResponse::Get(s.entries.get(&key).map(|v| (v.to_bytes(), v.version)))
+            }
+            TxnOp::Version { key } => {
+                TxnResponse::Version(s.entries.get(&key).map_or(Version::ABSENT, |v| v.version))
+            }
+            TxnOp::Put { key, value } => {
                 let mut stored = Value {
                     chunks: Vector::new(),
                     len: 0,
                     version,
                 };
-                stored.push(value);
-                s.entries.insert(key, stored);
+                stored.push(value.clone());
+                s.entries.insert(key.clone(), stored);
                 s.used = used;
-                Outcome::Written(version)
+                events.push(WatchEvent {
+                    revision,
+                    key,
+                    change: Change::Put { value },
+                });
+                TxnResponse::Written(version)
             }
-            StoreOp::Append { key, data } => {
-                let existing = s.entries.get(&key).cloned();
-                let added = data.len() as u64
-                    + if existing.is_none() {
-                        key.len() as u64
-                    } else {
-                        0
-                    };
-                let used = s.used + added;
-                if used > self.limits.max_bytes {
-                    return Outcome::Refused(Refusal::QuotaExceeded);
-                }
-                let mut value = existing.unwrap_or(Value {
+            TxnOp::Append { key, data } => {
+                let mut value = s.entries.get(&key).cloned().unwrap_or(Value {
                     chunks: Vector::new(),
                     len: 0,
                     version,
                 });
-                value.push(data);
+                value.push(data.clone());
                 value.version = version;
-                s.entries.insert(key, value);
+                s.entries.insert(key.clone(), value);
                 s.used = used;
-                Outcome::Written(version)
+                events.push(WatchEvent {
+                    revision,
+                    key,
+                    change: Change::Append { data },
+                });
+                TxnResponse::Written(version)
             }
-            StoreOp::Delete { key } => match s.entries.remove(&key) {
-                Some(old) => {
-                    s.used -= entry_bytes(&key, &old);
-                    Outcome::Deleted(version)
+            TxnOp::Delete { key } => {
+                if s.entries.remove(&key).is_none() {
+                    return TxnResponse::Deleted(Version::ABSENT);
                 }
-                None => Outcome::Deleted(Version::ABSENT),
-            },
-            StoreOp::Move { from, to } => {
-                let Some(moved) = s.entries.get(&from).cloned() else {
-                    return Outcome::Refused(Refusal::NotFound);
-                };
-                let replaced = if from == to {
-                    0
-                } else {
-                    s.entries.get(&to).map_or(0, |v| entry_bytes(&to, v))
-                };
-                let used =
-                    s.used - entry_bytes(&from, &moved) - replaced + entry_bytes(&to, &moved);
-                if used > self.limits.max_bytes {
-                    return Outcome::Refused(Refusal::QuotaExceeded);
-                }
-                s.entries.remove(&from);
-                s.entries.insert(to, Value { version, ..moved });
                 s.used = used;
-                Outcome::Moved(version)
+                events.push(WatchEvent {
+                    revision,
+                    key,
+                    change: Change::Delete,
+                });
+                TxnResponse::Deleted(version)
             }
+        }
+    }
+
+    fn move_key(
+        &mut self,
+        from: Bytes,
+        to: Bytes,
+        version: Version,
+        events: &mut Vec<WatchEvent>,
+    ) -> Outcome {
+        let s = &mut self.state;
+        let Some(moved) = s.entries.get(&from).cloned() else {
+            return Outcome::Refused(Refusal::NotFound);
+        };
+        let replaced = if from == to {
+            0
+        } else {
+            s.entries.get(&to).map_or(0, |v| entry_bytes(&to, v))
+        };
+        let used = s.used - entry_bytes(&from, &moved) - replaced + entry_bytes(&to, &moved);
+        if used > self.limits.max_bytes {
+            return Outcome::Refused(Refusal::QuotaExceeded);
+        }
+        s.entries.remove(&from);
+        s.entries.insert(to.clone(), Value { version, ..moved });
+        s.used = used;
+        if from != to {
+            events.push(WatchEvent {
+                revision: version.0,
+                key: from.clone(),
+                change: Change::Delete,
+            });
+        }
+        events.push(WatchEvent {
+            revision: version.0,
+            key: to,
+            change: Change::Move { from },
+        });
+        Outcome::Moved(version)
+    }
+
+    fn holds(&self, compare: &Compare) -> bool {
+        let entry = self.state.entries.get(compare.key());
+        match compare {
+            Compare::Version { cmp, version, .. } => {
+                cmp.holds(&entry.map_or(Version::ABSENT, |v| v.version), version)
+            }
+            Compare::Value { cmp, value, .. } => {
+                entry.is_some_and(|v| cmp.holds(v.to_bytes().as_ref(), value.as_ref()))
+            }
+        }
+    }
+
+    /// A transaction, all or nothing: the quota is checked once every op has run, and so
+    /// is the size of what it read.
+    fn txn(
+        &mut self,
+        compare: &[Compare],
+        success: Vec<TxnOp>,
+        failure: Vec<TxnOp>,
+        version: Version,
+        events: &mut Vec<WatchEvent>,
+    ) -> Outcome {
+        let succeeded = compare.iter().all(|c| self.holds(c));
+        let ops = if succeeded { success } else { failure };
+        let before = (self.state.entries.clone(), self.state.used);
+        let mut responses = Vec::with_capacity(ops.len());
+        let mut read = 0u64;
+        for op in ops {
+            let response = self.run(op, version, events);
+            if let TxnResponse::Get(Some((value, _))) = &response {
+                read += value.len() as u64;
+            }
+            responses.push(response);
+        }
+        let refusal = if self.state.used > self.limits.max_bytes {
+            Some(Refusal::QuotaExceeded)
+        } else if read > self.limits.max_write_bytes {
+            Some(Refusal::TooLarge)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            (self.state.entries, self.state.used) = before;
+            events.clear();
+            return Outcome::Refused(refusal);
+        }
+        Outcome::Txn {
+            succeeded,
+            responses,
         }
     }
 }
@@ -490,6 +1072,7 @@ impl StateMachine for NamespaceTree {
                 outcome: Outcome::Refused(Refusal::Malformed),
             },
         };
+        self.history.applied.send_replace(index);
         Ok(postcard::to_stdvec(&reply).expect("replies encode"))
     }
 
@@ -499,6 +1082,9 @@ impl StateMachine for NamespaceTree {
 
     fn restore(&mut self, snapshot: &TreeSnapshot) -> Result<(), ApplyError> {
         self.state = snapshot.clone();
+        // The changes up to the snapshot never passed through this replica.
+        self.history.reset(snapshot.revision);
+        self.history.applied.send_replace(snapshot.revision);
         Ok(())
     }
 }

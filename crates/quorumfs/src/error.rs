@@ -75,6 +75,13 @@ pub enum Error {
         /// The entry's version; `None` if absent.
         current: Option<crate::CacheVersion>,
     },
+    /// A KV `put_if` or `delete_if` found the key at another version.
+    #[cfg(feature = "kv")]
+    #[error("version mismatch: the key is at {current:?}")]
+    KvVersionMismatch {
+        /// The key's version; `None` if absent.
+        current: Option<crate::Version>,
+    },
     /// The key is empty or longer than 1024 bytes.
     #[cfg(any(feature = "cache", feature = "kv"))]
     #[error("invalid key")]

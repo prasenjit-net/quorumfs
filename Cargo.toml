@@ -46,6 +46,8 @@ tracing = "0.1"
 imbl = { version = "7", default-features = false }
 # The cache's key-to-partition hash (DESIGN.md, Partitions and the partition table).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# Model tests of state machines (dev only).
+proptest = { version = "1", default-features = false, features = ["std"] }
 # Certificate generation: the dev-insecure feature and tests.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 

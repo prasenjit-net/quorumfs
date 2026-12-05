@@ -341,8 +341,25 @@ impl<S: StateMachine> Group<S> {
     /// Confirm with a quorum that this node still leads, and wait until everything committed
     /// before the call has been applied here. A read of the state after this is linearizable.
     pub async fn ensure_leader(&self) -> Result<(), GroupError> {
+        self.ensure_read(ReadPolicy::ReadIndex).await
+    }
+
+    /// As [`ensure_leader`](Self::ensure_leader), but under the leader lease when it is
+    /// still valid: no round trip to a quorum. Safe only while clock drift and pauses stay
+    /// within the election timeout. Falls back to a quorum round trip once the lease lapses.
+    pub async fn ensure_leader_lease(&self) -> Result<(), GroupError> {
+        match self.ensure_read(ReadPolicy::LeaseRead).await {
+            Err(GroupError::NotLeader {
+                leader: None,
+                addr: None,
+            }) => self.ensure_leader().await,
+            other => other,
+        }
+    }
+
+    async fn ensure_read(&self, policy: ReadPolicy) -> Result<(), GroupError> {
         self.raft
-            .ensure_linearizable(ReadPolicy::ReadIndex)
+            .ensure_linearizable(policy)
             .await
             .map(|_| ())
             .map_err(|e| {

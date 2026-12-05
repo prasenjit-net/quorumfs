@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use quorumfs::{
-    Cluster, ClusterBuilder, Discovery, Error, Extension, KvConfig, LeaveOptions, ReadMode, Version,
+    Cluster, ClusterBuilder, Compare, Discovery, Error, Extension, KvConfig, KvEvent, LeaveOptions,
+    Op, OpResult, ReadMode, Version,
 };
 use quorumfs_testkit::TestCa;
 
@@ -105,6 +106,106 @@ async fn three_nodes_share_a_replicated_namespace() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_writes_transactions_fences_and_watches() {
+    let ca = TestCa::new();
+    let a = builder(&ca, "a").bootstrap().await.unwrap();
+    let seeds = Discovery::Static(vec![a.local_node().addr]);
+    let b = builder(&ca, "b")
+        .discovery(seeds.clone())
+        .join()
+        .await
+        .unwrap();
+    let c = builder(&ca, "c").discovery(seeds).join().await.unwrap();
+    let config = KvConfig::new(4 << 20);
+    let on_a = tokio::time::timeout(Duration::from_secs(30), a.kv("jobs", config.clone()))
+        .await
+        .expect("created in time")
+        .unwrap();
+    let on_b = b.kv("jobs", config.clone()).await.unwrap();
+    let on_c = c.open_kv("jobs").await.unwrap();
+
+    // A watch from one node sees writes from the others, in order.
+    let mut watch = on_c.watch("jobs/").await.unwrap();
+
+    // Compare-and-set.
+    let v1 = on_a.put_if("jobs/lock", None, "a").await.unwrap();
+    let taken = on_b.put_if("jobs/lock", None, "b").await;
+    assert!(
+        matches!(taken, Err(Error::KvVersionMismatch { current: Some(v) }) if v == v1),
+        "{taken:?}"
+    );
+    let v2 = on_b.put_if("jobs/lock", Some(v1), "b").await.unwrap();
+    let v3 = on_a.delete_if("jobs/lock", v2).await.unwrap();
+
+    // A transaction.
+    let r = on_b
+        .txn()
+        .when(Compare::missing("jobs/lock"))
+        .then(Op::put("jobs/a", "1"))
+        .then(Op::put("jobs/b", "2"))
+        .otherwise(Op::get("jobs/lock"))
+        .commit()
+        .await
+        .unwrap();
+    assert!(r.succeeded);
+    assert_eq!(r.responses.len(), 2);
+    assert!(matches!(r.responses[0], OpResult::Written(v) if v.0 == r.revision));
+
+    // Fenced writes: the lease's holder writes; a stale token is refused.
+    let lease = a.lead("scheduler").await.unwrap();
+    let vf = on_a.put_fenced(&lease, "jobs/current", "x").await.unwrap();
+    lease.release().await.unwrap();
+    let newer = b.lead("scheduler").await.unwrap();
+    on_b.put_fenced(&newer, "jobs/current", "y").await.unwrap();
+    // Each lease has its own fence: another lease's tokens don't interfere.
+    let first = a.lead("other").await.unwrap();
+    on_a.txn()
+        .then(Op::put("jobs/current", "z"))
+        .fenced(&first)
+        .commit()
+        .await
+        .unwrap();
+    // Taking the lease again makes a newer grant; once it writes, the older token is
+    // refused.
+    let second = a.lead("other").await.unwrap();
+    assert!(second.fencing_token() > first.fencing_token());
+    on_c.put_fenced(&second, "jobs/other", "new").await.unwrap();
+    let stale = on_a.put_fenced(&first, "jobs/other", "old").await;
+    assert!(matches!(stale, Err(Error::Fenced)), "{stale:?}");
+
+    // Ranges.
+    let page = on_c.range("jobs/a"..="jobs/b", None, 10).await.unwrap();
+    assert_eq!(page.entries.len(), 2);
+    let lease_read = on_c.get_with("jobs/a", ReadMode::Lease).await.unwrap();
+    assert_eq!(lease_read.unwrap().value, "1");
+
+    // The watch saw every change under the prefix, in revision order.
+    let mut seen = Vec::new();
+    while seen.len() < 9 {
+        let e = tokio::time::timeout(Duration::from_secs(10), watch.next())
+            .await
+            .expect("an event in time")
+            .expect("the watch runs")
+            .unwrap();
+        seen.push(e);
+    }
+    let revisions: Vec<u64> = seen.iter().map(KvEvent::revision).collect();
+    assert!(revisions.windows(2).all(|w| w[0] <= w[1]), "{revisions:?}");
+    assert_eq!(revisions[..3], [v1.0, v2.0, v3.0]);
+    assert!(matches!(&seen[2], KvEvent::Delete { key, .. } if key == "jobs/lock"));
+    assert!(revisions.contains(&vf.0));
+    assert!(matches!(&seen[7], KvEvent::Put { value, .. } if value == "z"));
+
+    // watch_from replays the same changes.
+    let mut replay = on_a.watch_from("jobs/lock", v1.0 - 1);
+    for want in [v1, v2, v3] {
+        let e = replay.next().await.unwrap().unwrap();
+        assert_eq!(e.revision(), want.0);
+    }
+    assert_eq!(Version(v3.0), v3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 13 (see [Revision history](#revision-history))
+Dec 4, 2026 · @PP · Revision 14 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -205,7 +205,7 @@ let kv = cluster.kv("config",                      // open, or create if missing
 
 let v1 = kv.put("feature/dark-mode", "on").await?;            // -> Version
 let e = kv.get("feature/dark-mode").await?;                   // Option<KvEntry { value, version }>
-kv.put_if("feature/dark-mode", Some(v1), "off").await?;       // Err(VersionMismatch { current }) if changed
+kv.put_if("feature/dark-mode", Some(v1), "off").await?;       // Err(KvVersionMismatch { current }) if changed
 kv.put_if("lock/init", None, "node-a").await?;                // create only if absent
 kv.delete("feature/old").await?;
 let page = kv.scan("feature/", None, 100).await?;             // ordered prefix scan, paged by cursor
@@ -219,8 +219,8 @@ let r = kv.txn()                                              // atomic, multi-k
     .commit().await?;                                         // TxnResult { succeeded, responses }
 
 kv.put_fenced(&lease, "jobs/current", job).await?;            // Err(Fenced) if a newer holder wrote
-let mut events = kv.watch("feature/").await?;                 // Stream<Item = KvEvent>, each with a revision
-let mut resumed = kv.watch_from("feature/", last_revision).await?;
+let mut events = kv.watch("feature/").await?;                 // events.next().await: Option<Result<KvEvent>>
+let mut resumed = kv.watch_from("feature/", last_revision);   // replays after last_revision first
 let fresh = kv.get_with("feature/x", ReadMode::Local).await?;
 ```
 
@@ -288,7 +288,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 - `CacheRead`: `Primary` (the partition's primary; never older than a completed write) and `Nearest` (the closest copy; may be stale). With a near cache, a plain `get` reads the near cache first.
 - Errors are typed:
   - Always: `ProfileMismatch`, `NotEnabled`, `NoReplacementTarget`, `Timeout`, `Shutdown`.
-  - Store and cache: `NotEnoughReplicas`, `TooLarge`, `NotFound`, `ConfigMismatch`, `VersionMismatch { current }`, `InvalidKey`.
+  - Store and cache: `NotEnoughReplicas`, `TooLarge`, `NotFound`, `ConfigMismatch`, `InvalidKey`, and a version mismatch: `VersionMismatch { current }` for the cache, `KvVersionMismatch { current }` for KV, since their versions differ.
   - Store: also `QuotaExceeded`, `Fenced`.
   - Volumes: also `InvalidPath`.
   - Cache: also `NotEnoughCapacity`.
@@ -512,10 +512,14 @@ pub enum StoreOp {
 
 pub enum Compare {
     Version { key: Key, cmp: Cmp, version: Version },  // Version(0) = absent
-    Value   { key: Key, cmp: Cmp, value: Bytes },
+    Value   { key: Key, cmp: Cmp, value: Bytes },      // fails if the key is absent
 }
+pub enum Cmp { Equal, NotEqual, Less, Greater }
 
-pub enum TxnOp { Get { key: Key }, Put { key: Key, value: Bytes }, Delete { key: Key }, Append { key: Key, data: Bytes } }
+pub enum TxnOp {
+    Get { key: Key }, Put { key: Key, value: Bytes }, Delete { key: Key }, Append { key: Key, data: Bytes },
+    Version { key: Key },                          // the version alone: what put_if reports on a mismatch
+}
 // + impl Display for Command
 
 openraft::declare_raft_types!(
@@ -533,7 +537,7 @@ openraft::declare_raft_types!(
 <a id="fenced-writes"></a>**Fenced writes.** Each namespace keeps a fence table: `lease name → highest token seen`. A command with `fence = (name, token)` is checked against it:
 
 - If `token` is lower than the entry, apply rejects the command with `Fenced` and changes nothing.
-- Otherwise, apply records `token` and applies the op.
+- Otherwise, apply applies the op, and records `token` unless the op was refused (for example with `QuotaExceeded`): a refused command changes nothing, the fence table included.
 
 The table is replicated state, so the check holds under any pause: a holder that wakes up after its lease passed to someone else can't overwrite the new holder's writes. Fence entries live as long as the namespace; their count is bounded by the number of distinct lease names used against it.
 
@@ -570,7 +574,11 @@ A stream that breaks off before its end marker installs nothing. The control gro
 
 Each read result carries the revision it was served at.
 
-**Watches.** Each event carries the revision that produced it. `watch_from(prefix, revision)` replays events after `revision` from the replica's unpurged log. If that part of the log has already been purged, the stream starts with a `Resync` event and the caller should re-read the prefix. If the replica serving a watch is removed or replaced, the watch moves to another replica and resumes from its last revision.
+**Watches.** Each replica keeps a history of recent changes, recorded as it applies them: each change's revision, key and what happened (`Put { value }`, `Append { data }`, `Delete`, or `Move { from }` on the new key with a `Delete` on the old one). The history is local to the replica, not replicated state, and is capped at `max_log_bytes / 2`, dropping whole revisions from the front. A snapshot install empties it, since the changes it covers never passed through the replica.
+
+- **Serving:** a watch is a sequence of long polls to the closest replica, as for `Local` reads: "changes under this prefix after revision r". The replica answers once it has some, or after 2 s with none and the revision it has reached, so a quiet watch still moves forward. One answer carries whole revisions, up to a quarter of the transport's message limit.
+- **Resync:** if the replica no longer holds every change after r, it answers `Resync` with its revision. The caller should re-read the prefix and carry on after that revision. A watch also resyncs when the namespace's epoch changes, since a recovered group's revisions don't continue the old changes.
+- **Failover:** if the replica fails or is replaced, the next poll goes to another one and resumes after the last revision delivered. A replica that is behind the caller holds the poll until it catches up.
 
 ### Namespace coordination
 
@@ -683,7 +691,7 @@ Survivors shut down their old Raft instances, and `GroupRouter` drops traffic fo
 - **Per replica:** at placement, the control leader reserves `max_bytes + max_log_bytes` against the target's budget.
 - **Snapshot headroom:** each node also keeps headroom equal to its largest hosted `max_bytes`, for its one in-flight snapshot install. A lagging follower briefly holds both its old map and the incoming one.
 - **Placement:** fails if reservations plus headroom would exceed the budget.
-- **Not reserved:** session tables, fence tables, watch buffers and QUIC buffers are bounded by config but not counted, so set the budget below the process memory limit.
+- **Not reserved:** session tables, fence tables, watch histories (up to `max_log_bytes / 2` per replica, mostly sharing buffers with the stored values) and QUIC buffers are bounded by config but not counted, so set the budget below the process memory limit.
 
 ### Namespace leaders
 
@@ -711,13 +719,13 @@ Feature `kv`. The `Kv` handle (crate `quorumfs-kv`) turns calls into namespace c
 | --- | --- |
 | `get(key)`, `get_with(key, mode)` | The entry, or `None`. |
 | `put(key, value)` | Replace or create; returns the new version. |
-| `put_if(key, expected, value)` | Write only if the version equals `expected` (`None` = absent); otherwise `VersionMismatch { current }`. |
+| `put_if(key, expected, value)` | Write only if the version equals `expected` (`None` = absent); otherwise `KvVersionMismatch { current }`. A transaction underneath: `when(version == expected).then(put).otherwise(version)`. |
 | `append(key, data)` | Append to the value, creating it if absent. |
-| `delete(key)`, `delete_if(key, expected)` | Remove; deleting an absent key succeeds and returns `Version(0)`. |
+| `delete(key)`, `delete_if(key, expected)` | Remove; deleting an absent key succeeds and returns `Version(0)`. `delete_if` fails with `KvVersionMismatch { current }` unless the key is at `expected`. |
 | `scan(prefix, cursor, limit)`, `range(start..end, cursor, limit)` | Ordered keys and entries, one page at a time; each page is consistent at its revision, but pages may see different revisions. |
-| `txn()` | `when(Compare…)` conditions, then `then(Op…)` or `otherwise(Op…)`; all-or-nothing in one log entry, returning `TxnResult { succeeded, responses, revision }`. Nested transactions aren't allowed. |
+| `txn()` | `when(Compare…)` conditions, then `then(Op…)` or `otherwise(Op…)`; all-or-nothing in one log entry, returning `TxnResult { succeeded, responses, revision }`. Ops run in order and see each other's writes. The keys and data of the whole transaction count against `max_write_bytes`, and so do the values it reads (`TooLarge`); the quota is checked after the last op. Nested transactions aren't allowed. |
 | `put_fenced(&lease, key, value)`, `txn().fenced(&lease)` | As above, plus the namespace's fence check for that lease. |
-| `watch(prefix)`, `watch_from(prefix, revision)` | Stream of `KvEvent { revision, key, kind: Put { value, version } \| Delete }`, plus `Resync`. |
+| `watch(prefix)`, `watch_from(prefix, revision)` | A `KvWatch` whose `next()` gives `KvEvent::Put { revision, key, value }`, `Append { revision, key, data }`, `Delete { revision, key }` or `Resync { revision }`. A key's version after a put or append is `Version(revision)`. Appends carry the appended data, not the whole value, so an event stays as small as the write. |
 
 **Guarantees.**
 
@@ -1086,8 +1094,8 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M8 — Key-value store complete**
 
-- [ ] `put_if`, `delete_if`, `append`, `range`, `txn` with `Compare`, fence table with `put_fenced` and fenced transactions, `watch`/`watch_from` with `Resync`, read modes, quotas, size limits, key rules, typed errors.
-- [ ] The `config-store` example.
+- [x] `put_if`, `delete_if`, `append`, `range`, `txn` with `Compare`, fence table with `put_fenced` and fenced transactions, `watch`/`watch_from` with `Resync`, read modes, quotas, size limits, key rules, typed errors.
+- [x] The `config-store` example.
 
 * Exit:
   - A proptest of random command sequences, including transactions and retries, matches a model.
@@ -1228,6 +1236,16 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 14: M8 key-value store complete**
+
+- **Conditional writes:** `put_if` and `delete_if` are transactions underneath, with a new `TxnOp::Version` (the facade's `Op::version`) reporting the current version on a mismatch. The facade's error is `KvVersionMismatch { current: Option<Version> }`, because the cache's `VersionMismatch` carries a `CacheVersion`.
+- **Transactions:** compares are `Version` or `Value` with `Cmp::{Equal, NotEqual, Less, Greater}`; a value compare fails on an absent key. A transaction that reads more than `max_write_bytes` of values is refused with `TooLarge`, so its reply always fits in one message.
+- **Fences:** a refused command no longer records its token.
+- **Watches:** served from each replica's bounded in-memory history by long polls, not replayed from the unpurged log (see [Namespace state machine](#namespace-state-machine)). Events carry what changed (`Append` carries the appended data), and a watch resyncs on an epoch change. `KvWatch::next()` returns `Option<Result<KvEvent>>`, ending with `NotFound` once the namespace is deleted.
+- **Reads:** `Lease` reads use openraft's `LeaseRead`, falling back to a quorum round trip once the leader lease has lapsed. Follower reads with `get_read_log_id` are still not used: `Linearizable` reads go to the leader.
+- **Ranges:** `range` takes any `RangeBounds` of keys; an inclusive end or exclusive start becomes the key with a zero byte appended.
+- **Tests:** a proptest drives random commands, with transactions, fences and retries, against a plain model, including the watch history and a snapshot round trip. The linearizability checker orders a whole namespace's history by revision.
 
 **Revision 13: M7 repair, leave and recovery**
 

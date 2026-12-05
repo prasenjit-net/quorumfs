@@ -25,8 +25,8 @@ use crate::state::{
     NamespaceRecord, StoreEntry, StoreEntryReply, StoreRefusal, StoreState, StoreTable,
 };
 use crate::tree::{
-    ClientId, Command, NamespaceTree, Outcome, Refusal, StoreOp, StoreReply, TreeLimits,
-    TreeSnapshot, valid_key,
+    ClientId, Command, NamespaceTree, Outcome, Refusal, Replay, StoreOp, StoreReply, TreeLimits,
+    TreeSnapshot, WatchEvent, valid_key,
 };
 use crate::wire::{LeaderReply, LeaderRequest, Request, Response, STORE_SERVICE, ScanEntry};
 
@@ -47,6 +47,10 @@ const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(60);
 const DRAIN_STALL: Duration = Duration::from_secs(10);
 /// Clock drift allowed for when waiting out a node lease: 10%.
 const LEASE_DRIFT: f64 = 1.1;
+/// How long a replica holds a watch request open waiting for a change.
+pub const WATCH_WAIT: Duration = Duration::from_secs(2);
+/// About how many bytes of changes one watch reply carries.
+const WATCH_REPLY_BYTES: u64 = (quorumfs_transport::MAX_MESSAGE_BYTES / 4) as u64;
 
 /// A node's store service settings.
 #[derive(Clone, Debug)]
@@ -460,6 +464,20 @@ impl<T: Transport> std::fmt::Debug for Namespace<T> {
     }
 }
 
+/// Changes for a watch, from one replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchPage {
+    /// The namespace's epoch at the replica: a recovery starts a new one, whose revisions
+    /// don't continue the old one's changes.
+    pub epoch: u64,
+    /// The changes, in revision order.
+    pub events: Vec<WatchEvent>,
+    /// The revision the changes are complete through: watch on after it.
+    pub through: u64,
+    /// The replica no longer holds the changes asked for; `through` is its revision.
+    pub resync: bool,
+}
+
 /// A page of a scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanPage {
@@ -511,6 +529,17 @@ impl<T: Transport> Namespace<T> {
     /// Apply `op` once, through the namespace's leader. Retried until the namespace's
     /// request timeout passes; a retry is applied once at most.
     pub async fn execute(&self, op: StoreOp) -> Result<StoreReply, StoreError> {
+        self.execute_fenced(op, None).await
+    }
+
+    /// [`execute`](Self::execute), checked against the namespace's fence table if `fence`
+    /// names a lease and its fencing token: refused with [`StoreError::Fenced`] if a
+    /// higher token for that lease has written.
+    pub async fn execute_fenced(
+        &self,
+        op: StoreOp,
+        fence: Option<(String, u64)>,
+    ) -> Result<StoreReply, StoreError> {
         self.inner.check_running()?;
         let command = {
             let (seq, acked) = self.inner.sessions.lock().expect("sessions lock").begin();
@@ -518,7 +547,7 @@ impl<T: Transport> Namespace<T> {
                 client: self.inner.client,
                 seq,
                 acked,
-                fence: None,
+                fence,
                 op,
             }
         };
@@ -532,14 +561,8 @@ impl<T: Transport> Namespace<T> {
     }
 
     async fn send_command(&self, command: &Command) -> Result<StoreReply, StoreError> {
-        match &command.op {
-            StoreOp::Put { key, .. } | StoreOp::Append { key, .. } | StoreOp::Delete { key } => {
-                self.check_key(key)?;
-            }
-            StoreOp::Move { from, to } => {
-                self.check_key(from)?;
-                self.check_key(to)?;
-            }
+        for key in command.op.keys() {
+            self.check_key(key)?;
         }
         if command.data_bytes() > self.record.spec.max_write_bytes {
             return Err(StoreError::TooLarge);
@@ -621,6 +644,77 @@ impl<T: Transport> Namespace<T> {
                 entries,
                 more,
                 revision,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Read up to `limit` entries with keys from `start` (inclusive) to `end` (exclusive,
+    /// or no end), after `after`.
+    pub async fn range(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        after: Option<&[u8]>,
+        limit: u32,
+        mode: ReadMode,
+    ) -> Result<ScanPage, StoreError> {
+        self.inner.check_running()?;
+        let request = Request::Range {
+            ns: self.record.id,
+            epoch: self.record.epoch,
+            start: Bytes::copy_from_slice(start),
+            end: end.map(Bytes::copy_from_slice),
+            after: after.map(Bytes::copy_from_slice),
+            limit,
+            mode,
+        };
+        match self
+            .inner
+            .route(&self.record, request, mode != ReadMode::Local)
+            .await?
+        {
+            Response::Page {
+                entries,
+                more,
+                revision,
+            } => Ok(ScanPage {
+                entries,
+                more,
+                revision,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The changes to keys under `prefix` after revision `after`, from the closest
+    /// replica, waiting up to `wait` for one. With no `after`, no changes: just the
+    /// replica's revision and epoch, to watch from.
+    pub async fn changes(
+        &self,
+        prefix: &[u8],
+        after: Option<u64>,
+        wait: Duration,
+    ) -> Result<WatchPage, StoreError> {
+        self.inner.check_running()?;
+        let request = Request::Watch {
+            ns: self.record.id,
+            epoch: self.record.epoch,
+            prefix: Bytes::copy_from_slice(prefix),
+            after,
+            wait_ms: wait.as_millis() as u64,
+        };
+        match self.inner.route(&self.record, request, false).await? {
+            Response::Events {
+                epoch,
+                events,
+                through,
+                resync,
+            } => Ok(WatchPage {
+                epoch,
+                events,
+                through,
+                resync,
             }),
             other => Err(unexpected(other)),
         }
@@ -785,8 +879,8 @@ impl<T: Transport> Inner<T> {
                     Ok(self.handle(request.clone()).await)
                 } else {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    self.send(addr, request, self.settings.rpc_timeout.min(left))
-                        .await
+                    let rpc = self.settings.rpc_timeout + request.wait();
+                    self.send(addr, request, rpc.min(left)).await
                 };
                 match response {
                     Ok(Response::NotLeader { leader: Some(hint) }) => {
@@ -883,6 +977,112 @@ impl<T: Transport> Inner<T> {
                 Err(response) => response,
             },
             Request::Survivor { ns, epoch } => self.survivor(ns, epoch),
+            Request::Range {
+                ns,
+                epoch,
+                start,
+                end,
+                after,
+                limit,
+                mode,
+            } => match self.readable(ns, epoch, mode).await {
+                Ok(replica) => replica.group.read(|t| {
+                    let (page, more) =
+                        t.range(&start, end.as_deref(), after.as_deref(), limit as usize);
+                    Response::Page {
+                        entries: page
+                            .into_iter()
+                            .map(|(key, v)| ScanEntry {
+                                key,
+                                value: v.to_bytes(),
+                                version: v.version(),
+                            })
+                            .collect(),
+                        more,
+                        revision: t.revision(),
+                    }
+                }),
+                Err(response) => response,
+            },
+            Request::Watch {
+                ns,
+                epoch,
+                prefix,
+                after,
+                wait_ms,
+            } => {
+                let wait = Duration::from_millis(wait_ms).min(WATCH_WAIT);
+                self.serve_watch(ns, epoch, &prefix, after, wait).await
+            }
+        }
+    }
+
+    /// Answer a watch from this node's replica: the changes after `after`, once there are
+    /// any or `wait` has passed.
+    async fn serve_watch(
+        &self,
+        ns: u64,
+        epoch: u64,
+        prefix: &[u8],
+        after: Option<u64>,
+        wait: Duration,
+    ) -> Response {
+        let Some(replica) = self.replica(ns, Some(epoch)) else {
+            return Response::NotHosted;
+        };
+        let Some(after) = after else {
+            return Response::Events {
+                epoch,
+                events: Vec::new(),
+                through: replica.group.read(|t| t.revision()),
+                resync: false,
+            };
+        };
+        let deadline = Instant::now() + wait;
+        let mut applied = replica.group.read(|t| t.applied());
+        loop {
+            let (revision, replay) = replica.group.read(|t| {
+                let replay =
+                    (t.revision() > after).then(|| t.changes(prefix, after, WATCH_REPLY_BYTES));
+                (t.revision(), replay)
+            });
+            let waited = Instant::now() >= deadline || self.stopped.load(Ordering::Acquire);
+            match replay {
+                Some(Replay::Resync { revision }) => {
+                    return Response::Events {
+                        epoch,
+                        events: Vec::new(),
+                        through: revision,
+                        resync: true,
+                    };
+                }
+                Some(Replay::Events { events, through }) if !events.is_empty() || waited => {
+                    return Response::Events {
+                        epoch,
+                        events,
+                        through,
+                        resync: false,
+                    };
+                }
+                // Behind the caller: it read from a replica further on.
+                None if waited => {
+                    return Response::Events {
+                        epoch,
+                        events: Vec::new(),
+                        through: revision.max(after),
+                        resync: false,
+                    };
+                }
+                _ => {}
+            }
+            // Wait for the next apply, or until the wait is over. A stopped replica ends
+            // the wait too.
+            if !matches!(
+                tokio::time::timeout_at(deadline, applied.changed()).await,
+                Ok(Ok(()))
+            ) {
+                tokio::time::sleep_until(deadline).await;
+            }
         }
     }
 
@@ -947,7 +1147,12 @@ impl<T: Transport> Inner<T> {
                 "this node holds no node lease".into(),
             ));
         }
-        match replica.group.ensure_leader().await {
+        let confirmed = if mode == ReadMode::Lease {
+            replica.group.ensure_leader_lease().await
+        } else {
+            replica.group.ensure_leader().await
+        };
+        match confirmed {
             Ok(()) => Ok(replica),
             Err(GroupError::NotLeader { addr, .. }) => Err(Response::NotLeader { leader: addr }),
             Err(e) => Err(Response::Unavailable(e.to_string())),
@@ -1382,7 +1587,8 @@ impl<T: Transport> Inner<T> {
                 epoch: record.epoch,
             },
             id,
-            NamespaceTree::new(limits),
+            // Watches replay up to half a log's worth of recent changes.
+            NamespaceTree::with_history(limits, record.spec.max_log_bytes / 2),
             self.transport.clone(),
             &self.router,
             self.group_settings(name, &record.spec),

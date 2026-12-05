@@ -72,6 +72,9 @@ jobs:
       # M5 exit: the session-cache example runs with the cache feature.
       - run: cargo run -p quorumfs --example session-cache --features cache --locked
         timeout-minutes: 10
+      # M8 exit: the config-store example runs with the kv feature.
+      - run: cargo run -p quorumfs --example config-store --features kv --locked
+        timeout-minutes: 10
 
   docs:
     name: rustdoc

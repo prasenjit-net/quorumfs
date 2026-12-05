@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{NamespaceKind, NamespaceSpec, ReadMode, Recovery, StoreError, Version};
 use crate::state::{StoreEntryReply, StoreTable};
-use crate::tree::StoreReply;
+use crate::tree::{StoreReply, WatchEvent};
 
 /// The transport service store traffic uses.
 pub const STORE_SERVICE: ServiceId = ServiceId(5);
@@ -43,6 +43,25 @@ pub(crate) enum Request {
     },
     /// How far this node's replica of a namespace got: for picking a survivor.
     Survivor { ns: u64, epoch: u64 },
+    /// Read a page of keys from `start` (inclusive) to `end` (exclusive), after `after`.
+    Range {
+        ns: u64,
+        epoch: u64,
+        start: Bytes,
+        end: Option<Bytes>,
+        after: Option<Bytes>,
+        limit: u32,
+        mode: ReadMode,
+    },
+    /// The changes under `prefix` after revision `after`, waiting up to `wait_ms` for one
+    /// if there are none yet. With no `after`, just the replica's revision.
+    Watch {
+        ns: u64,
+        epoch: u64,
+        prefix: Bytes,
+        after: Option<u64>,
+        wait_ms: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,6 +144,14 @@ pub(crate) enum Response {
         last_log: Option<u64>,
         applied: Option<u64>,
     },
+    /// Changes for a watch, complete through `through`; or, if `resync`, none: the
+    /// replica no longer holds them, and `through` is its revision.
+    Events {
+        epoch: u64,
+        events: Vec<WatchEvent>,
+        through: u64,
+        resync: bool,
+    },
 }
 
 impl Request {
@@ -134,13 +161,23 @@ impl Request {
             Request::Write { epoch, .. }
             | Request::Get { epoch, .. }
             | Request::Scan { epoch, .. }
-            | Request::Survivor { epoch, .. } => *epoch = to,
+            | Request::Survivor { epoch, .. }
+            | Request::Range { epoch, .. }
+            | Request::Watch { epoch, .. } => *epoch = to,
             Request::Table { .. } | Request::Leader(_) => {}
         }
     }
 
     pub(crate) fn encode(&self) -> Bytes {
         Bytes::from(postcard::to_stdvec(self).expect("store requests encode"))
+    }
+
+    /// How long the serving node may hold the request before answering.
+    pub(crate) fn wait(&self) -> std::time::Duration {
+        match self {
+            Request::Watch { wait_ms, .. } => std::time::Duration::from_millis(*wait_ms),
+            _ => std::time::Duration::ZERO,
+        }
     }
 }
 

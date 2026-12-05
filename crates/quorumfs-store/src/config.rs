@@ -43,8 +43,10 @@ pub enum ReadMode {
     /// a completed write.
     #[default]
     Linearizable,
-    /// The leader reads under its leader lease, with no round trip. Until lease reads land
-    /// (milestone M8), these are served as [`ReadMode::Linearizable`].
+    /// The leader reads under its Raft leader lease, with no round trip to a quorum. Safe
+    /// only under the timing assumptions (bounded clock drift and pauses); when the lease
+    /// has lapsed, the leader confirms with a quorum as for
+    /// [`ReadMode::Linearizable`].
     Lease,
     /// This node's replica, or the closest one if it holds none. May be stale.
     Local,
@@ -146,6 +148,13 @@ pub enum StoreError {
     /// The key is empty or longer than 1,024 bytes.
     #[error("invalid key")]
     InvalidKey,
+    /// A conditional write found the key at another version ([`Version::ABSENT`] if
+    /// absent).
+    #[error("version mismatch: the key is at {current:?}")]
+    VersionMismatch {
+        /// The key's version.
+        current: Version,
+    },
     /// The write would take the namespace past `max_bytes`.
     #[error("the namespace's max_bytes would be exceeded")]
     QuotaExceeded,

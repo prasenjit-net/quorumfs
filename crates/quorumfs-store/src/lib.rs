@@ -25,13 +25,14 @@ pub use config::{
     MAX_KEY_BYTES, MAX_WRITE_BYTES, NamespaceKind, NamespaceSpec, ReadMode, Recovery, StoreError,
     Version,
 };
-pub use node::{Namespace, ScanPage, StoreNode, StoreNodeSettings};
+pub use node::{Namespace, ScanPage, StoreNode, StoreNodeSettings, WATCH_WAIT, WatchPage};
 pub use placement::{Candidate, place, replacement};
 pub use state::{
     NamespaceRecord, StoreEntry, StoreEntryReply, StoreRefusal, StoreState, StoreTable, VoterChange,
 };
 pub use tree::{
-    ClientId, Command, MAX_CHUNKS, NamespaceTree, Outcome, Refusal, StoreOp, StoreReply,
-    TreeBuilder, TreeLimits, TreeSnapshot, Value, valid_key,
+    Change, ClientId, Cmp, Command, Compare, MAX_CHUNKS, NamespaceTree, Outcome, Refusal, Replay,
+    StoreOp, StoreReply, TreeBuilder, TreeLimits, TreeSnapshot, TxnOp, TxnResponse, Value,
+    WatchEvent, valid_key,
 };
 pub use wire::{STORE_SERVICE, ScanEntry};
