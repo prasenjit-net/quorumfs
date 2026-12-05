@@ -10,6 +10,12 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+### Added
+
+- Documentation for coding agents: `llms.txt` (an index for LLMs), `llms-full.txt` (the
+  whole public API in one file, with patterns and pitfalls) and `AGENTS.md` (how to work on
+  the repository). CI compiles the code in `llms-full.txt` (`ci/check-llms.sh`).
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

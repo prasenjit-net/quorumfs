@@ -1,0 +1,600 @@
+# quorumfs: complete usage reference for coding agents
+
+> quorumfs 0.2 is a Rust library for embeddable clustering. It is not a server: each app process runs a node.
+>
+> - **Core:** gossip membership, a Raft control group, node leases, and named leases with fencing tokens for leader election.
+> - **`kv` feature:** replicated key-value namespaces.
+> - **`volumes` feature:** replicated volumes with a file API.
+> - **`cache` feature:** a partitioned in-memory cache.
+>
+> This file covers the whole public API of the `quorumfs` crate, with defaults, errors, patterns and pitfalls. It is written for agents that generate code using the crate. To work on the repository itself, read `AGENTS.md`. The authoritative design document is `DESIGN.md` in the repository.
+
+Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quorumfs. Everything below matches version 0.2.0.
+
+---
+
+## 1. Mental model
+
+- **A node is a process.** Your app builds a `Cluster` once at startup. That handle is the node. Clones share it.
+- **Membership.** Nodes find each other through seeds (`Discovery`) and then gossip (SWIM, via Foca, over UDP). Gossip is authenticated with a shared HMAC key and scoped by `cluster_id`. Membership is eventually consistent, so treat it as a hint and never use it to decide who may act.
+- **Control group.** Up to 3 nodes are voters in a Raft group (openraft) that holds the cluster's metadata: Raft ids, node leases, named leases, cache partition tables and namespace placement. Data traffic uses QUIC with mutual TLS.
+- **Node lease.** Every node holds one, renewed against the control group. A node without a valid node lease serves nothing that needs authority. `Health::is_ready()` is exactly "holds a node lease".
+- **Named leases** (`Cluster::lead`) give app-level leadership. Each grant carries a `FencingToken` that is strictly higher than every earlier grant of any lease, including across control-leader changes and forced recovery.
+- **Extensions** sit on top of the core:
+  - **KV namespaces:** one Raft group per namespace, the whole namespace in memory on each replica.
+  - **Volumes:** files, in the same store as KV.
+  - **Cache:** hashed partitions, each a primary plus backups. No consensus per write.
+- **Profile.** The set of extensions a node enables. It is fixed per cluster, and a node with a different profile cannot join.
+- **Memory only.** Nothing is written to local disk. KV namespaces and volumes can survive a restart of the whole cluster only through a `SnapshotSink`. Caches never survive one.
+- **Runtime.** quorumfs runs its own tokio runtime on dedicated threads by default. Every public async method hands work to it, so you can call it from any runtime.
+
+## 2. Cargo setup
+
+```toml
+[dependencies]
+quorumfs = { version = "0.2", features = ["kv", "volumes", "cache"] } # pick what you need
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+bytes = "1" # only if you name Bytes yourself; the API takes `impl Into<Bytes>`
+```
+
+| Feature | Adds |
+| --- | --- |
+| (none) | The core: `Cluster`, leases, events, health. Default features are empty. |
+| `kv` | `Cluster::kv/open_kv`, `Kv`, `KvConfig`, `Txn`, `Compare`, `Op`, watches. |
+| `volumes` | `Cluster::volume/open_volume`, `Volume`, `VolumeConfig`, `FsWatch`. |
+| `cache` | `Cluster::cache/open_cache/delete_cache`, `Cache`, `CacheConfig`, `NearCache`. |
+| `dev-insecure` | `TlsConfig::insecure_self_signed()`, for local development only. |
+| `k8s`, `mdns` | Declared for planned discovery backends. **In 0.2 they add nothing.** For Kubernetes, use `Discovery::Dns` on a headless service. |
+
+`kv` or `volumes` also enables the shared store items: `DirSink`, `SnapshotSink`, `ReadMode`, `Recovery`, `Version`, plus `Cluster::delete_namespace`, `force_recover`, `restore_namespace` and `restore_all`.
+
+Builder methods that exist only with a feature:
+
+- `store_memory`, `snapshot_sink` and `snapshot_every` need `kv` or `volumes`.
+- `cache_memory` and `cache_partitions` need `cache`.
+
+## 3. Starting a node
+
+```rust
+use std::time::Duration;
+use quorumfs::{Cluster, Discovery, Extension, TlsConfig};
+
+async fn start(seed_dns: &str, gossip_key: Vec<u8>) -> Result<Cluster, quorumfs::Error> {
+    let tls = TlsConfig::from_pem(
+        std::fs::read("node.crt")?, // this node's certificate chain (PEM)
+        std::fs::read("node.key")?, // its private key (PEM)
+        std::fs::read("ca.crt")?,   // the cluster CA (PEM)
+    )
+    .map_err(|e| quorumfs::Error::Config(e.to_string()))?;
+
+    Cluster::builder()
+        .cluster_id("myapp")                      // required
+        .gossip_key(gossip_key)                   // required, >= 16 bytes, same on every node
+        .tls(tls)                                 // required
+        .gossip_bind("0.0.0.0:7946")              // required (UDP)
+        .gossip_advertise("10.0.0.5:7946")        // needed when binding 0.0.0.0; it is the node's identity
+        .data_bind("0.0.0.0:7947")                // required (QUIC)
+        .data_advertise("10.0.0.5:7947")
+        .discovery(Discovery::Dns(seed_dns.into()))
+        .tag("zone", "us-west-2a")                // replicas spread across `zone` by default
+        .with(Extension::Kv)                      // profile: the same on every node
+        .store_memory(4 << 30)                    // required with Kv or Volumes
+        .join()                                   // or .bootstrap() on exactly one node
+        .await
+}
+```
+
+### `ClusterBuilder` (from `Cluster::builder()`)
+
+| Method | Default | Notes |
+| --- | --- | --- |
+| `cluster_id(impl Into<String>)` | required | Gossip from other clusters is dropped. |
+| `gossip_key(impl Into<Vec<u8>>)` | required | HMAC key, at least 16 bytes. |
+| `tls(TlsConfig)` | required | Mutual TLS for QUIC. |
+| `gossip_bind(impl ToString)` | required | UDP `IP:port` (no host names), for example `"0.0.0.0:7946"`. Port `0` picks a free port. |
+| `gossip_advertise(impl ToString)` | the bound address | The node's identity (`NodeId.addr`). Required when binding an unspecified IP such as `0.0.0.0`, else `Config`. |
+| `data_bind(impl ToString)` | required | QUIC `IP:port` for Raft and cache traffic. |
+| `data_advertise(impl ToString)` | the bound address | Required when binding an unspecified IP. |
+| `discovery(Discovery)` | `Discovery::None` | Seeds to announce to. |
+| `tag(key, value)` | none | Node metadata. `zone` drives replica spreading. |
+| `with(Extension)` | core only | `Extension::{Kv, Volumes, Cache}`. The cargo feature must also be on. |
+| `runtime(Runtime)` | `Runtime::Dedicated { threads: 2 }` | See §12. |
+| `node_lease_ttl(Duration)` | 10 s | Renewed every third of it. |
+| `lease_margin(Duration)` | 2 s | A holder treats a lease as lost this long before the leader could regrant it. Must cover `2 × ttl × clock drift` plus the longest pause, and be shorter than `node_lease_ttl`. |
+| `leave_timeout(Duration)` | 5 min | How long `leave()` waits for takeover. |
+| `store_memory(u64)` | required with `kv`/`volumes` | Byte budget for every namespace replica on this node (KV and volumes share it). |
+| `snapshot_sink(impl SnapshotSink)` | none | Off-cluster snapshots, so namespaces survive a full restart. |
+| `snapshot_every(Duration)` | 30 s | How often a namespace leader copies a changed snapshot to the sink. |
+| `cache_memory(u64)` | required with `cache` | Byte budget for cache partition copies and near caches on this node. |
+| `cache_partitions(u32)` | 256 | Fixed by the first node of the cluster; ignored on the others. |
+| `join() -> Result<Cluster, Error>` | | Needs a `discovery` other than `None` (else `Config`). Waits until a peer knows this node and the control group gave it a Raft id. **Waits indefinitely while no seed answers**, so wrap it in `tokio::time::timeout` if that matters. Fails with `ProfileMismatch` if the seeds run another profile. |
+| `bootstrap() -> Result<Cluster, Error>` | | Starts a new cluster. Call it on exactly one node. It first listens to gossip for a few seconds and joins an existing cluster with this profile instead, so a restarted bootstrap node rejoins. With discovery set, it also announces itself to the seeds. With a snapshot sink, a new cluster restores every namespace in the sink before returning. |
+
+Pattern for N identical pods: give node 0 `bootstrap()` and every other node `join()`, all with the same `Discovery` (for example `Dns("myapp-headless.ns.svc.cluster.local")`).
+
+### `Discovery`
+
+```rust
+pub enum Discovery {
+    None,                     // only for a node that bootstraps alone
+    Static(Vec<SocketAddr>),  // fixed gossip addresses
+    Dns(String),              // "host" (uses this node's gossip port) or "host:port"; re-resolved before every announce
+}
+```
+
+### `TlsConfig`
+
+- `TlsConfig::from_pem(cert_chain, key, ca) -> Result<TlsConfig, TransportError>`. Each argument is `impl AsRef<[u8]>` of PEM data. Peers are dialled by IP, so **every node certificate must carry the DNS SAN `quorumfs`**, or whatever `.server_name(name)` sets on every node.
+- `TlsConfig::insecure_self_signed() -> Result<TlsConfig, TransportError>`, with feature `dev-insecure` only. It does no peer verification, so anyone who can reach the port joins the data plane. Never use it in production.
+- `quorumfs-testkit::TestCa` (used by the repository's examples and tests) is **not published to crates.io**, so code outside this repository cannot use it.
+
+## 4. `Cluster`
+
+`#[derive(Clone, Debug)]`. Clones share one node. **Dropping the last clone stops the node without leaving, which peers see as a crash.** Call `leave()` to shut down cleanly.
+
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `Cluster::builder()` | `ClusterBuilder` | |
+| `local_node()` | `NodeId` | `{ addr: SocketAddr, incarnation: u64, renewal: u32 }`. `.process()` gives the `ProcessId { addr, incarnation }`. |
+| `data_addr()` | `SocketAddr` | Advertised QUIC address. |
+| `members()` | `Vec<Member>` | Live peers. Each has `Member { id: NodeId, meta: Option<NodeMeta> }`, and `NodeMeta` has `data_addr`, `tags`, `profile`, `raft_id`, …, plus `zone()`. |
+| `events()` | `Events` | Membership events from now on (§10). |
+| `has_node_lease()` | `bool` | |
+| `is_control_leader()` | `bool` | |
+| `async health()` | `Health` | §11. |
+| `async lead(&str)` | `Result<Lease, Error>` | Waits until this process holds the lease, with TTL `DEFAULT_LEASE_TTL` (10 s). |
+| `async lead_with(&str, Duration)` | `Result<Lease, Error>` | Same, with your TTL. |
+| `async cache(&str, CacheConfig)` | `Result<Cache, Error>` | Create or open (`cache`). |
+| `async open_cache(&str)` | `Result<Cache, Error>` | Must exist, else `NotFound`. |
+| `async delete_cache(&str)` | `Result<(), Error>` | Deletes the cache everywhere. Handles then fail with `NotFound`. |
+| `async kv(&str, KvConfig)` | `Result<Kv, Error>` | Create or open (`kv`). |
+| `async open_kv(&str)` | `Result<Kv, Error>` | |
+| `async volume(&str, VolumeConfig)` | `Result<Volume, Error>` | Create or open (`volumes`). |
+| `async open_volume(&str)` | `Result<Volume, Error>` | |
+| `async delete_namespace(&str)` | `Result<(), Error>` | Deletes a KV namespace or a volume and its data. Memory is released at once. |
+| `async force_recover(&str)` | `Result<Recovery, Error>` | Operator call after a namespace lost its majority (§13). |
+| `async restore_namespace(&str)` | `Result<(), Error>` | Recreates a namespace from the snapshot sink. |
+| `async restore_all()` | `Result<Vec<String>, Error>` | Restores every namespace in the sink that the cluster lacks. |
+| `async force_recover_control(&[NodeId])` | `Result<ControlRecovery, Error>` | Operator call after the control group lost its majority for good (§13). |
+| `active_proto()` | `u16` | The wire protocol the cluster currently speaks. |
+| `async leave()` | `Result<(), Error>` | Hands off duties, then stops (§11). |
+| `async leave_with(LeaveOptions)` | `Result<(), Error>` | `LeaveOptions { shrink: bool }`, which derives `Default`. |
+
+`create or open` semantics:
+
+- Every node that calls `kv`, `volume` or `cache` **must pass identical settings**. A store that exists with other settings, or as another kind, fails with `ConfigMismatch`.
+- On nodes that don't own the settings, prefer `open_*`.
+- Names are shared between KV and volumes: one namespace name is either a KV namespace or a volume.
+
+## 5. Leases and fencing (core)
+
+```rust
+use quorumfs::{Cluster, Error};
+
+async fn run_singleton_job(cluster: Cluster) -> Result<(), Error> {
+    loop {
+        let lease = cluster.lead("billing-job").await?;  // waits until we hold it
+        let token = lease.fencing_token();               // FencingToken; .get() -> u64
+        while lease.is_held() {                          // check before every unit of work
+            // Pass token.get() to every external write; the external system must reject
+            // tokens lower than the highest it has seen.
+            do_one_unit(token.get()).await;
+        }
+        // Lost (or released): loop to contend again.
+    }
+}
+# async fn do_one_unit(_: u64) {}
+```
+
+`Lease` (not `Clone`):
+
+- `name() -> &str`
+- `fencing_token() -> FencingToken`. `FencingToken` is `Copy + Ord + Hash + Display`. `.get() -> u64`.
+- `is_held() -> bool`. Once it returns `false`, it stays `false`. A lost lease is never held again: call `lead` again for a new grant with a new token.
+- `async lost()`: resolves when the lease is lost, for any of these reasons:
+  - a renewal failed past the margin;
+  - the node lease was lost;
+  - the lease was released;
+  - the node left.
+
+  Use it with `tokio::select!` to cancel work.
+- `async release(self) -> Result<(), Error>`: frees the lease at once. Dropping a `Lease` only stops renewing it, and it then expires after its TTL.
+
+Rules:
+
+- Lease names are 1–256 bytes (`MAX_LEASE_NAME`). Names starting with `quorumfs/` are reserved, and using one fails with `Error::Config`.
+- The holder renews every `ttl / 3` and gives up `lease_margin` before the leader could regrant the lease.
+- Two holders can overlap only if pauses or clock drift exceed the timing assumptions. Fencing tokens make overlaps harmless when every write is fenced: pass the token to external systems, and use `Kv::put_fenced`, `Txn::fenced` or `Volume::write_fenced` inside quorumfs. The cache has no fenced writes.
+
+## 6. KV namespaces (feature `kv`)
+
+```rust
+use quorumfs::{Cluster, Compare, Error, KvConfig, Op, ReadMode, Version};
+
+async fn kv_demo(cluster: &Cluster) -> Result<(), Error> {
+    let kv = cluster.kv("config", KvConfig::new(64 << 20)).await?; // 64 MiB of keys + values
+
+    let v1: Version = kv.put("app/limit", "100").await?;
+    let entry = kv.get("app/limit").await?.expect("present");      // KvEntry { value: Bytes, version }
+    assert_eq!(entry.version, v1);
+
+    // Compare-and-set: None = only if absent.
+    kv.put_if("app/owner", None, "team-a").await?;
+    match kv.put_if("app/limit", Some(v1), "200").await {
+        Ok(_new_version) => {}
+        Err(Error::NamespaceVersionMismatch { current }) => { /* someone else wrote; current: Option<Version> */ let _ = current; }
+        Err(e) => return Err(e),
+    }
+
+    // Transaction: all or nothing, one revision.
+    let r = kv
+        .txn()
+        .when(Compare::missing("lock/a"))
+        .then(Op::put("lock/a", "me"))
+        .then(Op::delete("pending/a"))
+        .otherwise(Op::get("lock/a"))
+        .commit()
+        .await?;                                    // TxnResult { succeeded, responses: Vec<OpResult>, revision }
+    let _ = r.succeeded;
+
+    // Paging.
+    let mut cursor: Option<bytes::Bytes> = None;
+    loop {
+        let page = kv.scan("app/", cursor.as_deref(), 100).await?; // KvPage { entries, cursor, revision }
+        for (_key, _entry) in &page.entries { /* ... */ }
+        cursor = page.cursor;
+        if cursor.is_none() { break; }
+    }
+
+    let _stale_ok = kv.get_with("app/limit", ReadMode::Local).await?;
+    Ok(())
+}
+```
+
+### `KvConfig::new(max_bytes: u64)`
+
+Settings are fixed at creation. Each replica reserves `max_bytes + max_log_bytes` of its node's `store_memory`.
+
+| Setter | Default | Notes |
+| --- | --- | --- |
+| `replicas(u8)` | 3 | Raft voters on distinct nodes. Use odd numbers. |
+| `max_write_bytes(u64)` | 1 MiB | Key plus value per write, at most 8 MiB. A transaction counts all of its keys and data, plus the values it reads. |
+| `max_log_bytes(u64)` | `max(max_bytes / 4, 16 MiB)` | A snapshot is taken at half of it. Must be at least `2 × max_write_bytes`. |
+| `default_read(ReadMode)` | `Linearizable` | |
+| `spread_by(Option<String>)` | `Some("zone")` | `None` turns spreading off. |
+| `replace_after(Duration)` | 30 s | How long a replica's node may go without a node lease before the replica is replaced. A restarted process is replaced at once. |
+
+### `Kv` (`Clone`, cheap)
+
+All calls work from any node. Writes return once a majority holds them, and retries across leader changes apply once.
+
+| Method | Returns |
+| --- | --- |
+| `name()` | `&str` |
+| `get(key)` / `get_with(key, ReadMode)` | `Result<Option<KvEntry>, Error>` |
+| `put(key, value)` | `Result<Version, Error>` |
+| `append(key, data)` | `Result<Version, Error>` (creates the key if absent) |
+| `delete(key)` | `Result<Version, Error>` (`Version::ABSENT` if it was absent) |
+| `put_if(key, expected: Option<Version>, value)` | `Result<Version, Error>`, or `NamespaceVersionMismatch` |
+| `delete_if(key, expected: Version)` | `Result<Version, Error>`, or `NamespaceVersionMismatch` |
+| `put_fenced(&Lease, key, value)` | `Result<Version, Error>`, or `Fenced` |
+| `scan(prefix, cursor: Option<&[u8]>, limit: u32)` | `Result<KvPage, Error>` |
+| `range(impl RangeBounds<K>, cursor, limit)` | `Result<KvPage, Error>` (bytewise key order) |
+| `txn()` | `Txn` |
+| `async watch(prefix)` | `Result<KvWatch, Error>` (changes after the call) |
+| `watch_from(prefix, revision: u64)` | `KvWatch` (replays changes after `revision` first; not async) |
+
+Keys are `impl AsRef<[u8]>`, 1–1024 bytes, or the call fails with `InvalidKey`. Values are `impl Into<Bytes>` (`&'static str`, `String`, `Vec<u8>`, `Bytes`, …).
+
+Types:
+
+- `Version(pub u64)`: the revision of the write that last changed the key. `Version::ABSENT == Version(0)`. `Ord`.
+- `KvEntry { value: Bytes, version: Version }`.
+- `KvPage { entries: Vec<(Bytes, KvEntry)>, cursor: Option<Bytes>, revision: u64 }`. Each page is consistent at its own revision, but different pages may be read at different revisions.
+- `ReadMode`:
+  - `Linearizable` (default): the leader confirms with a quorum.
+  - `Lease`: the leader reads under its Raft leader lease, with no quorum round trip. It relies on the timing assumptions.
+  - `Local`: the closest replica. May be stale.
+- `Txn`:
+  - `.when(Compare)`, `.then(Op)`, `.otherwise(Op)`: builders.
+  - `.fenced(&Lease)`: refuses with `Fenced` if a newer holder wrote.
+  - `.commit().await -> Result<TxnResult, Error>`.
+- `Compare` constructors:
+  - `Compare::version(key, Version)`, `Compare::version_cmp(key, Cmp, Version)`;
+  - `Compare::missing(key)`, `Compare::exists(key)`;
+  - `Compare::value(key, value)`, `Compare::value_cmp(key, Cmp, value)`.
+
+  `Cmp` is one of `Equal`, `NotEqual`, `Less` or `Greater`. A value comparison fails if the key is absent.
+- `Op` constructors: `Op::get(key)`, `Op::put(key, value)`, `Op::delete(key)`, `Op::append(key, data)`, `Op::version(key)`. A `get` sees the transaction's earlier ops.
+- `TxnResult { succeeded: bool, responses: Vec<OpResult>, revision: u64 }`. `OpResult` is one of `Get(Option<KvEntry>)`, `Written(Version)`, `Deleted(Version)` or `Version(Version)`, one per op that ran, in order.
+- `KvWatch`: `async next(&mut self) -> Option<Result<KvEvent, Error>>`. It returns `None` after the namespace is deleted (`Err(NotFound)` comes first) or the cluster shuts down. Dropping it stops the watch.
+- `KvEvent` (`#[non_exhaustive]`):
+  - `Put { revision, key, value }`
+  - `Append { revision, key, data }`
+  - `Delete { revision, key }`
+  - `Resync { revision }`: changes were lost. Re-read the prefix; later changes follow.
+
+Watch pattern that never misses a change:
+
+1. Read the prefix with `scan` and note `page.revision`.
+2. Call `watch_from(prefix, revision)`.
+3. On `Resync`, re-read and carry on.
+
+## 7. Volumes (feature `volumes`)
+
+```rust
+use quorumfs::{Cluster, Error, FsEvent, VolumeConfig};
+
+async fn volume_demo(cluster: &Cluster) -> Result<(), Error> {
+    let vol = cluster.volume("uploads", VolumeConfig::new(256 << 20)).await?;
+    vol.write("photos/1.jpg", vec![0u8; 2048]).await?;
+    vol.append("logs/today.txt", "line\n").await?;
+    vol.rename("photos/1.jpg", "archive/1.jpg").await?;
+    if let Some(file) = vol.read("archive/1.jpg").await? {          // FileContent
+        let _bytes = file.to_bytes();                                 // also: len(), version(), impl bytes::Buf
+    }
+    let _paths: Vec<String> = vol.list("archive/").await?;
+    let mut watch = vol.watch("photos/").await?;
+    tokio::spawn(async move {
+        while let Some(Ok(event)) = watch.next().await {
+            match event {
+                FsEvent::Written { path, .. } => println!("written {path}"),
+                FsEvent::Deleted { path, .. } => println!("deleted {path}"),
+                _ => println!("resync: re-list photos/"),            // FsEvent::Resync and future variants
+            }
+        }
+    });
+    Ok(())
+}
+```
+
+- `VolumeConfig::new(max_bytes)` has the same setters as `KvConfig`, except `max_write_bytes` defaults to 8 MiB (also the maximum). Volumes share `store_memory` with KV.
+- Path rules:
+  - UTF-8, `/`-separated;
+  - no leading `/`, no empty, `.` or `..` segments;
+  - 1–1024 bytes.
+
+  Anything else fails with `InvalidPath`. Directories are implicit.
+- `Volume` methods:
+
+  | Method | Returns |
+  | --- | --- |
+  | `write(path, data)` | `Result<Version, Error>` |
+  | `write_if(path, Option<Version>, data)` | `Result<Version, Error>`, or `NamespaceVersionMismatch` |
+  | `write_fenced(&Lease, path, data)` | `Result<Version, Error>` |
+  | `append(path, data)` | `Result<Version, Error>` |
+  | `rename(from, to)` | `Result<Version, Error>`. Atomic, replaces `to`. `NotFound` if `from` is missing. |
+  | `delete(path)` | `Result<Version, Error>` (`ABSENT` if missing) |
+  | `read(path)` / `read_with(path, ReadMode)` | `Result<Option<FileContent>, Error>` |
+  | `list(prefix)` | `Result<Vec<String>, Error>`. The prefix is empty, a path, or a path followed by `/`. |
+  | `async watch(prefix)` | `Result<FsWatch, Error>` |
+  | `watch_from(prefix, revision)` | `Result<FsWatch, Error>`. Not async; the `Result` is for the path check. |
+
+- `FsEvent` (`#[non_exhaustive]`):
+  - `Written { revision, path }`: covers write, append and rename-onto.
+  - `Deleted { revision, path }`: covers delete and rename-away.
+  - `Resync { revision }`.
+
+  `event.revision()` returns the revision.
+- `FileContent`: `version()`, `len() -> u64`, `is_empty()`, `to_bytes() -> Bytes`, and it implements `bytes::Buf`.
+
+## 8. Cache (feature `cache`)
+
+```rust
+use std::time::Duration;
+use quorumfs::{CacheConfig, CacheRead, Cluster, Error, NearCache};
+
+async fn cache_demo(cluster: &Cluster) -> Result<(), Error> {
+    let sessions = cluster
+        .cache(
+            "sessions",
+            CacheConfig::new(512 << 20)                       // 512 MiB in one copy, across the cluster
+                .replicas(2)                                  // primary + 1 backup per partition
+                .default_ttl(Duration::from_secs(1800))
+                .near_cache(NearCache::new(16 << 20).max_staleness(Duration::from_millis(500))),
+        )
+        .await?;
+    let v = sessions.put("s/abc", "user=7").await?;           // CacheVersion { epoch, seq }
+    sessions.put_with_ttl("s/tmp", "x", Duration::from_secs(5)).await?;
+    match sessions.put_if("s/abc", Some(v), "user=7;cart=1").await {
+        Ok(_) | Err(Error::VersionMismatch { .. }) => {}      // current: Option<CacheVersion>
+        Err(e) => return Err(e),
+    }
+    let _near = sessions.get("s/abc").await?;                 // near cache if configured
+    let _fresh = sessions.get_with("s/abc", CacheRead::Primary).await?;
+    let _was_there: bool = sessions.delete("s/abc").await?;
+    Ok(())
+}
+```
+
+- `CacheConfig::new(max_bytes)`: `max_bytes` covers one copy, across the whole cluster. Each partition copy holds at most `max_bytes / cache_partitions` and evicts least-recently-used entries. It never refuses for lack of space.
+
+  | Setter | Default |
+  | --- | --- |
+  | `replicas(u8)` | 2 |
+  | `default_ttl(Duration)` | none |
+  | `max_entry_bytes(u64)` | 1 MiB (key plus value) |
+  | `default_read(CacheRead)` | `Primary` |
+  | `spread_by(Option<String>)` | `Some("zone")` |
+  | `near_cache(NearCache)` | none |
+  | `backup_timeout(Duration)` | 1 s: how long a primary waits for a backup before dropping it from the in-sync set |
+
+- `NearCache::new(max_bytes_per_node)` with `.max_staleness(Duration)` (default 1 s). It reserves `max_bytes` of every node's `cache_memory`. A near read is never older than `max_staleness`, and a node's own writes update its near cache before they return.
+- `CacheRead` (`#[non_exhaustive]`):
+  - `Primary`: linearizable per key. Waits for failover if the primary is down.
+  - `Nearest`: the closest copy. May be stale.
+- `Cache` methods:
+  - `get(key)` uses the near cache if there is one, else the default read.
+  - `get_with(key, CacheRead)` bypasses the near cache.
+  - `put`, `put_with_ttl` and `put_if(key, Option<CacheVersion>, value)` return `Result<CacheVersion, Error>`.
+  - `delete(key)` returns `Result<bool, Error>`.
+- `CacheEntry { value: Bytes, version: CacheVersion }`. `CacheVersion { epoch: u64, seq: u64 }` is `Ord`, and a key's versions only grow.
+- Durability: a write survives while one in-sync copy of its partition lives. Everything is lost on a full cluster restart. There are no watches and no fenced writes.
+- Creating a cache fails with:
+  - `NotEnoughReplicas` if fewer nodes run the cache than `replicas`;
+  - `NotEnoughCapacity` if the nodes' `cache_memory` can't hold `max_bytes × replicas` on top of the existing caches.
+
+## 9. Snapshots and full-cluster restarts (`kv`/`volumes`)
+
+```rust
+use quorumfs::{Cluster, DirSink, Extension};
+# async fn f(b: quorumfs::ClusterBuilder) -> Result<(), Box<dyn std::error::Error>> {
+let cluster = b
+    .with(Extension::Kv)
+    .store_memory(1 << 30)
+    .snapshot_sink(DirSink::new("/mnt/shared/quorumfs-snapshots")?) // same sink on every node
+    .snapshot_every(std::time::Duration::from_secs(30))
+    .bootstrap()                                                     // a new cluster restores all
+    .await?;
+# Ok(()) }
+```
+
+- `DirSink::new(dir) -> io::Result<DirSink>` writes one file per namespace, atomically, via rename.
+- To implement your own sink (for example an object store), implement `SnapshotSink: Send + Sync + Debug + 'static` with `put(&self, name, blob) -> io::Result<()>`, `get(&self, name) -> io::Result<Option<Vec<u8>>>`, `remove(&self, name) -> io::Result<()>` and `list(&self) -> io::Result<Vec<String>>`. The calls are blocking; quorumfs makes them off the async runtime. `put` must replace the blob atomically.
+- After a full restart, writes made after the last copy are lost. Versions continue from the snapshot.
+
+## 10. Membership events
+
+```rust
+use quorumfs::{Cluster, ClusterEvent};
+async fn watch_members(cluster: Cluster) {
+    let mut events = cluster.events();
+    while let Some(event) = events.next().await {
+        match event {
+            ClusterEvent::NodeUp(id) => println!("up {id}"),
+            ClusterEvent::NodeDown(id) => println!("down {id}"),
+            ClusterEvent::Missed(_) => { let _ = cluster.members(); } // fell behind: resync
+            _ => {}                                                    // non_exhaustive
+        }
+    }
+}
+```
+
+`ClusterEvent` (`#[non_exhaustive]`):
+
+| Variant | Meaning |
+| --- | --- |
+| `Joined(NodeId)` | This node joined. |
+| `Rejoined { old, new }` | This node was declared down and came back. |
+| `Isolated` | No live peers are visible. |
+| `NodeUp(NodeId)` | A peer is up. |
+| `NodeDown(NodeId)` | A peer is down. |
+| `NodeRenewed { old, new }` | Same process: a false suspicion, so its memory is kept. |
+| `NodeRestarted { old, new }` | A new process with empty memory. |
+| `NodeMeta(NodeId, NodeMeta)` | A peer's metadata changed. |
+| `Missed(u64)` | This subscriber lagged. Re-read `members()`. |
+
+`Events::next()` returns `None` after shutdown.
+
+## 11. Health, readiness, leaving
+
+- `health().await -> Health` (`#[non_exhaustive]`, so read its fields and never construct it). Fields:
+  - `joined`, `node_lease`, `control_leader`, `control_voter`;
+  - `under_replicated_namespaces: Vec<String>`;
+  - `under_replicated_partitions: Vec<u32>`.
+
+  `Health::is_ready()` is `node_lease`. Use it as the readiness probe.
+- `leave().await` takes these steps in order:
+  1. Moves this node's cache partition copies and namespace replicas to other nodes.
+  2. Hands over a control voter seat (and leadership).
+  3. Ends the node lease and stops gossiping.
+
+  It fails with `NoReplacementTarget` if nobody takes over within `leave_timeout`, and the node keeps running. **With exactly `replicas` nodes there is nowhere to move a replica to**, so call `leave_with(LeaveOptions { shrink: true })` to go anyway. The stores then run one copy short until a node returns.
+- For a rolling restart: run `leave()`, start the new process, wait for `is_ready()`, then move to the next node. Upgrades are rolling. The cluster speaks the newest protocol version every node supports (`active_proto()`).
+
+## 12. Runtime
+
+- `Runtime::Dedicated { threads }` (default 2) is quorumfs's own multi-thread tokio runtime. It keeps heartbeats alive when the app's runtime is saturated.
+- `Runtime::Shared(tokio::runtime::Handle)` runs on the app's runtime. Use it only if that runtime is never blocked, because a stalled executor causes elections and lost leases.
+- Public futures can be awaited from any runtime. Dropping one cancels the call. A write cancelled or timed out may or may not have happened.
+
+## 13. Failure handling and operator calls
+
+- **Ambiguous writes.** `Error::Timeout` on a write means it may or may not have applied. Make retries safe: use `put_if`, `write_if` or `delete_if` with the version you read, or transactions with `Compare`.
+- **Namespace majority lost at once** (writes stall): `force_recover(name)` restarts the namespace from its most up-to-date survivor under a new epoch.
+  - It returns `Recovery { epoch, revision, committed }`. Writes acknowledged after `committed` may be lost.
+  - It is refused with `RecoveryRefused` while a majority of replicas holds node leases, or while none does.
+- **Control group majority lost for good**: call `force_recover_control(&[dead NodeIds])` on a surviving voter.
+  - It returns `ControlRecovery { cluster_epoch, index }`.
+  - It is refused with `ControlRecoveryRefused` in any of these cases:
+    - gossip shows a named process alive;
+    - the voters not named could still form a majority;
+    - this node isn't a voter;
+    - not every node speaks protocol 2.
+  - Ids and tokens are never reused afterwards. Cache partitions start empty.
+- **Repair is automatic.** A replica whose node has had no node lease for `replace_after` is replaced. A restarted process's replicas are replaced at once. `Health` and the `quorumfs_under_replicated*` metrics show progress.
+
+## 14. `Error` (`#[non_exhaustive]`, implements `std::error::Error`)
+
+| Variant | When |
+| --- | --- |
+| `Config(String)` | Invalid builder settings, bad lease name, a missing sink for restore. |
+| `Shutdown` | The node has left or shut down. |
+| `ProfileMismatch { ours: Profile, theirs: Option<Profile> }` | The cluster runs other extensions. |
+| `NoReplacementTarget` | `leave()` found no taker within `leave_timeout`. |
+| `Control(String)` | The control group refused, or no leader is reachable. |
+| `Transport(TransportError)` / `Membership(MembershipError)` / `Io(std::io::Error)` | Startup, socket and runtime errors. |
+| `NotEnabled` | The extension isn't in the cluster's profile. |
+| `Timeout` | The call didn't finish. A write may or may not have happened. |
+| `NotEnoughReplicas` | Too few nodes with room for `replicas` copies. |
+| `NotEnoughCapacity` | Cache memory can't hold `max_bytes × replicas`. |
+| `TooLarge` | Over `max_entry_bytes` (cache) or `max_write_bytes` (namespace). |
+| `NotFound` | No such cache or namespace (or no file at `rename`'s `from`). |
+| `ConfigMismatch` | It exists with other settings, or as another kind. |
+| `VersionMismatch { current: Option<CacheVersion> }` | Cache `put_if` failed. |
+| `NamespaceVersionMismatch { current: Option<Version> }` | KV `put_if`/`delete_if` or volume `write_if` failed. |
+| `InvalidPath` | Volume path rules broken. |
+| `InvalidKey` | Key empty or over 1024 bytes. |
+| `QuotaExceeded` | The write would exceed the namespace's `max_bytes`. Namespaces refuse; caches evict instead. |
+| `Fenced` | A holder with a higher fencing token already wrote. |
+| `RecoveryRefused(String)` / `ControlRecoveryRefused(String)` | Forced recovery refused. |
+| `NamespaceExists` | `restore_namespace` found the namespace exists. |
+
+## 15. Metrics
+
+- quorumfs records through the `metrics` crate. Install a recorder (for example `metrics-exporter-prometheus`) **before** starting the cluster.
+- Counters:
+  - `quorumfs_raft_elections_total{group}`
+  - `quorumfs_lease_renewals_total{lease,result}`
+  - `quorumfs_leases_lost_total`
+  - `quorumfs_fenced_writes_rejected_total{kind}`
+  - `quorumfs_cache_reads_total{cache,result}`
+  - `quorumfs_near_cache_reads_total{cache,result}`
+  - `quorumfs_cache_evictions_total{cache}`
+  - `quorumfs_cache_failovers_total`
+  - `quorumfs_cache_in_sync_shrinks_total`
+- Sampled every second:
+  - gauges `quorumfs_memory_bytes{pool,kind}`, `quorumfs_under_replicated{kind}` and `quorumfs_under_replicated_seconds{kind}`;
+  - histogram `quorumfs_repair_duration_seconds{kind}`.
+- Only the control leader reports the under-replication metrics. Aggregate with sum or max over nodes.
+- Full table: https://docs.rs/quorumfs/latest/quorumfs/guide/metrics/index.html
+
+## 16. Choosing a store
+
+- **If losing the data would be an incident**, use a KV namespace or a volume (Raft, a majority keeps it, automatic repair). Add a `SnapshotSink` for full-restart survival.
+- **If it can be rebuilt**, use the cache: cheaper writes, eviction instead of refusal, an optional near cache.
+- **KV vs volumes:**
+  - KV suits structured values with versions, transactions, ranges and watches.
+  - Volumes suit byte content written whole or appended, up to 8 MiB per write.
+- **Size.** A whole namespace lives in memory on each of its replicas. A three-replica 64 MiB namespace reserves `64 + 16` MiB on each of 3 nodes, plus snapshot headroom.
+
+## 17. Pitfalls checklist
+
+1. Feature on, but no `.with(Extension::X)`: calls fail with `NotEnabled`. With `.with` but the feature off, or no `store_memory`/`cache_memory`: `bootstrap()`/`join()` fail with `Config`.
+2. Different extension sets on different nodes: `ProfileMismatch`. There is one profile per cluster, and it can't change in place.
+3. More than one node calls `bootstrap()` at once with no discovery between them: you get separate clusters. Bootstrap exactly one node.
+4. Binding `0.0.0.0` without `gossip_advertise`/`data_advertise` fails with `Config`. Addresses are `IP:port`; resolve host names yourself.
+5. Dropping the `Cluster` instead of calling `leave()`: peers see a crash, and repair waits for `replace_after`.
+6. Acting on membership events as if they were authority: use leases and fencing tokens.
+7. Doing work after a lease is lost: check `is_held()` before each unit of work, or `select!` on `lost()`, and fence every write.
+8. Treating `Error::Timeout` on a write as "not written": use conditional writes for idempotence.
+9. Matching `Error`, `ClusterEvent`, `KvEvent`, `FsEvent`, `CacheRead` or `Extension` exhaustively: this won't compile. Add `_ =>`.
+10. Confusing the cache's `VersionMismatch` (`CacheVersion`) with the namespaces' `NamespaceVersionMismatch` (`Version`).
+11. Ignoring `KvEvent::Resync`/`FsEvent::Resync`: you silently miss changes. Re-read the prefix.
+12. Expecting the cache or the store to survive a full restart without a sink: the store survives only with a sink, and the cache never does.
+13. Using the `k8s`/`mdns` features for discovery: they are placeholders in 0.2. Use `Discovery::Dns`.
+14. Using `quorumfs_testkit::TestCa` outside the repository: it isn't published. Use `TlsConfig::from_pem`, or `insecure_self_signed` with `dev-insecure`.
+15. Certificates without the `quorumfs` DNS SAN (or a matching `.server_name`): TLS handshakes fail.
+16. Blocking the app's runtime with `Runtime::Shared`: elections and lost leases. Keep the default dedicated runtime.
+17. `join()` with `Discovery::None`: `Config`. Only `bootstrap()` works without seeds.
+18. `leave()` on a cluster with exactly `replicas` nodes: `NoReplacementTarget`. Use `leave_with(LeaveOptions { shrink: true })`.

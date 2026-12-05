@@ -144,6 +144,15 @@ Correctness is tested in a deterministic simulation (`quorumfs-testkit`): whole 
 run on a simulated network under paused time, with crashes, pauses and partitions. The
 tests check linearizability, model-based properties, and never reusing an id or token.
 
+## For coding agents
+
+[`llms.txt`](https://github.com/prasenjit-net/quorumfs/blob/main/llms.txt) indexes the docs
+for LLMs and coding agents.
+[`llms-full.txt`](https://github.com/prasenjit-net/quorumfs/blob/main/llms-full.txt) is the
+whole public API in one file, with defaults, errors, patterns and pitfalls, for agents
+writing code that uses quorumfs. [`AGENTS.md`](https://github.com/prasenjit-net/quorumfs/blob/main/AGENTS.md)
+is for agents working on this repository.
+
 ## Contributing
 
 See [CONTRIBUTING.md](https://github.com/prasenjit-net/quorumfs/blob/main/CONTRIBUTING.md). Security issues: see [SECURITY.md](https://github.com/prasenjit-net/quorumfs/blob/main/SECURITY.md).
