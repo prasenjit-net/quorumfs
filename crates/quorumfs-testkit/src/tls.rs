@@ -1,7 +1,4 @@
-use quorumfs_transport::{DEFAULT_SERVER_NAME, TlsConfig};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-};
+use quorumfs_transport::{ClusterCa, TlsConfig};
 
 /// A node's certificate, key and cluster CA, as PEM.
 #[derive(Clone, Debug)]
@@ -14,42 +11,32 @@ pub struct NodePem {
     pub ca: String,
 }
 
-/// A throwaway cluster CA for tests.
+/// A throwaway cluster CA for tests: a [`ClusterCa`] that panics instead of failing.
 pub struct TestCa {
-    ca: CertifiedIssuer<'static, KeyPair>,
+    ca: ClusterCa,
 }
 
 impl TestCa {
     /// A new CA with a fresh key.
     pub fn new() -> Self {
-        let key = KeyPair::generate().expect("key generation");
-        let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = CertifiedIssuer::self_signed(params, key).expect("CA certificate");
-        Self { ca }
+        Self {
+            ca: ClusterCa::new().expect("CA certificate"),
+        }
     }
 
     /// A node certificate carrying the default server name.
     pub fn node_pem(&self) -> NodePem {
-        let key = KeyPair::generate().expect("key generation");
-        let mut params =
-            CertificateParams::new(vec![DEFAULT_SERVER_NAME.to_owned()]).expect("node params");
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
-        let cert = params.signed_by(&key, &self.ca).expect("node certificate");
+        let node = self.ca.issue().expect("node certificate");
         NodePem {
-            cert: cert.pem(),
-            key: key.serialize_pem(),
-            ca: self.ca.pem(),
+            cert: node.cert_pem,
+            key: node.key_pem,
+            ca: node.ca_pem,
         }
     }
 
     /// TLS settings for a node of this CA.
     pub fn node_tls(&self) -> TlsConfig {
-        let pem = self.node_pem();
-        TlsConfig::from_pem(pem.cert, pem.key, pem.ca).expect("valid test certificates")
+        self.ca.node_tls().expect("valid test certificates")
     }
 }
 

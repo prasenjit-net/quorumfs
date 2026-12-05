@@ -34,13 +34,16 @@ Cargo features add **extensions**, chosen per cluster at bootstrap:
 | `kv` | Replicated key-value namespaces: versions, compare-and-set, transactions, ranges, watches, lease-fenced writes, three read modes. |
 | `volumes` | Replicated volumes with a small file API: write, read, append, rename, delete, list, watch, conditional and fenced writes. |
 | `cache` | A partitioned in-memory cache: per-cache replicas, TTLs, eviction, compare-and-set, and an optional near cache on every node. |
+| `certs` | `ClusterCa`: a cluster CA that issues node certificates, for clusters without a PKI of their own. |
 | `dev-insecure` | Self-signed TLS, for local development only. |
 
 KV namespaces and volumes share one engine: each namespace is its own Raft group, held
 whole in memory on each replica and placed across zones. The cache doesn't use
 consensus per write: each partition's primary copies writes to its backups.
 
-Default features are empty, so a plain dependency builds the core only.
+Default features are empty, so a plain dependency builds the core only. The `k8s` and
+`mdns` features are reserved for Kubernetes API and LAN discovery and add nothing yet:
+on Kubernetes, use `Discovery::Dns` with a headless service.
 
 ## Durability in one paragraph
 
@@ -107,10 +110,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Each example runs a small cluster on localhost:
 
 ```sh
-cargo run -p quorumfs --example leader-job                     # leases and fencing tokens
-cargo run -p quorumfs --example config-store --features kv     # KV with watches, CAS, transactions
-cargo run -p quorumfs --example session-cache --features cache # cache with near cache and TTLs
-cargo run -p quorumfs --example three-nodes --all-features     # KV, volumes and a cache together
+cargo run -p quorumfs --example leader-job --features certs          # leases and fencing tokens
+cargo run -p quorumfs --example config-store --features kv,certs     # KV with watches, CAS, transactions
+cargo run -p quorumfs --example session-cache --features cache,certs # cache with near cache and TTLs
+cargo run -p quorumfs --example three-nodes --all-features           # KV, volumes and a cache together
+```
+
+Every node needs a certificate from the cluster's CA. Without a PKI of your own, the
+`gen-certs` example makes a CA and node certificates for `TlsConfig::from_pem`:
+
+```sh
+cargo run -p quorumfs --example gen-certs --features certs -- ./certs 3
 ```
 
 [`quorumfs::guide`](https://docs.rs/quorumfs/latest/quorumfs/guide/) helps choose

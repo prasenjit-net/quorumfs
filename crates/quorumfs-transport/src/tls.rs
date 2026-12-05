@@ -37,11 +37,11 @@ impl fmt::Debug for TlsConfig {
     }
 }
 
-fn tls_err(e: impl fmt::Display) -> TransportError {
+pub(crate) fn tls_err(e: impl fmt::Display) -> TransportError {
     TransportError::Tls(e.to_string())
 }
 
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 

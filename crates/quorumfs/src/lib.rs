@@ -8,9 +8,9 @@
 //! | `kv` | Replicated key-value namespaces. |
 //! | `volumes` | Replicated volumes with a file API. |
 //! | `cache` | A partitioned in-memory cache with an optional near cache. |
-//! | `k8s` | Kubernetes API discovery. |
-//! | `mdns` | LAN discovery. |
+//! | `certs` | `ClusterCa`: a cluster CA that issues node certificates, for deployments without a PKI of their own. |
 //! | `dev-insecure` | Self-signed TLS for local development. |
+//! | `k8s`, `mdns` | Reserved for Kubernetes API and LAN discovery; they add nothing yet. Use [`Discovery::Dns`] with a headless service on Kubernetes. |
 //!
 //! Default features are empty, so a plain dependency builds the core only. A feature
 //! only makes an extension available: each node adds it to its profile with
@@ -97,6 +97,8 @@ pub use kv::{
 pub use lease::{FencingToken, Lease};
 pub use quorumfs_membership::{Discovery, Extension, Member, NodeId, NodeMeta, ProcessId, Profile};
 pub use quorumfs_transport::TlsConfig;
+#[cfg(feature = "certs")]
+pub use quorumfs_transport::{ClusterCa, NodeCert};
 pub use runtime::Runtime;
 #[cfg(any(feature = "kv", feature = "volumes"))]
 pub use store::{DirSink, ReadMode, Recovery, SnapshotSink, Version};

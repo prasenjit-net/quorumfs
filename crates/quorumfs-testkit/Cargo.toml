@@ -17,8 +17,7 @@ quorumfs-control.workspace = true
 quorumfs-membership.workspace = true
 quorumfs-raft.workspace = true
 quorumfs-store.workspace = true
-quorumfs-transport.workspace = true
-rcgen.workspace = true
+quorumfs-transport = { workspace = true, features = ["certs"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "test-util"] }
 tracing.workspace = true
 

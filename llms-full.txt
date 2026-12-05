@@ -9,7 +9,7 @@
 >
 > This file covers the whole public API of the `quorumfs` crate, with defaults, errors, patterns and pitfalls. It is written for agents that generate code using the crate. To work on the repository itself, read `AGENTS.md`. The authoritative design document is `DESIGN.md` in the repository.
 
-Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quorumfs. Everything below matches version 0.2.0.
+Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quorumfs. Everything below matches version 0.2.0, except items marked *after 0.2.0*, which are on `main` and ship in the next release.
 
 ---
 
@@ -43,8 +43,9 @@ bytes = "1" # only if you name Bytes yourself; the API takes `impl Into<Bytes>`
 | `kv` | `Cluster::kv/open_kv`, `Kv`, `KvConfig`, `Txn`, `Compare`, `Op`, watches. |
 | `volumes` | `Cluster::volume/open_volume`, `Volume`, `VolumeConfig`, `FsWatch`. |
 | `cache` | `Cluster::cache/open_cache/delete_cache`, `Cache`, `CacheConfig`, `NearCache`. |
+| `certs` | `ClusterCa` and `NodeCert`: a cluster CA that issues node certificates (*after 0.2.0*). |
 | `dev-insecure` | `TlsConfig::insecure_self_signed()`, for local development only. |
-| `k8s`, `mdns` | Declared for planned discovery backends. **In 0.2 they add nothing.** For Kubernetes, use `Discovery::Dns` on a headless service. |
+| `k8s`, `mdns` | Reserved for Kubernetes API and LAN discovery. **They add nothing yet.** For Kubernetes, use `Discovery::Dns` on a headless service. |
 
 `kv` or `volumes` also enables the shared store items: `DirSink`, `SnapshotSink`, `ReadMode`, `Recovery`, `Version`, plus `Cluster::delete_namespace`, `force_recover`, `restore_namespace` and `restore_all`.
 
@@ -126,7 +127,29 @@ pub enum Discovery {
 
 - `TlsConfig::from_pem(cert_chain, key, ca) -> Result<TlsConfig, TransportError>`. Each argument is `impl AsRef<[u8]>` of PEM data. Peers are dialled by IP, so **every node certificate must carry the DNS SAN `quorumfs`**, or whatever `.server_name(name)` sets on every node.
 - `TlsConfig::insecure_self_signed() -> Result<TlsConfig, TransportError>`, with feature `dev-insecure` only. It does no peer verification, so anyone who can reach the port joins the data plane. Never use it in production.
-- `quorumfs-testkit::TestCa` (used by the repository's examples and tests) is **not published to crates.io**, so code outside this repository cannot use it.
+- `quorumfs-testkit::TestCa` (used by the repository's tests) is **not published to crates.io**, so code outside this repository cannot use it.
+
+### `ClusterCa` (feature `certs`, *after 0.2.0*)
+
+For clusters without a PKI of their own. Make the CA once, keep its certificate and key in a secret store, and issue each node a certificate.
+
+- `ClusterCa::new() -> Result<ClusterCa, TransportError>`: a CA with a fresh key.
+- `ClusterCa::from_pem(cert_pem, key_pem) -> Result<ClusterCa, TransportError>`: load a CA that `new` made. It fails if the key doesn't match the certificate, or if the CA came from other tools.
+- `cert_pem() -> &str` and `key_pem() -> &str`. The key is secret: anyone holding it can join the data plane.
+- `issue() -> Result<NodeCert, TransportError>` gives a certificate with the SAN `quorumfs`. `issue_for(server_name)` uses another name, for clusters that set `TlsConfig::server_name`.
+- `node_tls() -> Result<TlsConfig, TransportError>`: issue a certificate and build the TLS settings in one step.
+- `NodeCert { cert_pem, key_pem, ca_pem }` (public `String` fields). Its `tls()` gives `TlsConfig::from_pem(cert_pem, key_pem, ca_pem)`.
+- Certificates don't expire. To rotate, make a new CA, give nodes both CA certificates in `from_pem`'s `ca` argument, restart them one at a time with new certificates, then drop the old CA.
+- The `gen-certs` example writes `ca.crt`, `ca.key` and `node-N.crt`/`node-N.key` files: `cargo run -p quorumfs --example gen-certs --features certs -- ./certs 3`.
+
+```rust
+use quorumfs::{ClusterCa, TlsConfig};
+
+fn node_tls(ca_cert: &str, ca_key: &str) -> Result<TlsConfig, quorumfs::Error> {
+    let ca = ClusterCa::from_pem(ca_cert, ca_key)?; // TransportError converts into Error
+    Ok(ca.node_tls()?)
+}
+```
 
 ## 4. `Cluster`
 
@@ -592,8 +615,8 @@ async fn watch_members(cluster: Cluster) {
 10. Confusing the cache's `VersionMismatch` (`CacheVersion`) with the namespaces' `NamespaceVersionMismatch` (`Version`).
 11. Ignoring `KvEvent::Resync`/`FsEvent::Resync`: you silently miss changes. Re-read the prefix.
 12. Expecting the cache or the store to survive a full restart without a sink: the store survives only with a sink, and the cache never does.
-13. Using the `k8s`/`mdns` features for discovery: they are placeholders in 0.2. Use `Discovery::Dns`.
-14. Using `quorumfs_testkit::TestCa` outside the repository: it isn't published. Use `TlsConfig::from_pem`, or `insecure_self_signed` with `dev-insecure`.
+13. Using the `k8s`/`mdns` features for discovery: they are reserved and add nothing yet. Use `Discovery::Dns`.
+14. Using `quorumfs_testkit::TestCa` outside the repository: it isn't published. Use `TlsConfig::from_pem` with your own certificates, `ClusterCa` with the `certs` feature, or `insecure_self_signed` with `dev-insecure` for local development.
 15. Certificates without the `quorumfs` DNS SAN (or a matching `.server_name`): TLS handshakes fail.
 16. Blocking the app's runtime with `Runtime::Shared`: elections and lost leases. Keep the default dedicated runtime.
 17. `join()` with `Discovery::None`: `Config`. Only `bootstrap()` works without seeds.
