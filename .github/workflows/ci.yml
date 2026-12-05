@@ -78,6 +78,8 @@ jobs:
       # M11 exit: the three-nodes example runs every extension together.
       - run: cargo run -p quorumfs --example three-nodes --all-features --locked
         timeout-minutes: 10
+      # The code in llms-full.txt compiles against the public API.
+      - run: ci/check-llms.sh
 
   docs:
     name: rustdoc

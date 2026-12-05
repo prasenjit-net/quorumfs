@@ -1,0 +1,38 @@
+# quorumfs
+
+> Embeddable clustering for Rust apps. A library, not a server: each app process runs a quorumfs node. The core adds SWIM membership (Foca), a Raft control group (openraft), node leases, and named leases with fencing tokens for leader election. Optional cargo features add replicated KV namespaces (`kv`), replicated volumes with a file API (`volumes`) and a partitioned in-memory cache with a near cache (`cache`). Everything is in memory, nodes talk over QUIC with mutual TLS, and the async API runs on tokio. Rust 2024, MSRV 1.88, dual MIT/Apache-2.0.
+
+Facts an agent needs first:
+
+- Add the crate with `quorumfs = { version = "0.2", features = [...] }`. Default features are empty, so a plain dependency gives the core only.
+- An extension needs both its cargo feature and `ClusterBuilder::with(Extension::...)` on every node. All nodes of a cluster must run the same set of extensions (the profile).
+- Exactly one node calls `bootstrap()`; every other node calls `join()`.
+- `quorumfs-testkit` (the `TestCa` used in the examples) is not published. Outside this repository, use `TlsConfig::from_pem`, or `TlsConfig::insecure_self_signed()` with the `dev-insecure` feature for local development.
+- `Error` and the event enums are `#[non_exhaustive]`, so every `match` on them needs a wildcard arm.
+
+## Docs
+
+- [Complete usage reference for agents](https://raw.githubusercontent.com/prasenjit-net/quorumfs/main/llms-full.txt): every public type and method with signatures, defaults, errors, patterns and pitfalls, in one file.
+- [API reference (docs.rs)](https://docs.rs/quorumfs/latest/quorumfs/): the rustdoc of the facade crate, with every feature enabled.
+- [Guide: choosing extensions](https://docs.rs/quorumfs/latest/quorumfs/guide/choosing_extensions/index.html): KV vs volumes vs cache, how to turn them on, how to size memory.
+- [Guide: metrics](https://docs.rs/quorumfs/latest/quorumfs/guide/metrics/index.html): every metric, its labels, and how to export them.
+- [README](https://github.com/prasenjit-net/quorumfs/blob/main/README.md): overview, durability summary, quick start, operations.
+
+## Examples
+
+- [three-nodes](https://github.com/prasenjit-net/quorumfs/blob/main/crates/quorumfs/examples/three-nodes.rs): every extension at once, covering KV compare-and-set and transactions, volume writes and watches, a cache with a near cache, fenced writes under a lease, health, and leave.
+- [leader-job](https://github.com/prasenjit-net/quorumfs/blob/main/crates/quorumfs/examples/leader-job.rs): leader election with fencing tokens checked by an external store.
+- [config-store](https://github.com/prasenjit-net/quorumfs/blob/main/crates/quorumfs/examples/config-store.rs): a replicated config store on a KV namespace, with watches, a fenced publisher, compare-and-set, transactions, and a node leaving without data loss.
+- [session-cache](https://github.com/prasenjit-net/quorumfs/blob/main/crates/quorumfs/examples/session-cache.rs): a session cache with two copies per partition, a near cache, TTLs and `put_if` updates, surviving a node leaving.
+
+## Design and contributing
+
+- [DESIGN.md](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md): the source of truth for every guarantee, timing assumption, wire encoding and milestone.
+- [AGENTS.md](https://github.com/prasenjit-net/quorumfs/blob/main/AGENTS.md): instructions for coding agents working on this repository, covering layout, commands, rules, testing and the PR flow.
+- [CONTRIBUTING.md](https://github.com/prasenjit-net/quorumfs/blob/main/CONTRIBUTING.md): ground rules and the checks to run before a pull request.
+
+## Optional
+
+- [CHANGELOG.md](https://github.com/prasenjit-net/quorumfs/blob/main/CHANGELOG.md): changes by release.
+- [RELEASING.md](https://github.com/prasenjit-net/quorumfs/blob/main/RELEASING.md): how a release is cut and published.
+- [SECURITY.md](https://github.com/prasenjit-net/quorumfs/blob/main/SECURITY.md): how to report a vulnerability.
