@@ -52,6 +52,7 @@ Other places:
 5. **Pinned dependencies:** `foca =2.0.0` and `openraft =0.10.2` are pinned exactly, because the design names their traits and methods. Don't bump them casually.
 6. **No `unsafe`** (`unsafe_code = "forbid"`). Public items need docs (`missing_docs` is `warn`, and CI uses `-D warnings`). Use `pub(crate)` for internals (`unreachable_pub`).
 7. **Public enums and structs that may grow are `#[non_exhaustive]`.** Keep it that way.
+   Only the facade's API is a semver promise: the facade pins the internal crates exactly (`=`), so they may change in any release. `semver-checks` compares the facade's API, re-exports included, with its last release. A breaking change needs the next minor version before 1.0.
 8. Default features stay empty.
 
 ## Commands
@@ -70,6 +71,8 @@ cargo test --workspace --locked --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 ci/check-deps.sh                                   # crate layering per feature set
 ci/check-llms.sh                                   # llms-full.txt code compiles
+cargo deny check                                   # licenses, bans, sources, advisories (deny.toml)
+cargo semver-checks -p quorumfs --all-features     # facade API vs the last release on crates.io
 cargo publish --workspace --dry-run --locked       # packaging, as crates.io sees it
 cargo +1.88 check --workspace --all-features --all-targets --locked   # MSRV
 ```
@@ -144,7 +147,7 @@ When you change the public API, update in the same PR:
   - package;
   - MSRV (1.88).
 
-  SonarCloud also reports on PRs.
+  CI also runs `cargo-deny` and `semver-checks`, and SonarCloud reports on PRs. The daily Audit workflow checks RustSec advisories.
 - Keep a PR to one logical change. The description says what changed, why, and how it was tested.
 - The maintainer merges PRs.
 

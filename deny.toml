@@ -1,0 +1,43 @@
+# cargo-deny: licenses, security advisories, banned or duplicate crates, and sources.
+# CI runs `cargo deny check` (.github/workflows/ci.yml). Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories: vulnerabilities fail the check; so do unmaintained crates we depend on
+# directly. To accept one, add its id below with the reason.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licenses compatible with shipping quorumfs as MIT OR Apache-2.0.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",     # imbl: file-level copyleft, fine to link unmodified
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# quorumfs-testkit is never published.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The facade's dev-dependency on the unpublished testkit is a path without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -102,6 +102,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo publish --workspace --dry-run --locked
 
+  deny:
+    # Licenses, banned and duplicate crates, and crate sources (deny.toml). Security
+    # advisories run in audit.yml, so a new advisory doesn't fail unrelated pull requests.
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+
+  semver:
+    # The facade's public API against its latest release on crates.io: a breaking change
+    # needs a version bump that allows it. Internal crates are pinned exactly by the facade
+    # (Cargo.toml), so only the facade's API is a promise.
+    name: semver-checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: quorumfs
+          feature-group: all-features
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
