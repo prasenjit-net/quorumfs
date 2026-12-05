@@ -1,5 +1,7 @@
 # quorumfs
 
+[![crates.io](https://img.shields.io/crates/v/quorumfs.svg)](https://crates.io/crates/quorumfs)
+[![docs.rs](https://img.shields.io/docsrs/quorumfs)](https://docs.rs/quorumfs)
 [![CI](https://github.com/prasenjit-net/quorumfs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/prasenjit-net/quorumfs/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![MSRV 1.88](https://img.shields.io/badge/rustc-1.88+-orange.svg)](https://github.com/prasenjit-net/quorumfs/blob/main/Cargo.toml)
@@ -8,9 +10,9 @@ Embeddable clustering for Rust apps. Link one crate, and your app's instances fi
 other, elect leaders with fencing tokens, and, if you want, share replicated key-value
 data, files and a distributed cache. No external servers to run.
 
-> **Status: pre-release.** Milestones M0–M10 of [`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) are done.
-> M11 (metrics, hardening, docs) comes before 0.1.0 on crates.io. Expect the API to
-> change until then.
+> **Status: early release.** Milestones M0–M10 of [`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) are done;
+> M11 (metrics, hardening, docs) is next. Until 1.0, expect the API to change between
+> minor versions.
 
 ![The clustering core with three optional extensions](https://raw.githubusercontent.com/prasenjit-net/quorumfs/main/docs/diagrams/01-core-and-extensions.svg)
 
@@ -52,11 +54,9 @@ failure semantics in full.
 
 ## Quick start
 
-quorumfs isn't on crates.io yet. Depend on the repository:
-
 ```toml
 [dependencies]
-quorumfs = { git = "https://github.com/prasenjit-net/quorumfs", features = ["kv"] }
+quorumfs = { version = "0.1", features = ["kv"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -129,8 +129,9 @@ impl TlsConfig {
         let generated = rcgen::generate_simple_self_signed(vec![DEFAULT_SERVER_NAME.to_owned()])
             .map_err(tls_err)?;
         let cert = generated.cert.der().clone();
-        let key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            generated.signing_key.serialize_der(),
+        ));
         let provider = provider();
         let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
