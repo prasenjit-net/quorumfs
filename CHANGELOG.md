@@ -10,6 +10,8 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
 ### Added
 
 - Metrics through the `metrics` crate: elections, lease renewals and losses, memory
@@ -44,4 +46,5 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
   node speaks it.
 
 <!-- next-url -->
+[0.2.0]: https://github.com/prasenjit-net/quorumfs/releases/tag/v0.2.0
 [0.1.1]: https://github.com/prasenjit-net/quorumfs/releases/tag/v0.1.1

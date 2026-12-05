@@ -55,7 +55,7 @@ failure semantics in full.
 
 ```toml
 [dependencies]
-quorumfs = { version = "0.1", features = ["kv"] }
+quorumfs = { version = "0.2", features = ["kv"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -48,7 +48,7 @@ Two things are needed: the Cargo feature, which compiles the extension, and a
 
 ```toml
 [dependencies]
-quorumfs = { version = "0.1", features = ["kv", "cache"] }
+quorumfs = { version = "0.2", features = ["kv", "cache"] }
 ```
 
 ```rust,ignore
