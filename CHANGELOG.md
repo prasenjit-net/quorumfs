@@ -10,6 +10,8 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-05
+
 ### Added
 
 - Membership and discovery: SWIM gossip with Foca, seeds from a static list or DNS, node
@@ -28,3 +30,4 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
   node speaks it.
 
 <!-- next-url -->
+[0.1.1]: https://github.com/prasenjit-net/quorumfs/releases/tag/v0.1.1

@@ -39,13 +39,16 @@ Each command without `--execute` is a dry run: it prints what it would change.
    ```sh
    git switch main && git pull
    git switch -c release/0.2.0
-   cargo release 0.2.0             # dry run: review the version bumps and changelog
-   cargo release 0.2.0 --execute   # bumps, dates the changelog, commits "Release 0.2.0"
+   cargo release 0.2.0 --no-tag             # dry run: review the version bumps and changelog
+   cargo release 0.2.0 --no-tag --execute   # bumps, dates the changelog, commits "Release 0.2.0"
    ```
 
    The version can also be a level: `patch`, `minor` or `major`. For the very first
-   release, the workspace is already at `0.1.0`; `cargo release 0.1.0 --execute` only
-   dates the changelog and commits.
+   release, the workspace is already at `0.1.0`; `cargo release 0.1.0 --no-tag --execute`
+   only dates the changelog and commits.
+
+   `--no-tag` matters: the tag belongs on the merged commit on `main` (step 4), not on
+   this branch.
 
    Also update anything else that names the version, such as the README's status note and
    quick-start dependency, in the same branch.
