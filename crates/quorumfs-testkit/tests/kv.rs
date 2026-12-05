@@ -11,7 +11,7 @@ use quorumfs_control::ControlSettings;
 use quorumfs_kv::{Compare, Kv, KvError, KvEvent, Op, OpResult, ReadMode, Version};
 use quorumfs_membership::{Extension, ProcessId, Profile};
 use quorumfs_store::{Namespace, NamespaceKind, NamespaceSpec, StoreNodeSettings};
-use quorumfs_testkit::{ClusterOptions, SimCluster, SimTransport};
+use quorumfs_testkit::{ClusterOptions, Metrics, SimCluster, SimTransport};
 
 const BUDGET: u64 = 256 << 20;
 
@@ -101,6 +101,7 @@ async fn kv_histories_are_linearizable_under_faults() {
 #[tokio::test(start_paused = true)]
 async fn a_paused_former_lease_holder_is_fenced_after_a_new_holder_writes() {
     const TTL: Duration = Duration::from_secs(4);
+    let metrics = Metrics::capture();
     let c = cluster(5, 82).await;
     let ns = c
         .store(0)
@@ -158,6 +159,12 @@ async fn a_paused_former_lease_holder_is_fenced_after_a_new_holder_writes() {
         .commit()
         .await;
     assert_eq!(refused, Err(KvError::Fenced));
+    // Counted once each, by the node that wrote.
+    let rejected = &[("kind", "kv")];
+    assert_eq!(
+        metrics.counter("quorumfs_fenced_writes_rejected_total", rejected),
+        2
+    );
     let current = new_kv.get(b"jobs/current").await.unwrap().unwrap();
     assert_eq!(current.value, Bytes::from("new-1"));
     assert_eq!(new_kv.get(b"jobs/other").await.unwrap(), None);

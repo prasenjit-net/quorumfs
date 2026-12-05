@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 4, 2026 · @PP · Revision 16 (see [Revision history](#revision-history))
+Dec 5, 2026 · @PP · Revision 17 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -477,7 +477,7 @@ App-level leaders are leases in the control group, and each grant carries a fenc
 - **New control leader:** waits a full TTL from its election before granting any lease that wasn't released.
 - **`lease.lost()`** resolves on a failed renewal past the margin, loss of the node lease, `leave()`, or removal of this node.
 - **`lease.release()`** frees it immediately with a `ReleaseLease { name, token }` write. `leave()` releases the node's leases the same way.
-- **Health:** `cluster.health()` reports whether the node has joined, holds its node lease, and leads or votes in the control group. `Health::is_ready()` is the node lease alone, so a lone bootstrap node is ready too.
+- **Health:** `cluster.health()` reports whether the node has joined, holds its node lease, and leads or votes in the control group, and lists the under-replicated namespaces and cache partitions (see [Metrics](#metrics)). `Health::is_ready()` is the node lease alone, so a lone bootstrap node is ready too.
 
 **Using the token.**
 
@@ -908,6 +908,21 @@ Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoRep
 | A lease holder dies or pauses | The lease is granted elsewhere after its TTL, with a higher token. |
 | Full cluster restart | The control group is rebuilt by bootstrap; leases start over under a new cluster. |
 
+### Metrics
+
+quorumfs records through the `metrics` facade and exports nothing itself: the app installs a recorder, such as the Prometheus exporter. The facade's `guide::metrics` page is the reference for names, types and labels.
+
+- **Events** are counted where they happen, once per event across the cluster, so sums over nodes are exact:
+  - Raft elections per group kind (`control`, `namespace`), by the node that stood: its term rose in a vote for itself.
+  - Node-lease and lease renewals (succeeded or failed), and leases lost.
+  - Fenced writes refused, by the node that wrote.
+  - Cache reads and near-cache reads (hit or miss), evictions on the primary, failovers by the control leader (applied table changes that replace a dead primary), and in-sync shrinks by the primary.
+- **Samples** are taken every second on each node's runtime:
+  - Memory per pool (`store`, `cache`): budget, reserved and used.
+  - Under-replication: the number of namespaces and partitions short of copies, how long the oldest has been short, and a histogram of repair durations. Only the control leader reports these, so a repair isn't counted once per node; a new leader times from its first sample.
+- **Under-replicated** means, from the tables every node holds and the processes gossip sees: a namespace with fewer voters on live processes than `replicas`; a partition with fewer in-sync copies on live processes than its caches' largest `replicas`. `health()` uses the same test, on every node.
+- Labels are bounded: group kinds, pools, results and cache names. Namespace names aren't labels.
+
 ## Compatibility and upgrades
 
 Wire and log encodings use postcard, which is not self-describing, so compatibility is explicit:
@@ -1140,9 +1155,9 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M11 — Hardening and 0.1.0**
 
-- [ ] `metrics`: under-replicated seconds, repair duration, elections, lease renewals, memory reserved vs used, rejected fenced writes, cache hit ratio, near-cache hit ratio, evictions, failovers, in-sync shrinks.
-- [ ] Election stability with the dedicated runtime while the app's runtime is saturated.
-- [ ] Rustdoc for the public API, with a "choosing extensions" page; four examples; README.
+- [x] `metrics`: under-replicated seconds, repair duration, elections, lease renewals, memory reserved vs used, rejected fenced writes, cache hit ratio, near-cache hit ratio, evictions, failovers, in-sync shrinks.
+- [x] Election stability with the dedicated runtime while the app's runtime is saturated.
+- [x] Rustdoc for the public API, with a "choosing extensions" page; four examples; README.
 
 * Exit: chaos suite green in every tested profile; publish 0.1.0.
 
@@ -1248,6 +1263,14 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 17: M11 hardening**
+
+- **Metrics:** as described under [Metrics](#metrics). Besides the listed ones: `quorumfs_leases_lost_total`, failed renewals, and a gauge of how many namespaces and partitions are under-replicated. Repair duration is measured from the first sample that finds a namespace or partition short to the first that finds it whole, on the control leader.
+- **Health:** lists under-replicated namespaces and partitions, as `health()` was meant to (see [Cluster config and operations](#cluster-config-and-operations)). Liveness comes from gossip, which every node has; node leases are known only to the control leader.
+- **Runtime isolation:** a facade test blocks every app worker thread for 12 s, longer than the node lease TTL. With the dedicated runtime there is no election, no leadership change and no lost lease; with `Runtime::Shared` the lease is lost, so the test tells the two apart.
+- **Docs:** the facade gains `guide::choosing_extensions` and `guide::metrics`; the fourth example is `three-nodes` (every extension, `--all-features`).
+- **Release:** 0.1.1 was published to crates.io before M11, from M10; the M11 work goes out in the next release.
 
 **Revision 16: M10 durability, upgrades and recovery**
 

@@ -20,12 +20,14 @@ quorumfs-kv = { workspace = true, optional = true }
 quorumfs-volume = { workspace = true, optional = true }
 quorumfs-cache = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+metrics.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 # Unpublished; cargo strips version-less dev-dependencies when publishing.
 quorumfs-testkit = { path = "../quorumfs-testkit" }
+metrics-util.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }
 
 [features]
@@ -59,3 +61,7 @@ required-features = ["cache"]
 [[example]]
 name = "config-store"
 required-features = ["kv"]
+
+[[example]]
+name = "three-nodes"
+required-features = ["kv", "volumes", "cache"]

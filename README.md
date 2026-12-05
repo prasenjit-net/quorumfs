@@ -10,9 +10,8 @@ Embeddable clustering for Rust apps. Link one crate, and your app's instances fi
 other, elect leaders with fencing tokens, and, if you want, share replicated key-value
 data, files and a distributed cache. No external servers to run.
 
-> **Status: early release.** Milestones M0–M10 of [`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) are done;
-> M11 (metrics, hardening, docs) is next. Until 1.0, expect the API to change between
-> minor versions.
+> **Status: early release.** Every milestone of [`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) (M0–M11) is done.
+> Until 1.0, expect the API to change between minor versions.
 
 ![The clustering core with three optional extensions](https://raw.githubusercontent.com/prasenjit-net/quorumfs/main/docs/diagrams/01-core-and-extensions.svg)
 
@@ -111,10 +110,19 @@ Each example runs a small cluster on localhost:
 cargo run -p quorumfs --example leader-job                     # leases and fencing tokens
 cargo run -p quorumfs --example config-store --features kv     # KV with watches, CAS, transactions
 cargo run -p quorumfs --example session-cache --features cache # cache with near cache and TTLs
+cargo run -p quorumfs --example three-nodes --all-features     # KV, volumes and a cache together
 ```
+
+[`quorumfs::guide`](https://docs.rs/quorumfs/latest/quorumfs/guide/) helps choose
+extensions and size their memory, and lists the metrics.
 
 ## Operations
 
+- **Readiness and alerts:** `cluster.health()` is ready once the node holds a node lease,
+  and lists under-replicated namespaces and cache partitions on every node.
+- **Metrics:** quorumfs records elections, lease renewals, memory, repairs, rejected
+  fenced writes and cache hit ratios through the [`metrics`](https://docs.rs/metrics)
+  crate. Install any recorder, such as the Prometheus exporter, to export them.
 - **Leaving:** `cluster.leave()` hands this node's control seat, namespace replicas and
   cache partitions to other nodes before it stops.
 - **A namespace lost its majority:** `cluster.force_recover(name)` starts it again from the

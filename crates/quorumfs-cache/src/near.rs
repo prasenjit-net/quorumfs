@@ -218,8 +218,8 @@ impl NearStore {
         true
     }
 
-    #[cfg(test)]
-    fn bytes(&self) -> u64 {
+    /// Bytes held: keys plus values.
+    pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
 }

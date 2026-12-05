@@ -14,7 +14,7 @@ mod state;
 mod wire;
 
 pub use client::{CacheEntry, CacheHandle};
-pub use node::{CacheNode, CacheNodeSettings, DRAIN_STALL};
+pub use node::{CacheNode, CacheNodeSettings, DRAIN_STALL, MemoryUse};
 pub use wire::{CACHE_SERVICE, NEAR_SERVICE};
 
 pub use config::{CacheError, CacheRead, CacheSpec, CacheVersion, MAX_KEY, NearSpec};

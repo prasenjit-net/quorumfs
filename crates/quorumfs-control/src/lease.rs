@@ -166,6 +166,13 @@ pub(crate) async fn renew<T: Transport>(
         name: shared.name.clone(),
         token: shared.token,
     };
+    let renewed = metrics::counter!(
+        "quorumfs_lease_renewals_total", "lease" => "named", "result" => "ok"
+    );
+    let failed = metrics::counter!(
+        "quorumfs_lease_renewals_total", "lease" => "named", "result" => "failed"
+    );
+    let lost = metrics::counter!("quorumfs_leases_lost_total");
     loop {
         let wait = (last_sent + shared.ttl / 3).saturating_sub(clock.now());
         tokio::time::sleep(clock.to_runtime(wait)).await;
@@ -178,22 +185,26 @@ pub(crate) async fn renew<T: Transport>(
                 Some(until) if sent < until => {}
                 // Lapsed: a later renewal must not revive it.
                 _ => {
+                    lost.increment(1);
                     shared.lose();
                     return;
                 }
             }
             match inner.request(&request).await {
                 Ok(Response::Renewed) => {
+                    renewed.increment(1);
                     shared.extend(sent + held_for);
                     last_sent = sent;
                     break;
                 }
                 Ok(Response::Rejected(reason)) => {
                     tracing::info!(lease = %shared.name, %reason, "lease lost");
+                    lost.increment(1);
                     shared.lose();
                     return;
                 }
                 other => {
+                    failed.increment(1);
                     tracing::debug!(lease = %shared.name, ?other, "lease renewal failed");
                     tokio::time::sleep(RETRY).await;
                 }

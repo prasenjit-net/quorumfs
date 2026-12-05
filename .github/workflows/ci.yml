@@ -75,6 +75,9 @@ jobs:
       # M8 exit: the config-store example runs with the kv feature.
       - run: cargo run -p quorumfs --example config-store --features kv --locked
         timeout-minutes: 10
+      # M11 exit: the three-nodes example runs every extension together.
+      - run: cargo run -p quorumfs --example three-nodes --all-features --locked
+        timeout-minutes: 10
 
   docs:
     name: rustdoc

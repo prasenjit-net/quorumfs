@@ -32,6 +32,36 @@ pub struct CacheHandle<T: Transport> {
     name: Arc<str>,
     id: u64,
     spec: Arc<CacheSpec>,
+    metrics: Arc<ReadMetrics>,
+}
+
+/// A cache's read counters, made once per handle.
+#[derive(Debug)]
+struct ReadMetrics {
+    hits: metrics::Counter,
+    misses: metrics::Counter,
+    near_hits: metrics::Counter,
+    near_misses: metrics::Counter,
+}
+
+impl ReadMetrics {
+    fn new(cache: &str) -> Self {
+        let counter = |name: &'static str, result: &'static str| metrics::counter!(name, "cache" => cache.to_owned(), "result" => result);
+        Self {
+            hits: counter("quorumfs_cache_reads_total", "hit"),
+            misses: counter("quorumfs_cache_reads_total", "miss"),
+            near_hits: counter("quorumfs_near_cache_reads_total", "hit"),
+            near_misses: counter("quorumfs_near_cache_reads_total", "miss"),
+        }
+    }
+
+    /// Count a read of the cache itself: whether the key was there.
+    fn read<V>(&self, found: &Option<V>) {
+        match found {
+            Some(_) => self.hits.increment(1),
+            None => self.misses.increment(1),
+        }
+    }
 }
 
 impl<T: Transport> Clone for CacheHandle<T> {
@@ -41,6 +71,7 @@ impl<T: Transport> Clone for CacheHandle<T> {
             name: self.name.clone(),
             id: self.id,
             spec: self.spec.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -128,6 +159,7 @@ impl<T: Transport> CacheNode<T> {
             name: name.into(),
             id,
             spec: Arc::new(spec),
+            metrics: Arc::new(ReadMetrics::new(name)),
         }
     }
 
@@ -188,8 +220,10 @@ impl<T: Transport> CacheHandle<T> {
         let inner = &self.inner;
         let now = inner.clock.now();
         if let Some((value, version)) = inner.with_near(self.id, near, |s| s.get(key, now)) {
+            self.metrics.near_hits.increment(1);
             return Ok(Some(CacheEntry { value, version }));
         }
+        self.metrics.near_misses.increment(1);
         let deadline = Instant::now() + inner.settings.request_timeout;
         loop {
             inner.check_running()?;
@@ -212,6 +246,7 @@ impl<T: Transport> CacheHandle<T> {
                 match self.ask(&primary, &request).await {
                     Some(Response::NearValue { found, epoch }) => {
                         let found = found.map(|(value, version)| (Bytes::from(value), version));
+                        self.metrics.read(&found);
                         inner.with_near(self.id, near, |s| {
                             s.fill(partition, key, found.clone(), epoch, mark, sent);
                         });
@@ -294,6 +329,7 @@ impl<T: Transport> CacheHandle<T> {
                 let response = self.ask(&process, &request(as_primary)).await;
                 match response {
                     Some(Response::Value(found)) => {
+                        self.metrics.read(&found);
                         return Ok(found.map(|(value, version)| CacheEntry {
                             value: Bytes::from(value),
                             version,

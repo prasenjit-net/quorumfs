@@ -134,6 +134,18 @@ pub struct StoreTable {
 }
 
 impl StoreTable {
+    /// The namespaces with fewer than `replicas` voters whose processes are `alive`: short
+    /// of voters, or holding one on a process that is gone.
+    pub fn under_replicated(&self, alive: impl Fn(&ProcessId) -> bool) -> Vec<String> {
+        self.namespaces
+            .iter()
+            .filter(|(_, r)| {
+                r.voters.values().filter(|p| alive(p)).count() < usize::from(r.spec.replicas)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// The namespace with id `id`.
     pub fn namespace_by_id(&self, id: u64) -> Option<(&str, &NamespaceRecord)> {
         self.namespaces
@@ -1019,5 +1031,34 @@ mod tests {
             assert_eq!(copy.was_deleted(r.id), proto == 2);
         }
         assert!(StoreState::new([]).restore(3, &[]).is_err());
+    }
+
+    #[test]
+    fn under_replicated_counts_voters_on_live_processes() {
+        let mut s = StoreState::new([NamespaceKind::Kv]);
+        for n in 1..=3 {
+            apply(
+                &mut s,
+                u64::from(n),
+                StoreEntry::Budget {
+                    process: process(n),
+                    bytes: 100 << 20,
+                },
+            );
+        }
+        for (index, (name, placement)) in [(10, ("full", [1, 2])), (11, ("other", [2, 3]))] {
+            let created = apply(&mut s, index, create(name, spec(8 << 20), &placement));
+            assert!(matches!(created, StoreEntryReply::Created(_)));
+        }
+        let table = s.table();
+        assert!(table.under_replicated(|_| true).is_empty());
+        // Process 3 is gone: only the namespace with a voter there is short.
+        assert_eq!(table.under_replicated(|p| *p != process(3)), ["other"]);
+        // Fewer voters than `replicas`, even with every process alive.
+        let mut short = table.clone();
+        let record = short.namespaces.get_mut("full").unwrap();
+        let first = *record.voters.keys().next().unwrap();
+        record.voters.remove(&first);
+        assert_eq!(short.under_replicated(|_| true), ["full"]);
     }
 }

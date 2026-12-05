@@ -29,6 +29,7 @@ impl fmt::Display for FencingToken {
 }
 
 /// A spawned task that is aborted when its awaiting future is dropped.
+#[derive(Debug)]
 pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {

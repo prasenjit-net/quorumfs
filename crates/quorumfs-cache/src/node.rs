@@ -33,6 +33,17 @@ pub const DRAIN_STALL: Duration = Duration::from_secs(10);
 /// How often primaries remove expired entries.
 const EXPIRE_EVERY: Duration = Duration::from_secs(1);
 
+/// A node's cache memory, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// What the node may reserve.
+    pub budget: u64,
+    /// What its partition copies and near caches reserve.
+    pub reserved: u64,
+    /// What their entries use: keys plus values.
+    pub used: u64,
+}
+
 /// A node's cache service settings.
 #[derive(Clone, Debug)]
 pub struct CacheNodeSettings {
@@ -230,6 +241,35 @@ impl<T: Transport> CacheNode<T> {
     /// The table as this node last saw it.
     pub fn table(&self) -> Arc<CacheTable> {
         self.inner.view.borrow().clone()
+    }
+
+    /// This node's cache memory: its budget, what its partition copies and near caches
+    /// reserve, and what their entries use.
+    pub fn memory(&self) -> MemoryUse {
+        let inner = &self.inner;
+        let copies: Vec<Arc<Copy>> = inner
+            .copies
+            .lock()
+            .expect("copies lock")
+            .values()
+            .cloned()
+            .collect();
+        let data: u64 = copies
+            .iter()
+            .map(|c| c.data.lock().expect("data lock").total_bytes())
+            .sum();
+        let near: u64 = inner
+            .near
+            .lock()
+            .expect("near lock")
+            .values()
+            .map(NearStore::bytes)
+            .sum();
+        MemoryUse {
+            budget: inner.settings.budget,
+            reserved: inner.view().reserved(&inner.process),
+            used: data + near,
+        }
     }
 
     /// Wait until this node's table satisfies `ready`, up to `timeout`.
@@ -766,7 +806,7 @@ impl<T: Transport> Inner<T> {
             Ok(ready) => ready,
             Err(response) => return response,
         };
-        let Some((_, record)) = view.cache_by_id(cache) else {
+        let Some((cache_name, record)) = view.cache_by_id(cache) else {
             return Response::Failed(CacheError::NotFound);
         };
         if let Some(result) = copy.data.lock().expect("data lock").session(client, seq) {
@@ -796,6 +836,14 @@ impl<T: Transport> Inner<T> {
             .lock()
             .expect("data lock")
             .plan(limits, &op, version, now);
+        // A put's deletes are evictions, to make room for it.
+        let evicted = match op {
+            WriteOp::Delete { .. } => 0,
+            _ => changes
+                .iter()
+                .filter(|c| matches!(c, Change::Delete { .. }))
+                .count(),
+        };
         changes.push(Change::Session {
             client,
             seq,
@@ -806,6 +854,10 @@ impl<T: Transport> Inner<T> {
             .await
         {
             return response;
+        }
+        if evicted > 0 {
+            metrics::counter!("quorumfs_cache_evictions_total", "cache" => cache_name.to_owned())
+                .increment(evicted as u64);
         }
         self.send_invalidations(partition, &view, info.epoch, &copy, &changes);
         Response::Written(result)
@@ -1065,6 +1117,8 @@ impl<T: Transport> Inner<T> {
                 return Err(Response::NotOwner { epoch: now.epoch });
             }
             if backups.iter().all(|b| !now.is_in_sync(b)) {
+                metrics::counter!("quorumfs_cache_in_sync_shrinks_total")
+                    .increment(backups.len() as u64);
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1516,7 +1570,29 @@ impl<T: Transport> Inner<T> {
         let ops = placement::plan(&table, &candidates, &dead);
         if !ops.is_empty() {
             tracing::info!(changes = ops.len(), ?dead, "cache placement changes");
-            self.control_write(&CacheOp::Table(ops)).await;
+            // Failovers: changes that replace a partition's dead primary.
+            let failover: Vec<bool> = ops
+                .iter()
+                .map(|op| match op {
+                    TableOp::Assign {
+                        partition, copies, ..
+                    } => table
+                        .table
+                        .get(*partition as usize)
+                        .and_then(PartitionInfo::primary)
+                        .is_some_and(|old| dead.contains(&old) && copies.first() != Some(&old)),
+                    _ => false,
+                })
+                .collect();
+            if let Some(CacheReply::Table(applied)) = self.control_write(&CacheOp::Table(ops)).await
+            {
+                let done = failover
+                    .iter()
+                    .zip(&applied)
+                    .filter(|(failover, epoch)| **failover && epoch.is_some())
+                    .count();
+                metrics::counter!("quorumfs_cache_failovers_total").increment(done as u64);
+            }
             return;
         }
         // Moves only while every node holding a copy is well.

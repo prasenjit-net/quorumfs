@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use quorumfs_control::{Control, ControlError, ControlSettings, Lease};
 use quorumfs_membership::ProcessId;
-use quorumfs_testkit::{ClusterOptions, SimCluster, SimTransport};
+use quorumfs_testkit::{ClusterOptions, Metrics, SimCluster, SimTransport};
 use tokio::task::AbortHandle;
 
 const NAME: &str = "job";
@@ -312,6 +312,7 @@ impl Run {
 
 #[tokio::test(start_paused = true)]
 async fn fencing_tokens_strictly_increase_under_partitions_and_leader_changes() {
+    let metrics = Metrics::capture();
     let mut c = cluster(5, 31).await;
     let mut run = Run::start(&c, 31);
     let mut rng = Rng(31);
@@ -365,6 +366,16 @@ async fn fencing_tokens_strictly_increase_under_partitions_and_leader_changes() 
         "held for only {} ticks",
         run.held_ticks
     );
+    // The faults moved the control group's leadership, and leases kept being renewed.
+    let elections = metrics.counter("quorumfs_raft_elections_total", &[("group", "control")]);
+    assert!(elections >= 2, "{elections} control elections");
+    let renewed = |lease| {
+        metrics.counter(
+            "quorumfs_lease_renewals_total",
+            &[("lease", lease), ("result", "ok")],
+        )
+    };
+    assert!(renewed("node") > 100 && renewed("named") > 10);
 }
 
 #[tokio::test(start_paused = true)]
@@ -458,6 +469,7 @@ async fn leading_again_replaces_the_handle_with_a_higher_token() {
 
 #[tokio::test(start_paused = true)]
 async fn a_cut_off_holder_loses_the_lease_for_good() {
+    let metrics = Metrics::capture();
     let c = cluster(3, 35).await;
     let lease = c.control(1).lead(NAME, TTL).await.unwrap();
     c.partition(&[1], &[0, 2]);
@@ -475,6 +487,9 @@ async fn a_cut_off_holder_loses_the_lease_for_good() {
     tokio::time::sleep(TTL * 2).await;
     assert!(!lease.is_held());
     assert!(other.is_held());
+    assert_eq!(metrics.counter("quorumfs_leases_lost_total", &[]), 1);
+    let failed = &[("lease", "named"), ("result", "failed")];
+    assert!(metrics.counter("quorumfs_lease_renewals_total", failed) >= 1);
 }
 
 #[tokio::test(start_paused = true)]
