@@ -27,6 +27,11 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 - The facade pins its internal crates exactly (`=0.2.x`), so a `quorumfs` release always
   builds with the internal crates it was released with.
 
+### Fixed
+
+- `quorumfs_raft_elections_total` missed a group's first election when the node was busy
+  enough that the election finished before its metrics watcher first ran.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
