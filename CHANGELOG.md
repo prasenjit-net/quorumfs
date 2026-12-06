@@ -10,11 +10,6 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
-### Changed
-
-- The facade pins its internal crates exactly (`=0.2.x`), so a `quorumfs` release always
-  builds with the internal crates it was released with.
-
 ### Added
 
 - `certs` feature: `ClusterCa` makes a cluster CA, loads it back from PEM and issues node
@@ -29,6 +24,8 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 - The examples use `ClusterCa` instead of the unpublished testkit, so they can be copied
   into apps; run them with the `certs` feature (see the README).
 - The `k8s` and `mdns` features are documented as reserved: they add nothing yet.
+- The facade pins its internal crates exactly (`=0.2.x`), so a `quorumfs` release always
+  builds with the internal crates it was released with.
 
 ## [0.2.0] - 2026-12-05
 
