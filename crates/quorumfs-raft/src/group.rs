@@ -214,15 +214,20 @@ impl<S: StateMachine> Group<S> {
         let raft = Raft::new(id, config, network, log.clone(), store.clone())
             .await
             .map_err(|e| GroupError::Config(e.to_string()))?;
+        // Read before anything can start an election (`initialize`, or a leader reaching
+        // this replica through the router): the watcher may first run after one, and
+        // counts only the terms past this.
+        let initial = GroupStatus::from_metrics(&raft.metrics().borrow_watched());
+        let term = raft.metrics().borrow_watched().current_term;
         router.register(group, id, raft.clone());
 
-        let initial = GroupStatus::from_metrics(&raft.metrics().borrow_watched());
         let (tx, status) = watch::channel(initial);
         let watcher = tokio::spawn(watch_group(
             raft.clone(),
             log.clone(),
             settings.log_cap_bytes,
             settings.metrics_label,
+            term,
             tx,
         ));
 
@@ -434,11 +439,11 @@ async fn watch_group<S: StateMachine>(
     log: MemLogStore,
     log_cap_bytes: usize,
     metrics_label: &'static str,
+    mut term: u64,
     tx: watch::Sender<GroupStatus>,
 ) {
     let elections = metrics::counter!("quorumfs_raft_elections_total", "group" => metrics_label);
     let mut metrics = raft.metrics();
-    let mut term = metrics.borrow_watched().current_term;
     // The snapshot index when we last asked for a snapshot: don't ask again until it moves.
     let mut asked_at: Option<Option<u64>> = None;
     loop {

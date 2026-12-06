@@ -100,6 +100,9 @@ async fn a_lost_node_is_reported_under_replicated_until_repaired() {
         h.under_replicated_namespaces == ["config"] && !h.under_replicated_partitions.is_empty()
     })
     .await;
+    // Let the leader's observer sample the shortfall before the repair can start: a
+    // repair that begins and ends between two samples isn't timed.
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
     // A new node takes the lost replica and copies.
     let _e = builder(&ca, "e").discovery(seeds).join().await.unwrap();
@@ -109,12 +112,21 @@ async fn a_lost_node_is_reported_under_replicated_until_repaired() {
     .await;
     assert_eq!(kv.get("k").await.unwrap().unwrap().value, "v");
 
-    // The leader timed both repairs. (Its under-replication gauges can't be checked here:
-    // every node of this test shares one process, so the other nodes' zeros overwrite
-    // them. The observer's unit test covers them.)
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The leader timed both repairs, at its next sample. (Its under-replication gauges
+    // can't be checked here: every node of this test shares one process, so the other
+    // nodes' zeros overwrite them. The observer's unit test covers them.)
+    let repairs = |kind| metrics.histogram("quorumfs_repair_duration_seconds", &[("kind", kind)]);
+    for _ in 0..100 {
+        if ["namespace", "partition"]
+            .iter()
+            .all(|k| !repairs(k).is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     for kind in ["namespace", "partition"] {
-        let repairs = metrics.histogram("quorumfs_repair_duration_seconds", &[("kind", kind)]);
+        let repairs = repairs(kind);
         assert!(
             !repairs.is_empty() && repairs.iter().all(|s| *s > 0.0),
             "{kind}: {repairs:?}"

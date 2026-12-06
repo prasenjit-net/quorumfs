@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 5, 2026 · @PP · Revision 17 (see [Revision history](#revision-history))
+Dec 5, 2026 · @PP · Revision 18 (see [Revision history](#revision-history))
 
 ## Overview
 

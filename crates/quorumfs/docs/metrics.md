@@ -42,7 +42,9 @@ exact.
 
 Only the control leader reports the under-replication metrics: every node sees the same
 tables, so the others report zero. Sum or max over nodes; both work. After the control
-leadership moves, the new leader times from its first sample.
+leadership moves, the new leader times from its first sample. A repair is timed from the
+first sample that finds the namespace or partition short to the first that finds it whole,
+so one that starts and ends between two samples isn't recorded.
 
 [`Cluster::health`](crate::Cluster::health) lists the under-replicated namespaces and
 partitions by name, on every node.
