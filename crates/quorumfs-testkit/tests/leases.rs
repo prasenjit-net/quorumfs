@@ -128,7 +128,7 @@ async fn contend(
     grants: Arc<Mutex<Vec<(ProcessId, u64)>>>,
     seed: u64,
 ) {
-    let mut rng = Rng(seed);
+    let mut rng = Rng(quorumfs_testkit::seed(seed));
     loop {
         let lease = match control.lead(NAME, TTL).await {
             Ok(lease) => Arc::new(lease),
@@ -315,7 +315,7 @@ async fn fencing_tokens_strictly_increase_under_partitions_and_leader_changes() 
     let metrics = Metrics::capture();
     let mut c = cluster(5, 31).await;
     let mut run = Run::start(&c, 31);
-    let mut rng = Rng(31);
+    let mut rng = Rng(quorumfs_testkit::seed(31));
     run.run_for(&c, Duration::from_secs(5)).await;
     for _ in 0..24 {
         match rng.below(4) {
@@ -386,7 +386,7 @@ async fn no_holder_outlives_its_lease_under_drift_and_pauses() {
         c.node(i).clock.set_drift(drift);
     }
     let mut run = Run::start(&c, 32);
-    let mut rng = Rng(32);
+    let mut rng = Rng(quorumfs_testkit::seed(32));
     run.run_for(&c, Duration::from_secs(5)).await;
     for _ in 0..60 {
         let victim = match rng.below(4) {

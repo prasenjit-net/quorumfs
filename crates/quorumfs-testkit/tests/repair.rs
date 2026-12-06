@@ -259,7 +259,7 @@ async fn kill_restart_rounds_lose_no_acknowledged_write() {
         let task = tokio::spawn(appender(handle, format!("n{i}"), logs.clone()));
         writers.insert(i, task.abort_handle());
     }
-    let mut rng = Rng(71);
+    let mut rng = Rng(quorumfs_testkit::seed(71));
     let mut replaced = 0;
     for round in 0..rounds {
         let (before, _) = repaired(&c, "log").await;

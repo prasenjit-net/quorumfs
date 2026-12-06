@@ -6,6 +6,7 @@
 //! - [`History`]: a recorder of invocations and results for invariant checks.
 //! - [`SimCluster`]: N membership nodes on one simulated network.
 //! - [`TestCa`]: throwaway certificates for real-network QUIC tests.
+//! - [`seed`]: fixed seeds, or seeds varied by `QUORUMFS_SEED` for nightly runs.
 //!
 //! Everything runs on tokio timers, so tests use paused time
 //! (`#[tokio::test(start_paused = true)]`): simulated minutes pass in milliseconds.
@@ -16,6 +17,7 @@ mod history;
 mod metrics;
 mod net;
 mod rng;
+mod seed;
 mod tls;
 
 pub use clock::{SIM_EPOCH_MS, SimClock};
@@ -23,4 +25,5 @@ pub use cluster::{ClusterOptions, DATA_PORT, GOSSIP_PORT, SIM_GOSSIP_KEY, SimClu
 pub use history::{Call, Entry, History};
 pub use metrics::Metrics;
 pub use net::{Faults, SimNetwork, SimSocket, SimTransport};
+pub use seed::{SEED_VAR, seed};
 pub use tls::{NodePem, TestCa};

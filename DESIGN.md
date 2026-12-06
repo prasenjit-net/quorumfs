@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 5, 2026 · @PP · Revision 18 (see [Revision history](#revision-history))
+Dec 5, 2026 · @PP · Revision 19 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -1178,6 +1178,7 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - Storage conformance: openraft's storage test suite on `MemLogStore` with `ControlState` holding no extension, `Store`, `Cache`, and both, and with `NamespaceTree`.
 - Determinism: control and namespace state hashes are compared at equal applied indexes throughout every simulation run.
 - Simulation: `quorumfs-testkit` runs N nodes in one process, all with the same profile. All traffic goes through seeded simulations of the `Transport` and `DatagramSocket` traits, and every node reads time through its own `SimClock` (drift, wall-clock steps, pauses). Tests run under tokio's paused time, so minutes of simulated time take milliseconds. QUIC itself is covered by a smaller set of real-network integration tests on localhost, as is the public `Cluster` API.
+- Random seeds: CI runs every simulation with its fixed seed. A nightly job reruns the simulation and model tests for 45 minutes on four runners, each round with a random `QUORUMFS_SEED` that every simulation seed is mixed with, and reports the seed of a failing round so it can be rerun.
 - History checking: every client op is logged with start time, end time and result.
   - Lease histories are checked for token order and overlap.
   - Namespace histories, both KV and volumes, are checked for linearizability over the whole namespace as one map, covering every operation, transactions included. The model applies each resent command once.
@@ -1264,6 +1265,10 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 19: testing beyond the fixed seeds**
+
+- **Random seeds:** a nightly job runs the simulation and model tests with random seeds (see [Testing strategy](#testing-strategy)).
 
 **Revision 18: certificates and discovery features**
 
