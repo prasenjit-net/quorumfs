@@ -28,7 +28,7 @@ Nothing touches disk unless a snapshot sink is configured, and caches never do. 
 
 - Modular: the core works alone, each extension works without the others, and nothing is added to apps that don't use it.
 - Embedded: a crate the app links, no external servers to run.
-- Discovery: nodes find each other from seeds (static list, DNS, Kubernetes API, mDNS) and gossip.
+- Discovery: nodes find each other from seeds (static list, DNS; Kubernetes API and mDNS planned) and gossip.
 - Leader election: named leases with fencing tokens that never go backwards, including across recovery.
 - Key-value store: get, put, delete, ordered scans, compare-and-set, multi-key transactions, watches and lease-fenced writes, per namespace.
 - File system: write, read, append, rename, delete, list, watch and conditional writes, per volume.
@@ -100,8 +100,9 @@ Profiles must match exactly, not just overlap, for two reasons:
 | `kv` | off | `quorumfs-store` and `quorumfs-kv`: replicated namespaces, the KV API, snapshot sinks. |
 | `volumes` | off | `quorumfs-store` and `quorumfs-volume`: replicated namespaces, the file API, snapshot sinks. |
 | `cache` | off | `quorumfs-cache`: partitioned caches, near caches, the cache API. |
-| `k8s` | off | Kubernetes API discovery (`kube`). |
-| `mdns` | off | LAN discovery (`mdns-sd`). |
+| `k8s` | off | Reserved: Kubernetes API discovery (`kube`). Not implemented yet; adds nothing. |
+| `mdns` | off | Reserved: LAN discovery (`mdns-sd`). Not implemented yet; adds nothing. |
+| `certs` | off | `ClusterCa`: a cluster CA that issues node certificates (`rcgen`). |
 | `dev-insecure` | off | Self-signed TLS for local development. |
 
 The store has no feature of its own: `kv` and `volumes` each pull it in.
@@ -940,7 +941,7 @@ As built (M10): protocol 2 is the first raise. It brings forced control recovery
 
 ## Security
 
-- **Transport:** QUIC uses mutual TLS 1.3 (rustls with aws-lc-rs). Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. Peers are dialled by IP address, so certificates are checked against one shared DNS name, `quorumfs` by default (`TlsConfig::server_name` changes it): every node certificate carries it as a subject alternative name. A self-signed mode exists only behind the `dev-insecure` feature.
+- **Transport:** QUIC uses mutual TLS 1.3 (rustls with aws-lc-rs). Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. Peers are dialled by IP address, so certificates are checked against one shared DNS name, `quorumfs` by default (`TlsConfig::server_name` changes it): every node certificate carries it as a subject alternative name. A self-signed mode exists only behind the `dev-insecure` feature. For clusters without a PKI, the `certs` feature adds `ClusterCa`: a CA whose certificate and key the operator keeps, which issues node certificates with the shared name. Its subject is fixed, so a CA loaded back from PEM signs exactly as the one generated; loading checks that a probe certificate verifies against the CA certificate.
 - **Gossip:** authenticated with HMAC and replay protection, as described under Foca. `cluster_id` and profile keep clusters that share a network apart.
 - **Operator calls:** `force_recover*`, `restore_namespace`, `delete_namespace` and `delete_cache` are Rust calls inside the app. quorumfs exposes no remote admin endpoint, so access control is the app's job.
 - **Data access:** any node in the cluster can read and write every namespace and every cache; there is no per-namespace or per-cache access control in v1.
@@ -997,9 +998,9 @@ quorumfs/
 | `thiserror` | core | Error types |
 | `imbl` (the maintained fork of `im`) | `kv`, `volumes` | Persistent maps and chunk vectors for cheap snapshots |
 | `xxhash-rust` | `cache` | Key-to-partition hash |
-| `kube` | `k8s` feature | Kubernetes discovery |
-| `mdns-sd` | `mdns` feature | LAN discovery |
-| `rcgen` | `dev-insecure` feature, testkit | Self-signed and test certificates |
+| `kube` | `k8s` feature (planned) | Kubernetes discovery |
+| `mdns-sd` | `mdns` feature (planned) | LAN discovery |
+| `rcgen` | `certs` and `dev-insecure` features, testkit | Cluster CA, self-signed and test certificates |
 | `proptest` | dev | Property tests |
 
 DNS discovery uses the system resolver (`tokio::net::lookup_host`) instead of `hickory-resolver`: a headless service's records are all it needs.
@@ -1024,7 +1025,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 - [x] Create the workspace and crate stubs from the layout above; MSRV and edition pinned; `kv`, `volumes`, `cache`, `k8s`, `mdns`, `dev-insecure` features declared, with empty default features.
 - [x] CI: `cargo fmt --check`, `clippy -D warnings`, and `cargo test` for five feature sets: none, `--features cache`, `--features kv`, `--features volumes`, and `--all-features`.
 - [x] Pin exact `foca` and `openraft` versions; check every trait and method name in this doc against them and update the doc. (`foca =2.0.0`, `openraft =0.10.2`.)
-- [ ] Check that the crate name is available; publish it with 0.1.0, not as a placeholder. (All ten names were free on Dec 3, 2026; publishing waits for 0.1.0 and a license.)
+- [x] Check that the crate name is available; publish it with 0.1.0, not as a placeholder. (All ten names were free on Dec 3, 2026. The first version published was 0.1.1, on Dec 5, 2026, dual MIT/Apache-2.0.)
 
 * Exit: CI green on an empty workspace in all five feature sets.
 
@@ -1263,6 +1264,12 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 18: certificates and discovery features**
+
+- **TLS:** a `certs` feature adds `ClusterCa` and `NodeCert` (see [Security](#security)), so a deployment without a PKI, and every example, can make certificates without the unpublished testkit. The testkit's `TestCa` wraps it.
+- **Features:** `k8s` and `mdns` are marked reserved: they were declared in M0 and still add nothing. DNS discovery covers Kubernetes through a headless service.
+- **Plan:** M0's publishing item is ticked: 0.1.1, the first version published, went to crates.io on Dec 5, 2026.
 
 **Revision 17: M11 hardening**
 

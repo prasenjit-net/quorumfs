@@ -9,6 +9,8 @@
 //!
 //! Internal crate: use the `quorumfs` crate instead.
 
+#[cfg(feature = "certs")]
+mod ca;
 mod clock;
 mod datagram;
 mod handshake;
@@ -23,6 +25,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
+#[cfg(feature = "certs")]
+pub use ca::{ClusterCa, NodeCert};
 pub use clock::{Clock, SystemClock};
 pub use datagram::{DatagramSocket, MAX_DATAGRAM_BYTES, UdpDatagrams};
 pub use handshake::Handshake;

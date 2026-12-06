@@ -1159,7 +1159,6 @@ dependencies = [
  "quorumfs-store",
  "quorumfs-transport",
  "quorumfs-volume",
- "rcgen",
  "tokio",
  "tracing",
 ]

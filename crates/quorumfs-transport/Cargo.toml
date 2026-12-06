@@ -23,6 +23,8 @@ rcgen.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [features]
+# A cluster CA that issues node certificates.
+certs = ["dep:rcgen"]
 dev-insecure = ["dep:rcgen"]
 
 [lints]

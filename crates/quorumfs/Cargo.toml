@@ -38,6 +38,7 @@ volumes = ["dep:quorumfs-store", "dep:quorumfs-volume", "dep:bytes"]
 cache = ["dep:quorumfs-cache", "dep:bytes"]
 k8s = ["quorumfs-membership/k8s"]
 mdns = ["quorumfs-membership/mdns"]
+certs = ["quorumfs-transport/certs"]
 dev-insecure = ["quorumfs-transport/dev-insecure"]
 
 [package.metadata.docs.rs]
@@ -55,13 +56,21 @@ pre-release-replacements = [
 workspace = true
 
 [[example]]
+name = "leader-job"
+required-features = ["certs"]
+
+[[example]]
 name = "session-cache"
-required-features = ["cache"]
+required-features = ["cache", "certs"]
 
 [[example]]
 name = "config-store"
-required-features = ["kv"]
+required-features = ["kv", "certs"]
 
 [[example]]
 name = "three-nodes"
-required-features = ["kv", "volumes", "cache"]
+required-features = ["kv", "volumes", "cache", "certs"]
+
+[[example]]
+name = "gen-certs"
+required-features = ["certs"]

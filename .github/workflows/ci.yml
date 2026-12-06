@@ -66,18 +66,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ci/check-deps.sh
-      # M3 exit: the leader-job example runs on the core alone (default features).
-      - run: cargo run -p quorumfs --example leader-job --locked
+      # M3 exit: the leader-job example runs on the core alone (no extension features).
+      - run: cargo run -p quorumfs --example leader-job --features certs --locked
         timeout-minutes: 10
       # M5 exit: the session-cache example runs with the cache feature.
-      - run: cargo run -p quorumfs --example session-cache --features cache --locked
+      - run: cargo run -p quorumfs --example session-cache --features cache,certs --locked
         timeout-minutes: 10
       # M8 exit: the config-store example runs with the kv feature.
-      - run: cargo run -p quorumfs --example config-store --features kv --locked
+      - run: cargo run -p quorumfs --example config-store --features kv,certs --locked
         timeout-minutes: 10
       # M11 exit: the three-nodes example runs every extension together.
       - run: cargo run -p quorumfs --example three-nodes --all-features --locked
         timeout-minutes: 10
+      # A CA made by gen-certs loads back and issues more certificates.
+      - run: |
+          cargo run -p quorumfs --example gen-certs --features certs --locked -- "$RUNNER_TEMP/certs" 2
+          cargo run -p quorumfs --example gen-certs --features certs --locked -- "$RUNNER_TEMP/certs" 1
+          test -f "$RUNNER_TEMP/certs/node-3.key"
       # The code in llms-full.txt compiles against the public API.
       - run: ci/check-llms.sh
 

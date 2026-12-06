@@ -9,11 +9,13 @@
 //! cluster: its replica moves to another node first, and nothing is lost.
 //!
 //! ```text
-//! cargo run -p quorumfs --example config-store --features kv
+//! cargo run -p quorumfs --example config-store --features kv,certs
 //! ```
 //!
-//! A real deployment runs one node per process, joined through DNS, Kubernetes or mDNS
-//! discovery, with certificates from the deployment's own CA.
+//! A real deployment runs one node per process and finds its peers through DNS discovery
+//! (a Kubernetes headless service, say). Its certificate comes from the deployment's own
+//! CA through `TlsConfig::from_pem`, or from a `ClusterCa` kept in a secret store: see the
+//! `gen-certs` example.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,23 +23,22 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quorumfs::{
-    Cluster, ClusterBuilder, Compare, Discovery, Error, Extension, Kv, KvConfig, KvEvent,
-    LeaveOptions, Op,
+    Cluster, ClusterBuilder, ClusterCa, Compare, Discovery, Error, Extension, Kv, KvConfig,
+    KvEvent, LeaveOptions, Op,
 };
-use quorumfs_testkit::TestCa;
 
 const NODES: [&str; 4] = ["a", "b", "c", "d"];
 
-fn builder(ca: &TestCa, zone: &str) -> ClusterBuilder {
-    Cluster::builder()
+fn builder(ca: &ClusterCa, zone: &str) -> Result<ClusterBuilder, quorumfs::Error> {
+    Ok(Cluster::builder()
         .cluster_id("config-store-example")
         .gossip_key(b"example-gossip-key-32-bytes-long".to_vec())
-        .tls(ca.node_tls())
+        .tls(ca.node_tls()?)
         .gossip_bind("127.0.0.1:0")
         .data_bind("127.0.0.1:0")
         .tag("zone", zone)
         .with(Extension::Kv)
-        .store_memory(64 << 20)
+        .store_memory(64 << 20))
 }
 
 /// A node's local copy of the settings, kept fresh by a watch.
@@ -115,13 +116,14 @@ async fn converge(copies: &[Settings], want: &BTreeMap<String, String>) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A throwaway CA for the example; never use it outside tests.
-    let ca = TestCa::new();
-    let first = builder(&ca, NODES[0]).bootstrap().await?;
+    // A CA for this run only. A real cluster makes its CA once and keeps it: see the
+    // gen-certs example.
+    let ca = ClusterCa::new()?;
+    let first = builder(&ca, NODES[0])?.bootstrap().await?;
     let seeds = Discovery::Static(vec![first.local_node().addr]);
     let mut nodes = vec![first];
     for zone in &NODES[1..] {
-        nodes.push(builder(&ca, zone).discovery(seeds.clone()).join().await?);
+        nodes.push(builder(&ca, zone)?.discovery(seeds.clone()).join().await?);
     }
     println!("{} nodes ready", nodes.len());
 

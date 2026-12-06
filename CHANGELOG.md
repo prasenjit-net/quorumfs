@@ -17,9 +17,18 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ### Added
 
+- `certs` feature: `ClusterCa` makes a cluster CA, loads it back from PEM and issues node
+  certificates with the shared server name, so clusters without a PKI need no other tools.
+  The new `gen-certs` example writes a CA and node certificate files.
 - Documentation for coding agents: `llms.txt` (an index for LLMs), `llms-full.txt` (the
   whole public API in one file, with patterns and pitfalls) and `AGENTS.md` (how to work on
   the repository). CI compiles the code in `llms-full.txt` (`ci/check-llms.sh`).
+
+### Changed
+
+- The examples use `ClusterCa` instead of the unpublished testkit, so they can be copied
+  into apps; run them with the `certs` feature (see the README).
+- The `k8s` and `mdns` features are documented as reserved: they add nothing yet.
 
 ## [0.2.0] - 2026-12-05
 

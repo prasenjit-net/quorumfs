@@ -25,14 +25,14 @@ Everything is in memory, nodes talk over QUIC with mutual TLS, and the async API
 | --- | --- | --- |
 | `quorumfs` | The published facade: `Cluster`, builder, leases, events, health, metrics sampling (`observe.rs`), guides (`docs/*.md` via `guide.rs`). The only crate users import. | everything, with extensions behind features |
 | `quorumfs-membership` | Foca SWIM, `NodeId`/`ProcessId`, `NodeMeta`, `Profile`/`Extension`, `Discovery`. | transport |
-| `quorumfs-transport` | QUIC (quinn and rustls) transport, `TlsConfig`, `Transport`/`DatagramSocket`/`Clock` traits. | none |
+| `quorumfs-transport` | QUIC (quinn and rustls) transport, `TlsConfig`, `ClusterCa` (feature `certs`), `Transport`/`DatagramSocket`/`Clock` traits. | none |
 | `quorumfs-raft` | Shared openraft plumbing: in-memory log store, groups, network over `Transport`. | transport |
 | `quorumfs-control` | The control group: `ControlState`, extension registry, node leases, named leases. | membership, transport, raft |
 | `quorumfs-store` | Replicated namespaces: `Store` control extension, `NamespaceTree` state machine, placement, repair, snapshot sinks. Shared by KV and volumes. | control |
 | `quorumfs-kv` | KV API over store namespaces. | store |
 | `quorumfs-volume` | File API over store namespaces: path rules, `FileContent`, `FsEvent`. | store |
 | `quorumfs-cache` | The cache: `Cache` control extension, partition table, primaries and backups, near cache. | control |
-| `quorumfs-testkit` | **Unpublished** (`publish = false`). It provides `SimCluster`, `SimNetwork`, `SimClock`, `History` (linearizability), `TestCa`, `Metrics`. Simulation tests live in `crates/quorumfs-testkit/tests/`. | all |
+| `quorumfs-testkit` | **Unpublished** (`publish = false`). It provides `SimCluster`, `SimNetwork`, `SimClock`, `History` (linearizability), `TestCa` (a panicking wrapper over `ClusterCa`), `Metrics`. Simulation tests live in `crates/quorumfs-testkit/tests/`. | all |
 
 Other places:
 
@@ -80,10 +80,11 @@ cargo +1.88 check --workspace --all-features --all-targets --locked   # MSRV
 The examples are part of CI too:
 
 ```sh
-cargo run -p quorumfs --example leader-job
-cargo run -p quorumfs --example session-cache --features cache
-cargo run -p quorumfs --example config-store --features kv
+cargo run -p quorumfs --example leader-job --features certs
+cargo run -p quorumfs --example session-cache --features cache,certs
+cargo run -p quorumfs --example config-store --features kv,certs
 cargo run -p quorumfs --example three-nodes --all-features
+cargo run -p quorumfs --example gen-certs --features certs -- <dir> [nodes]
 ```
 
 To run one test: `cargo test -p quorumfs-testkit --all-features --test kv <name>`. Simulation tests are in `quorumfs-testkit`; facade tests are in `quorumfs`.
@@ -121,7 +122,8 @@ To run one test: `cargo test -p quorumfs-testkit --all-features --test kv <name>
 
   Read the changelog before bumping.
 - **Metric names and labels** are part of the documented API (`crates/quorumfs/docs/metrics.md`). Label values must stay bounded: never put namespace names or keys in labels.
-- **Feature flags.** `k8s` and `mdns` are declared but empty: discovery for them is not implemented yet.
+- **Feature flags.** `k8s` and `mdns` are reserved and empty: discovery for them is not implemented yet.
+- **Examples are for users to copy.** They use the public `quorumfs::ClusterCa` (feature `certs`), never the unpublished testkit; each example's `required-features` includes `certs`.
 - **Exiting a test.** A facade node dropped without `leave()` looks like a crash to its peers. Tests that check clean shutdown must call `leave()` or `leave_with`.
 
 ## Docs to keep in sync
