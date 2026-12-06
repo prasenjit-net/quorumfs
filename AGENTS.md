@@ -94,6 +94,7 @@ To run one test: `cargo test -p quorumfs-testkit --all-features --test kv <name>
 - **Simulation tests** (`crates/quorumfs-testkit/tests/*.rs`):
   - Use `#[tokio::test(start_paused = true)]`, so minutes of simulated time take milliseconds.
   - Build clusters with `SimCluster::start(ClusterOptions { nodes, seed, control: Some(..), store/cache: Some(..), profile, .. })`.
+  - Pass any seed a test draws its own faults from through `quorumfs_testkit::seed(n)`, as `SimCluster::start` does. The nightly workflow sets `QUORUMFS_SEED` to a random value, which varies every seed. To rerun a nightly failure, set the seed its log prints: `QUORUMFS_SEED=<n> cargo test -p quorumfs-testkit --all-features --test <file>`.
   - Inject faults with `kill`, `restart`, `pause`/`resume`, `partition`/`heal`, `SimNetwork::set_faults` and `SimClock` drift and steps.
   - Wait with `wait_until(timeout, |c| ..)`, never with fixed sleeps when a condition exists.
   - Record client ops in a `History` and check them; `tests/support/lin.rs` has the linearizability checker.

@@ -1,0 +1,40 @@
+name: Nightly
+
+# Simulation and model tests with random seeds, to find bugs the fixed seeds in CI miss.
+# A failure prints its QUORUMFS_SEED and the command that reruns it (ci/random-seeds.sh).
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes each shard keeps drawing seeds
+        default: "45"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # More kill/restart rounds than CI's 8 (crates/quorumfs-testkit/tests/repair.rs).
+  QUORUMFS_REPAIR_ROUNDS: 32
+
+jobs:
+  seeds:
+    name: random seeds (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: ci/random-seeds.sh "$MINUTES"
+        env:
+          MINUTES: ${{ inputs.minutes || '45' }}

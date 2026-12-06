@@ -127,7 +127,7 @@ fn journal(node: &Node) -> Vec<Vec<u8>> {
 
 #[tokio::test(start_paused = true)]
 async fn three_voters_elect_replicate_and_fail_over() {
-    let net = SimNetwork::new(7);
+    let net = SimNetwork::new(quorumfs_testkit::seed(7));
     let settings = GroupSettings::default();
     let mut nodes = Vec::new();
     for id in 1..=3 {
@@ -197,7 +197,7 @@ async fn three_voters_elect_replicate_and_fail_over() {
 
 #[tokio::test(start_paused = true)]
 async fn a_new_member_catches_up_from_a_snapshot() {
-    let net = SimNetwork::new(11);
+    let net = SimNetwork::new(quorumfs_testkit::seed(11));
     let settings = GroupSettings {
         log_cap_bytes: 64 << 10,
         ..GroupSettings::default()
@@ -238,7 +238,7 @@ async fn a_new_member_catches_up_from_a_snapshot() {
 
 #[tokio::test(start_paused = true)]
 async fn messages_for_another_node_id_are_refused() {
-    let net = SimNetwork::new(3);
+    let net = SimNetwork::new(quorumfs_testkit::seed(3));
     let settings = GroupSettings::default();
     let first = start(&net, 1, &settings).await;
     // Node 2's address runs Raft node id 22: a restarted process with a fresh id.

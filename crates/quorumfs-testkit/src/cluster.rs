@@ -29,7 +29,8 @@ pub const DATA_PORT: u16 = 7947;
 pub struct ClusterOptions {
     /// Number of nodes.
     pub nodes: usize,
-    /// Seeds the network's faults and every node's random choices.
+    /// Seeds the network's faults and every node's random choices, through
+    /// [`seed`](crate::seed).
     pub seed: u64,
     /// Network faults from the start.
     pub faults: Faults,
@@ -111,8 +112,10 @@ pub struct SimCluster {
 }
 
 impl SimCluster {
-    /// Start every node, one after another.
-    pub async fn start(options: ClusterOptions) -> Self {
+    /// Start every node, one after another. The seed goes through [`seed`](crate::seed),
+    /// so `QUORUMFS_SEED` varies it.
+    pub async fn start(mut options: ClusterOptions) -> Self {
+        options.seed = crate::seed(options.seed);
         let net = SimNetwork::new(options.seed);
         net.set_faults(options.faults);
         let nodes = (0..options.nodes)
