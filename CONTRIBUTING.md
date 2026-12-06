@@ -33,6 +33,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 ci/check-deps.sh
 cargo deny check                    # licenses, bans, sources, advisories (deny.toml)
 cargo semver-checks -p quorumfs --all-features   # facade API vs the last release
+cargo llvm-cov --workspace --all-features --ignore-filename-regex 'quorumfs-testkit/' --summary-only   # coverage
 ci/check-llms.sh                    # the code in llms-full.txt compiles
 cargo +1.88 check --workspace --all-features --all-targets --locked   # MSRV
 ```
