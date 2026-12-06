@@ -30,6 +30,11 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
   into apps; run them with the `certs` feature (see the README).
 - The `k8s` and `mdns` features are documented as reserved: they add nothing yet.
 
+### Fixed
+
+- `quorumfs_raft_elections_total` missed a group's first election when the node was busy
+  enough that the election finished before its metrics watcher first ran.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
