@@ -183,3 +183,24 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  compat:
+    # A rolling upgrade from the last release on crates.io to this tree, over real QUIC
+    # (compat/tests/upgrade.rs). compat/ is a workspace of its own, so the main one never
+    # holds two packages named quorumfs.
+    name: upgrade from the last release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compat
+      - run: cargo fmt --manifest-path compat/Cargo.toml --check
+      # Not --locked: compat/Cargo.lock follows the main workspace's dependency changes
+      # without its own pull requests.
+      - run: cargo clippy --manifest-path compat/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path compat/Cargo.toml

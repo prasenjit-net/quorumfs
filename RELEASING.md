@@ -75,6 +75,11 @@ Each command without `--execute` is a dry run: it prints what it would change.
 5. **Watch the Release workflow**: `gh run watch`. When it finishes, the crates are on
    crates.io, docs.rs builds the documentation, and the GitHub release exists.
 
+6. **Point the upgrade test at the new release**, in a pull request: set
+   `quorumfs-previous` in `compat/Cargo.toml` to `=<version>` and run
+   `cargo test --manifest-path compat/Cargo.toml`, which updates `compat/Cargo.lock`.
+   From then on, CI tests upgrades from this release.
+
 ## If something goes wrong
 
 - **The workflow failed before publishing** (the tag doesn't match the version, isn't on

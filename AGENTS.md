@@ -38,6 +38,7 @@ Other places:
 
 - `crates/quorumfs/tests/` holds real-network facade tests on localhost.
 - `crates/quorumfs/examples/` holds runnable examples, each run in CI.
+- `compat/` is a separate Cargo workspace that tests a rolling upgrade from the last release on crates.io (`quorumfs-previous`) to this tree. Run it with `cargo test --manifest-path compat/Cargo.toml`. After each release, bump `quorumfs-previous` to it.
 - `docs/diagrams/` holds the SVG diagrams used by `DESIGN.md`.
 - `ci/` holds the CI scripts.
 
@@ -75,6 +76,7 @@ cargo deny check                                   # licenses, bans, sources, ad
 cargo semver-checks -p quorumfs --all-features     # facade API vs the last release on crates.io
 cargo llvm-cov --workspace --all-features --ignore-filename-regex 'quorumfs-testkit/' --summary-only   # line coverage
 cargo publish --workspace --dry-run --locked       # packaging, as crates.io sees it
+cargo test --manifest-path compat/Cargo.toml       # rolling upgrade from the last release
 cargo +1.88 check --workspace --all-features --all-targets --locked   # MSRV
 ```
 
