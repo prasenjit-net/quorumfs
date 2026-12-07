@@ -20,6 +20,7 @@ Facts an agent needs first:
 
 ## Examples
 
+- [Deployment kit](https://github.com/prasenjit-net/quorumfs/blob/main/deploy/README.md): a Dockerfile, Docker Compose and a Kubernetes StatefulSet (headless-service discovery, readiness, leaving on SIGTERM) for a demo node with `/healthz`, `/readyz`, `/metrics` and a KV API.
 - [gen-certs](https://github.com/prasenjit-net/quorumfs/blob/main/crates/quorumfs/examples/gen-certs.rs): make a cluster CA and node certificate files with `ClusterCa`.
 - [three-nodes](https://github.com/prasenjit-net/quorumfs/blob/main/crates/quorumfs/examples/three-nodes.rs): every extension at once, covering KV compare-and-set and transactions, volume writes and watches, a cache with a near cache, fenced writes under a lease, health, and leave.
 - [leader-job](https://github.com/prasenjit-net/quorumfs/blob/main/crates/quorumfs/examples/leader-job.rs): leader election with fencing tokens checked by an external store.

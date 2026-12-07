@@ -12,6 +12,9 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ### Added
 
+- A deployment kit in `deploy/`: a Dockerfile, a Docker Compose file and a Kubernetes
+  StatefulSet for a demo node (`quorumfs-demo`, not published) with `/healthz`, `/readyz`,
+  `/metrics` and a KV API. CI builds the image and runs both setups.
 - `certs` feature: `ClusterCa` makes a cluster CA, loads it back from PEM and issues node
   certificates with the shared server name, so clusters without a PKI need no other tools.
   The new `gen-certs` example writes a CA and node certificate files.

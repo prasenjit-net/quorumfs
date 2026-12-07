@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 5, 2026 · @PP · Revision 19 (see [Revision history](#revision-history))
+Dec 5, 2026 · @PP · Revision 20 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -894,7 +894,7 @@ Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoRep
 
 - Use a `preStop` hook that calls `leave()`. Because `leave()` blocks until hand-off finishes, the rollout can't move on while this node's duties are still being transferred.
 - Set `terminationGracePeriodSeconds` above the time `leave()` needs: seconds for the core only, or the time to stream this node's largest namespaces and its cache partitions. If the grace period kills `leave()`, the exit counts as a crash.
-- Make the readiness probe `cluster.health()`: ready once joined and holding a node lease, so the next `leave()` has a target.
+- Make the readiness probe `cluster.health()`: ready once joined and holding a node lease, so the next `leave()` has a target. With only `replicas` pods, so that a leaving pod shrinks, also require that nothing is under-replicated, so a rollout restarts the next pod only once the last one holds its copies again. The deployment kit (`deploy/`) does this; it leaves on SIGTERM rather than in a `preStop` hook.
 - Use a PodDisruptionBudget with `maxUnavailable: 1`.
 - With the store or the cache, run at least `replicas + 1` pods for the largest `replicas` in use, or use `maxSurge: 1` so the rollout adds a spare. `health()` also reports the cluster's under-replicated namespaces and partitions for alerts and rollout tooling.
 - Spread pods across zones, so control voters, `spread_by` replicas and partition copies land in different zones.
@@ -1266,6 +1266,10 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 20: deployment kit**
+
+- **Operations:** `deploy/` holds a Dockerfile, a Docker Compose file and a Kubernetes StatefulSet for a demo app (`quorumfs-demo`), and CI runs them. The Kubernetes guidance adds readiness for clusters with only `replicas` pods (see [Cluster config and operations](#cluster-config-and-operations)).
 
 **Revision 19: testing beyond the fixed seeds**
 

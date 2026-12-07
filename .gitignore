@@ -2,3 +2,4 @@
 /target/
 lcov.info
 /compat/target/
+/deploy/demo/target/

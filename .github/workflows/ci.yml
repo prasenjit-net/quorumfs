@@ -205,3 +205,27 @@ jobs:
       # without its own pull requests.
       - run: cargo clippy --manifest-path compat/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path compat/Cargo.toml
+
+  deploy:
+    # The deployment kit in deploy/: the image builds, three nodes run under Docker
+    # Compose, and the StatefulSet survives a rolling restart on kind (ci/deploy-smoke.sh).
+    name: deploy kit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: deploy/demo
+      # deploy/demo is a workspace of its own; not --locked, like compat/.
+      - run: cargo fmt --manifest-path deploy/demo/Cargo.toml --check
+      - run: cargo clippy --manifest-path deploy/demo/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path deploy/demo/Cargo.toml
+      - run: docker build -f deploy/Dockerfile -t quorumfs-demo:local .
+      - run: ci/deploy-smoke.sh compose
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+      - run: ci/deploy-smoke.sh kind

@@ -1,0 +1,6 @@
+# Keep the build context small: the image builds from source.
+target/
+compat/target/
+deploy/demo/target/
+.git/
+**/*.proptest-regressions

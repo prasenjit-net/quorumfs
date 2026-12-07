@@ -1,0 +1,59 @@
+# Three quorumfs demo nodes on one Docker network. From the repository root:
+#
+#   docker compose -f deploy/compose.yaml up --build -d
+#   curl -X PUT --data hello localhost:8080/kv/greeting
+#   curl localhost:8082/kv/greeting
+#   docker compose -f deploy/compose.yaml down -v
+#
+# Every node answers to the network alias `quorumfs`, which the nodes use as their DNS
+# seed name, as a Kubernetes headless service would. `quorumfs-0` bootstraps the cluster
+# (QUORUMFS_BOOTSTRAP=auto picks the name ending in -0); the others join it.
+
+name: quorumfs-demo
+
+x-node: &node
+  image: quorumfs-demo:local
+  environment:
+    # Demo only: a real deployment keeps the gossip key in a secret store.
+    QUORUMFS_GOSSIP_KEY: compose-demo-gossip-key-change-me
+    QUORUMFS_SEEDS: quorumfs
+    QUORUMFS_TLS_DIR: /certs
+  volumes:
+    - certs:/certs:ro
+  depends_on:
+    certs:
+      condition: service_completed_successfully
+  networks:
+    default:
+      aliases: [quorumfs]
+  # Time to hand replicas to other nodes on `docker compose stop`.
+  stop_grace_period: 90s
+
+services:
+  # Writes the cluster CA's certificate and a node certificate all nodes share, once.
+  certs:
+    image: quorumfs-demo:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["certs", "/certs"]
+    volumes:
+      - certs:/certs
+
+  quorumfs-0:
+    <<: *node
+    hostname: quorumfs-0
+    ports: ["8080:8080"]
+
+  quorumfs-1:
+    <<: *node
+    hostname: quorumfs-1
+    ports: ["8081:8080"]
+
+  quorumfs-2:
+    <<: *node
+    hostname: quorumfs-2
+    ports: ["8082:8080"]
+
+volumes:
+  certs:
