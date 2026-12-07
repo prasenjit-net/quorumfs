@@ -24,13 +24,13 @@ wait_for() {
 
 # expect_value <url> <value>: GET returns the value.
 expect_value() {
-  local got
-  got=$(curl -sf "$1")
-  if [[ $got != "$2" ]]; then
-    echo "FAIL: $1 returned '$got', not '$2'" >&2
+  local url=$1 want=$2 got
+  got=$(curl -sf "$url")
+  if [[ $got != "$want" ]]; then
+    echo "FAIL: $url returned '$got', not '$want'" >&2
     return 1
   fi
-  echo "ok: $1 = $got"
+  echo "ok: $url = $got"
 }
 
 # The Compose plugin, or the standalone docker-compose binary.

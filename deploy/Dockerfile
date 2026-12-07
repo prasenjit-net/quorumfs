@@ -6,7 +6,7 @@
 FROM rust:1.100-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --manifest-path deploy/demo/Cargo.toml \
+RUN cargo build --release --locked --manifest-path deploy/demo/Cargo.toml \
     && cp deploy/demo/target/release/quorumfs-demo /quorumfs-demo \
     && mkdir /empty
 

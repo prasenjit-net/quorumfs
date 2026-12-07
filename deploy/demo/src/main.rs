@@ -81,9 +81,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => own_ip().await?,
     };
     let tls = TlsConfig::from_pem(
-        std::fs::read(config.tls_dir.join("node.crt"))?,
-        std::fs::read(config.tls_dir.join("node.key"))?,
-        std::fs::read(config.tls_dir.join("ca.crt"))?,
+        tokio::fs::read(config.tls_dir.join("node.crt")).await?,
+        tokio::fs::read(config.tls_dir.join("node.key")).await?,
+        tokio::fs::read(config.tls_dir.join("ca.crt")).await?,
     )?;
     let mut builder = Cluster::builder()
         .cluster_id(&config.cluster_id)

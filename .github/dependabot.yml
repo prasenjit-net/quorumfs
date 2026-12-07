@@ -20,6 +20,14 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # The demo node's lockfile: deploy/Dockerfile builds with --locked.
+  - package-ecosystem: cargo
+    directory: /deploy/demo
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
   # The deployment kit's base images (deploy/Dockerfile).
   - package-ecosystem: docker
     directory: /deploy
