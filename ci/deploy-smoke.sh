@@ -67,10 +67,13 @@ compose() {
   echo "ok: metrics"
 }
 
+# The certificates for the kind test; global, because the EXIT trap removes them.
+certs_dir=
+
 kind_test() {
-  local dir
-  dir=$(mktemp -d)
-  trap 'kubectl get pods -o wide; kubectl logs -l app=quorumfs --tail=50 --prefix || true; rm -rf "$dir"; kill %1 2>/dev/null || true' EXIT
+  certs_dir=$(mktemp -d)
+  local dir=$certs_dir
+  trap 'kubectl get pods -o wide; kubectl logs -l app=quorumfs --tail=50 --prefix || true; rm -rf "$certs_dir"; kill %1 2>/dev/null || true' EXIT
 
   kind load docker-image quorumfs-demo:local
   docker run --rm --user "$(id -u)" -v "$dir:/out" quorumfs-demo:local certs /out

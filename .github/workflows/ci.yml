@@ -228,4 +228,7 @@ jobs:
       - run: docker build -f deploy/Dockerfile -t quorumfs-demo:local .
       - run: ci/deploy-smoke.sh compose
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          # The name `kind load` uses by default.
+          cluster_name: kind
       - run: ci/deploy-smoke.sh kind
