@@ -453,6 +453,31 @@ async fn release_hands_the_lease_over_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_late_release_of_an_old_token_leaves_the_new_holder_alone() {
+    let c = cluster(3, 35).await;
+    let first = c.control(1).lead(NAME, TTL).await.unwrap();
+    first.release().await.unwrap();
+    let second = c.control(2).lead(NAME, TTL).await.unwrap();
+    // Renewed a few times, so its holder counts well past the grant.
+    tokio::time::sleep(TTL * 3 / 4).await;
+    assert!(second.is_held());
+    // The same release again, as a retry whose first reply was lost would send it.
+    first.release().await.unwrap();
+    let control = c.control_handle(0);
+    let waiting = tokio::spawn(async move { control.lead(NAME, TTL).await.unwrap() });
+    // A TTL after the grant has passed, but not one after the last renewal.
+    tokio::time::sleep(TTL / 2).await;
+    assert!(
+        !waiting.is_finished(),
+        "granted to another while the holder still holds it"
+    );
+    assert!(second.is_held());
+    second.release().await.unwrap();
+    let third = waiting.await.unwrap();
+    assert!(third.fencing_token() > second.fencing_token());
+}
+
+#[tokio::test(start_paused = true)]
 async fn leading_again_replaces_the_handle_with_a_higher_token() {
     let c = cluster(3, 34).await;
     let first = c.control(1).lead(NAME, TTL).await.unwrap();

@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 5, 2026 · @PP · Revision 20 (see [Revision history](#revision-history))
+Dec 7, 2026 · @PP · Revision 21 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -451,6 +451,8 @@ Every node holds a node lease from the control group, renewed every `node_lease_
 - **Validity:** a node treats its lease as valid until `ttl − lease_margin` after it sent the last renewal that succeeded.
 - **Renewals are RPCs to the control leader, not log writes.** Control RPCs (ID allocation, renewals, `leave()`) use their own transport service; any member answers a request it can't serve with the leader's address. The leader batches the renewals that arrive in a round, and confirms it is still leader with one `ensure_linearizable(ReadPolicy::ReadIndex)` per batch. Then it acknowledges them and records the receive time in volatile memory.
 - **Leader changes:** a new control leader treats every lease as renewed at the moment it became leader, so it never judges a lease expired before its holder would.
+  - The leader's volatile state belongs to one replica and term. It is rebuilt, with that moment set, the first time it is read in a new term, from Raft's own view of leadership. A watcher can run late, so a request served before it ran would find no state; and a watch shows only the latest value, so losing and regaining leadership between two looks would keep renewal times from the earlier term.
+  - A request that finds no leader state (this node doesn't lead) is answered with a retry, never judged.
 - **Lapses are final:** a renewal sent after the node lease ran out starts a new node-lease epoch. Leases taken under the old epoch stay lost even though the node lease is valid again.
 - **Eviction:** an evicted process's lease is never renewed again, and it must restart to rejoin.
 
@@ -478,6 +480,7 @@ App-level leaders are leases in the control group, and each grant carries a fenc
 - **New control leader:** waits a full TTL from its election before granting any lease that wasn't released.
 - **`lease.lost()`** resolves on a failed renewal past the margin, loss of the node lease, `leave()`, or removal of this node.
 - **`lease.release()`** frees it immediately with a `ReleaseLease { name, token }` write. `leave()` releases the node's leases the same way.
+  - The leader then forgets the renewal it recorded for that token, and only that token. A release can arrive late, for example a retry whose first reply was lost, after the lease was granted again; it must not erase the new holder's renewals.
 - **Health:** `cluster.health()` reports whether the node has joined, holds its node lease, and leads or votes in the control group, and lists the under-replicated namespaces and cache partitions (see [Metrics](#metrics)). `Health::is_ready()` is the node lease alone, so a lone bootstrap node is ready too.
 
 **Using the token.**
@@ -1266,6 +1269,12 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 21: lease safety fixes**
+
+- **Leader state:** keyed by replica and term, and rebuilt on first use in each term, instead of by a leadership watcher (see [Node leases](#node-leases)). A request served by a new leader before its watcher ran found no state, judged every lease expired, and granted a held lease to another process.
+- **Release:** clears the leader's renewal record only for the token it names (see [Leases](#leases)). A late release of an old token erased the current holder's renewals, so the leader judged the lease expired a TTL after its grant rather than after its last renewal.
+- **Tests:** both were found by the drift and pause simulation, 4 times in 180 runs and once in 300.
 
 **Revision 20: deployment kit**
 

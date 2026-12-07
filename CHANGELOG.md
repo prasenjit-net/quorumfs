@@ -32,6 +32,12 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ### Fixed
 
+- Two processes could hold the same lease at once:
+  - a new control leader could serve a `lead` request before it had set up its lease
+    table, judge the held lease expired, and grant it again at once;
+  - a late `release()` of an old token (a retry whose first reply was lost) erased the
+    current holder's renewals on the leader, which then granted the lease again a TTL
+    after its grant even though its holder had kept renewing it.
 - Building with any extension feature failed on Rust 1.99 ("queries overflow the depth
   limit"). The facade raises its recursion limit to 256.
 - `quorumfs_raft_elections_total` missed a group's first election when the node was busy
