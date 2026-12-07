@@ -934,6 +934,7 @@ Wire and log encodings use postcard, which is not self-describing, so compatibil
 - **Partition hash:** the key-to-partition hash and its seed never change within a major version; changing them would move every cache key.
 - **Snapshot formats:** snapshot streams and sink snapshots start with a format version, and readers support the current and previous formats. Control snapshots version each extension section separately.
 - **Supported upgrades:** rolling upgrades between adjacent minor versions (N ↔ N+1) within a profile. Features new in N+1 activate only once no N node remains.
+- **Tested against the last release:** CI builds the last release from crates.io next to the current tree (`compat/`, a workspace of its own) and upgrades a three-node cluster of it one node at a time, over real QUIC, with a KV namespace, a cache and a named lease. After every step the data is all there, the cluster is fully replicated, the lease has one holder and its fencing tokens rise.
 
 As built (M10): protocol 2 is the first raise. It brings forced control recovery, sink restores (`Restore` and `Adopt` store entries), store deletion tombstones, control snapshot format 2 (the core records recoveries) and store section format 2. The control leader raises `active_proto` to the highest version every gossip member speaks, and refuses a Raft id to a node whose range doesn't include the active version. A new cluster starts at the newest version its bootstrap node speaks, so a cluster that must admit older nodes is bootstrapped by one of them. `ApplyContext` carries `active_proto`, so apply behavior that older nodes lack (tombstones) waits for it; `ControlExtension::snapshot_format(proto)` and `snapshot(proto)` write a section every node speaking `proto` can read. Sink blobs start with a magic and a format version (1).
 
@@ -1269,6 +1270,7 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 **Revision 19: testing beyond the fixed seeds**
 
 - **Random seeds:** a nightly job runs the simulation and model tests with random seeds (see [Testing strategy](#testing-strategy)).
+- **Upgrades:** CI tests a rolling upgrade from the last release (see [Compatibility and upgrades](#compatibility-and-upgrades)).
 
 **Revision 18: certificates and discovery features**
 

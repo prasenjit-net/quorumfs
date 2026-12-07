@@ -141,3 +141,67 @@ jobs:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-features --locked
+
+  coverage:
+    # Line coverage of the workspace's tests (cargo-llvm-cov), summarised on the run page
+    # and kept as an LCOV artifact. SonarCloud imports it only with CI-based analysis,
+    # which is off: set the repository variable SONAR_CI_ANALYSIS to "true" (and the
+    # SONAR_TOKEN secret) after turning automatic analysis off in SonarCloud.
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # SonarCloud reads the history to tell new code from old.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: coverage
+      # The testkit is test support, not shipped code; leave it out of the figures.
+      - run: |
+          cargo llvm-cov --workspace --all-features --locked \
+            --ignore-filename-regex 'quorumfs-testkit/' --lcov --output-path lcov.info
+          {
+            echo '## Line coverage'
+            echo '```'
+            cargo llvm-cov report --ignore-filename-regex 'quorumfs-testkit/' --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lcov
+          path: lcov.info
+      - if: vars.SONAR_CI_ANALYSIS == 'true'
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  compat:
+    # A rolling upgrade from the last release on crates.io to this tree, over real QUIC
+    # (compat/tests/upgrade.rs). compat/ is a workspace of its own, so the main one never
+    # holds two packages named quorumfs.
+    name: upgrade from the last release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: compat
+      - run: cargo fmt --manifest-path compat/Cargo.toml --check
+      # Not --locked: compat/Cargo.lock follows the main workspace's dependency changes
+      # without its own pull requests.
+      - run: cargo clippy --manifest-path compat/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path compat/Cargo.toml
