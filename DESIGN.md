@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 7, 2026 · @PP · Revision 21 (see [Revision history](#revision-history))
+Dec 7, 2026 · @PP · Revision 22 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -624,6 +624,10 @@ The control leader runs placement, repair, `leave()` hand-offs, `force_recover`,
 - **Retry:** apply checks the placement again. If it no longer fits, which only happens after a control-leader change, the leader plans again.
 
 **Starting a group.** Each node pulls the store table from the control leader, as cache nodes do, and starts a replica for every record that names it. The voter with the lowest Raft id initializes the group with every voter, once it knows their addresses; the others wait for the leader to reach them.
+
+- **Initializer lost:** if that voter stops before reaching the others, they hold no membership and can't elect a leader, so nothing could carry out the change that replaces it. Once the record holds such a change, the lowest remaining voter initializes the group instead, with the same voters. The replaced voter's address may be gone from gossip by then; its gossip address stands in, since it is being removed.
+- **Safety:** both initializers name the same voters, so the quorums are the same and only one leader can win. A voter the first initializer did reach has a log, and openraft refuses to initialize it again, so it just follows.
+- **Limit:** a voter that voted for the lost initializer but got no log from it counts as initialized too. If that happens to the lowest remaining voter, the namespace stays stuck until `force_recover`. The window is one round trip.
 
 **Routing.** Each node's store service runs on transport service 5.
 
@@ -1269,6 +1273,10 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
 
 ## Revision history
+
+**Revision 22: namespace groups form without their first voter**
+
+- **Starting a group:** when a new namespace's initializing voter stops before reaching the others, the lowest remaining voter initializes the group once a change replaces the lost one (see [Replicated namespaces](#replicated-namespaces)). Before, the group never formed, so no leader could carry out the change, and the namespace stayed stuck. The nightly random-seed run found this. Having every voter initialize instead was tried and rejected: each writes its own first log entry, and the groups churned through elections.
 
 **Revision 21: lease safety fixes**
 

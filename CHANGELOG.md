@@ -32,6 +32,9 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ### Fixed
 
+- A new KV namespace or volume could never form, or replace a lost replica, if the
+  replica that started its Raft group stopped before reaching the others. Once the lost
+  replica is being replaced, the next one starts the group instead.
 - Two processes could hold the same lease at once:
   - a new control leader could serve a `lead` request before it had set up its lease
     table, judge the held lease expired, and grant it again at once;

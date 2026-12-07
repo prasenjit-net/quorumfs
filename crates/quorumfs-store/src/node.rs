@@ -1091,6 +1091,28 @@ fn unexpected(response: Response) -> StoreError {
     }
 }
 
+/// The voter a change of `record` removes, if one is under way.
+fn replacing(record: &NamespaceRecord) -> Option<RaftNodeId> {
+    record
+        .change
+        .as_ref()
+        .filter(|c| !c.abandoned)
+        .and_then(|c| c.remove)
+}
+
+/// The voter that initializes a new namespace's group: the lowest-id one, or the lowest
+/// other one once a change replaces it. A first voter that stopped before reaching the
+/// others leaves them with no membership, so no leader, and without this no change could
+/// ever replace it.
+fn initializer(record: &NamespaceRecord) -> Option<RaftNodeId> {
+    let removed = replacing(record);
+    record
+        .voters
+        .keys()
+        .copied()
+        .find(|id| Some(*id) != removed)
+}
+
 impl<T: Transport> Inner<T> {
     fn view(&self) -> Arc<StoreTable> {
         self.view.borrow().clone()
@@ -1977,7 +1999,7 @@ impl<T: Transport> Inner<T> {
                 }
             };
             if record.fresh
-                && record.voters.keys().next() == Some(&id)
+                && initializer(record) == Some(id)
                 && !replica.initialized.load(Ordering::Acquire)
             {
                 self.initialize(&replica, record).await;
@@ -2110,10 +2132,17 @@ impl<T: Transport> Inner<T> {
             replica.initialized.store(true, Ordering::Release);
             return;
         }
+        // A voter being replaced may be gone from gossip. Its address doesn't matter, as
+        // long as every initializer names the same voters.
+        let removed = replacing(record);
         let members: Option<BTreeMap<RaftNodeId, SocketAddr>> = record
             .voters
             .iter()
-            .map(|(id, p)| self.addr_of(p).map(|addr| (*id, addr)))
+            .map(|(id, p)| {
+                self.addr_of(p)
+                    .or_else(|| (Some(*id) == removed).then_some(p.addr))
+                    .map(|addr| (*id, addr))
+            })
             .collect();
         let Some(members) = members else {
             return;
