@@ -101,7 +101,8 @@ fn record(c: &SimCluster, name: &str) -> Option<NamespaceRecord> {
 }
 
 /// Wait until namespace `name` has all its replicas, on running nodes that run them, with
-/// no change in progress and matching state. Returns the record and the voters' nodes.
+/// a leader among them, no change in progress and matching state. Returns the record and
+/// the voters' nodes.
 async fn repaired(c: &SimCluster, name: &str) -> (NamespaceRecord, Vec<usize>) {
     let mut found = None;
     let ok = c
@@ -117,6 +118,10 @@ async fn repaired(c: &SimCluster, name: &str) -> (NamespaceRecord, Vec<usize>) {
             let Some(nodes) = nodes else {
                 return false;
             };
+            // Replicas of a group that never formed match too, all empty.
+            if !nodes.iter().any(|&i| c.store(i).leads(r.id)) {
+                return false;
+            }
             let states: Vec<(u64, u64)> = nodes
                 .iter()
                 .filter_map(|&i| c.store(i).replica_states().get(&r.id).copied())
@@ -300,6 +305,27 @@ async fn kill_restart_rounds_lose_no_acknowledged_write() {
     );
     assert!(replaced > 0 || rounds < 4, "no round replaced a replica");
     no_leaked_reservation(&c);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_namespace_forms_and_heals_when_its_first_voter_dies_at_once() {
+    let mut c = cluster(5, 73).await;
+    c.store(1)
+        .create("ns", NamespaceKind::Kv, spec(Duration::from_secs(4)))
+        .await
+        .unwrap();
+    // The lowest-id voter, stopped before its replica can reach the others: they must
+    // form the group without it, then replace it.
+    let created = record_now(&c, "ns");
+    let (_, first) = created.voters.first_key_value().unwrap();
+    let victim = node_running(&c, first).unwrap();
+    c.kill(victim);
+    let (healed, nodes) = repaired(&c, "ns").await;
+    assert!(!healed.is_voter(first), "{healed:?}");
+    let h = kv(&c, nodes[0], "ns").await;
+    h.put(b"k", Bytes::from_static(b"v")).await.unwrap();
+    let entry = h.get(b"k").await.unwrap().expect("written");
+    assert_eq!(entry.value, Bytes::from_static(b"v"));
 }
 
 #[tokio::test(start_paused = true)]

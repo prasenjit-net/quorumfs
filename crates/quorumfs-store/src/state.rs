@@ -35,7 +35,8 @@ pub struct NamespaceRecord {
     /// A change of voters in progress, if any: one at a time.
     pub change: Option<VoterChange>,
     /// Set from creation until the first change of voters: the lowest-id voter then
-    /// initializes the group. A replica added later never does.
+    /// initializes the group, or, once a change replaces it, the lowest other voter. A
+    /// replica added later never does.
     pub fresh: bool,
     /// After forced recovery: the voter that starts the new group from the survivor's
     /// state.
