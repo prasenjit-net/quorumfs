@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 repository = "https://github.com/prasenjit-net/quorumfs"
@@ -15,14 +15,14 @@ categories = ["network-programming", "database", "concurrency"]
 # Internal crates. Extensions depend on the core and never on each other (DESIGN.md, Crate layout).
 # Pinned exactly: they release in lockstep and only the facade's API is a semver promise,
 # so a patch release may change them freely. cargo-release rewrites the pins on a bump.
-quorumfs-membership = { path = "crates/quorumfs-membership", version = "=0.2.0" }
-quorumfs-transport = { path = "crates/quorumfs-transport", version = "=0.2.0" }
-quorumfs-raft = { path = "crates/quorumfs-raft", version = "=0.2.0" }
-quorumfs-control = { path = "crates/quorumfs-control", version = "=0.2.0" }
-quorumfs-store = { path = "crates/quorumfs-store", version = "=0.2.0" }
-quorumfs-kv = { path = "crates/quorumfs-kv", version = "=0.2.0" }
-quorumfs-volume = { path = "crates/quorumfs-volume", version = "=0.2.0" }
-quorumfs-cache = { path = "crates/quorumfs-cache", version = "=0.2.0" }
+quorumfs-membership = { path = "crates/quorumfs-membership", version = "=0.2.1" }
+quorumfs-transport = { path = "crates/quorumfs-transport", version = "=0.2.1" }
+quorumfs-raft = { path = "crates/quorumfs-raft", version = "=0.2.1" }
+quorumfs-control = { path = "crates/quorumfs-control", version = "=0.2.1" }
+quorumfs-store = { path = "crates/quorumfs-store", version = "=0.2.1" }
+quorumfs-kv = { path = "crates/quorumfs-kv", version = "=0.2.1" }
+quorumfs-volume = { path = "crates/quorumfs-volume", version = "=0.2.1" }
+quorumfs-cache = { path = "crates/quorumfs-cache", version = "=0.2.1" }
 
 # Pinned exactly (M0): the design depends on their trait and method names.
 foca = { version = "=2.0.0", default-features = false, features = ["std", "tracing", "postcard-codec"] }

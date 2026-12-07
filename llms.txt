@@ -7,7 +7,7 @@ Facts an agent needs first:
 - Add the crate with `quorumfs = { version = "0.2", features = [...] }`. Default features are empty, so a plain dependency gives the core only.
 - An extension needs both its cargo feature and `ClusterBuilder::with(Extension::...)` on every node. All nodes of a cluster must run the same set of extensions (the profile).
 - Exactly one node calls `bootstrap()`; every other node calls `join()`.
-- Every node needs a certificate from the cluster's CA, carrying the DNS name `quorumfs`. Load it with `TlsConfig::from_pem`. Without a PKI, the `certs` feature's `ClusterCa` makes the CA and certificates (on `main`, after 0.2.0). `quorumfs-testkit::TestCa` is not published.
+- Every node needs a certificate from the cluster's CA, carrying the DNS name `quorumfs`. Load it with `TlsConfig::from_pem`. Without a PKI, the `certs` feature's `ClusterCa` makes the CA and certificates (since 0.2.1). `quorumfs-testkit::TestCa` is not published.
 - `Error` and the event enums are `#[non_exhaustive]`, so every `match` on them needs a wildcard arm.
 
 ## Docs
