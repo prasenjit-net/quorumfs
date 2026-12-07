@@ -143,6 +143,9 @@ extensions and size their memory, and lists the metrics.
   restores every namespace from the sink.
 - **Upgrades:** nodes upgrade one at a time. The cluster switches to a newer protocol
   version only once every node speaks it.
+- **Deploying:** [`deploy/`](deploy/README.md) has a Dockerfile, a Docker Compose file and
+  a Kubernetes StatefulSet for a small demo app, with notes on how each setting fits
+  quorumfs.
 
 ## Design
 

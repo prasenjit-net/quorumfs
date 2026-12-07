@@ -159,11 +159,16 @@ enum Renew {
     Lease { name: String, token: u64 },
 }
 
-/// The leader's volatile state: rebuilt from scratch whenever this node becomes leader.
-/// Times are the leader's local clock.
+/// The leader's volatile state: rebuilt from scratch for every term this node leads, the
+/// first time it is read in that term (see [`Inner::leader_state`]). Times are the leader's
+/// local clock.
 #[derive(Default)]
 struct LeaderState {
-    /// When this node became leader; `None` while it isn't.
+    /// The replica and term this state belongs to: `None` while this node doesn't lead.
+    term: Option<(RaftNodeId, u64)>,
+    /// When this state was built, no earlier than this node became leader; `None` while it
+    /// doesn't lead. Every lease counts as renewed then, so none is judged expired before
+    /// its holder would judge it.
     since: Option<Duration>,
     /// When each process's node lease was last renewed through this leader.
     renewed: HashMap<ProcessId, Duration>,
@@ -827,8 +832,30 @@ impl<T: Transport> Control<T> {
 }
 
 impl<T: Transport> Inner<T> {
+    /// The leader's state for the term this node leads now; a default one, with no `since`,
+    /// while it doesn't lead.
+    ///
+    /// The state is keyed by replica and term, and rebuilt on the first read in a new one,
+    /// rather than by a task that watches for leadership. A watcher can run late: a request
+    /// served on a new leader before it ran would read no `since`, and judge every lease
+    /// expired. And a watch shows only the latest value: losing and regaining leadership
+    /// between two looks would keep renewal times from the earlier term, missing renewals
+    /// made through the leader in between.
     fn leader_state(&self) -> MutexGuard<'_, LeaderState> {
-        self.leader.lock().expect("leader state lock")
+        let group = self.group();
+        let term = group.leader_term().map(|term| (group.id(), term));
+        let mut state = self.leader.lock().expect("leader state lock");
+        if state.term != term {
+            *state = LeaderState {
+                term,
+                since: term.map(|_| self.clock.now()),
+                ..LeaderState::default()
+            };
+            if let Some((id, term)) = term {
+                tracing::info!(id, term, "became control leader");
+            }
+        }
+        state
     }
 
     /// This node's current control replica.
@@ -1158,7 +1185,18 @@ impl<T: Transport> Inner<T> {
                 };
                 match self.write(&entry).await {
                     Ok(ControlReply::Done | ControlReply::Rejected(_)) => {
-                        self.leader_state().lease_renewed.remove(&name);
+                        // Only this token's renewal: a late release of an older token, such
+                        // as a retry whose first reply was lost, must not erase the renewal
+                        // of the grant that replaced it, or the leader would judge that grant
+                        // expired while its holder still counts on it.
+                        let mut state = self.leader_state();
+                        if state
+                            .lease_renewed
+                            .get(&name)
+                            .is_some_and(|(renewed, _)| *renewed == token)
+                        {
+                            state.lease_renewed.remove(&name);
+                        }
                         Response::Released
                     }
                     Ok(other) => Response::Rejected(format!("unexpected reply {other:?}")),
@@ -1219,6 +1257,10 @@ impl<T: Transport> Inner<T> {
                     // The holder asking again (a retry, or a new `lead` after losing it) has
                     // ended its handles on the old token, so it may be replaced at once.
                     if r.holder != process {
+                        // Not the leader (or not yet): there's nothing to judge expiry by.
+                        if state.since.is_none() {
+                            return Response::Retry("not the control leader".into());
+                        }
                         let left = self.lease_left(&state, &name, &r, now);
                         if !left.is_zero() {
                             // Rounded up: zero would mean "now", and it isn't free yet.
@@ -1304,24 +1346,15 @@ impl<T: Transport> Inner<T> {
         }
     }
 
-    /// Reset the leader's volatile state whenever this node becomes leader.
+    /// Build the leader's state as soon as this node becomes leader, and drop it as soon as
+    /// it stops: [`leader_state`](Self::leader_state) would on its next read anyway, but
+    /// the leader's node-lease and repair timers start earlier this way.
     async fn track_leadership(self: Arc<Self>) {
         let mut groups = self.group.subscribe();
         let mut status = groups.borrow_and_update().watch();
-        let mut was_leader = false;
         loop {
-            let is_leader = status.borrow_and_update().is_leader;
-            if is_leader != was_leader {
-                let mut state = self.leader_state();
-                *state = LeaderState::default();
-                if is_leader {
-                    // Every lease counts as renewed now: never judge one expired before its
-                    // holder would.
-                    state.since = Some(self.clock.now());
-                    tracing::info!(id = self.group().id(), "became control leader");
-                }
-                was_leader = is_leader;
-            }
+            status.borrow_and_update();
+            drop(self.leader_state());
             tokio::select! {
                 changed = status.changed() => {
                     if changed.is_err() {

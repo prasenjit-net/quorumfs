@@ -12,6 +12,9 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ### Added
 
+- A deployment kit in `deploy/`: a Dockerfile, a Docker Compose file and a Kubernetes
+  StatefulSet for a demo node (`quorumfs-demo`, not published) with `/healthz`, `/readyz`,
+  `/metrics` and a KV API. CI builds the image and runs both setups.
 - `certs` feature: `ClusterCa` makes a cluster CA, loads it back from PEM and issues node
   certificates with the shared server name, so clusters without a PKI need no other tools.
   The new `gen-certs` example writes a CA and node certificate files.
@@ -29,6 +32,12 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ### Fixed
 
+- Two processes could hold the same lease at once:
+  - a new control leader could serve a `lead` request before it had set up its lease
+    table, judge the held lease expired, and grant it again at once;
+  - a late `release()` of an old token (a retry whose first reply was lost) erased the
+    current holder's renewals on the leader, which then granted the lease again a TTL
+    after its grant even though its holder had kept renewing it.
 - Building with any extension feature failed on Rust 1.99 ("queries overflow the depth
   limit"). The facade raises its recursion limit to 256.
 - `quorumfs_raft_elections_total` missed a group's first election when the node was busy

@@ -1,0 +1,30 @@
+[package]
+name = "quorumfs-demo"
+description = "A quorumfs node with an HTTP API, for the Docker and Kubernetes examples in deploy/."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/prasenjit-net/quorumfs"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# A workspace of its own: in the main one, its `kv` feature would be switched on in every
+# feature set CI tests.
+[workspace]
+
+[[bin]]
+name = "quorumfs-demo"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+quorumfs = { path = "../../crates/quorumfs", features = ["kv", "certs"] }
+serde_json = "1"
+tokio = { version = "1.43", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"

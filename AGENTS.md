@@ -38,6 +38,7 @@ Other places:
 
 - `crates/quorumfs/tests/` holds real-network facade tests on localhost.
 - `crates/quorumfs/examples/` holds runnable examples, each run in CI.
+- `deploy/` holds the deployment kit (Dockerfile, Docker Compose, Kubernetes) for the demo node in `deploy/demo/`, an unpublished Cargo workspace of its own (in the main one, its `kv` feature would be on in every feature set). Check it with `cargo clippy --manifest-path deploy/demo/Cargo.toml --all-targets -- -D warnings`. `ci/deploy-smoke.sh compose|kind` tests it against an image built with `docker build -f deploy/Dockerfile -t quorumfs-demo:local .`.
 - `compat/` is a separate Cargo workspace that tests a rolling upgrade from the last release on crates.io (`quorumfs-previous`) to this tree. Run it with `cargo test --manifest-path compat/Cargo.toml`. After each release, bump `quorumfs-previous` to it.
 - `docs/diagrams/` holds the SVG diagrams used by `DESIGN.md`.
 - `ci/` holds the CI scripts.

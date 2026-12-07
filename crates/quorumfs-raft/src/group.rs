@@ -387,6 +387,14 @@ impl<S: StateMachine> Group<S> {
             })
     }
 
+    /// The term this node leads in, or `None` if it doesn't lead. Read from the Raft core's
+    /// own metrics, so it is never behind [`status`](Self::status).
+    pub fn leader_term(&self) -> Option<u64> {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        (m.state == ServerState::Leader).then_some(m.current_term)
+    }
+
     /// The membership and leadership as this node last saw them.
     pub fn status(&self) -> GroupStatus {
         self.status.borrow().clone()
