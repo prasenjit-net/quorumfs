@@ -66,6 +66,10 @@
 //! # Ok(()) }
 //! ```
 
+// Laying out the extensions' async calls (`Kv::get`, say) goes deeper than the default
+// query limit of 128 on some compilers: Rust 1.99 fails to build any extension feature.
+#![recursion_limit = "256"]
+
 #[cfg(feature = "cache")]
 mod cache;
 mod cluster;

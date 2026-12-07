@@ -29,6 +29,8 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ### Fixed
 
+- Building with any extension feature failed on Rust 1.99 ("queries overflow the depth
+  limit"). The facade raises its recursion limit to 256.
 - `quorumfs_raft_elections_total` missed a group's first election when the node was busy
   enough that the election finished before its metrics watcher first ran.
 
