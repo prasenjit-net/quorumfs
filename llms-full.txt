@@ -9,7 +9,7 @@
 >
 > This file covers the whole public API of the `quorumfs` crate, with defaults, errors, patterns and pitfalls. It is written for agents that generate code using the crate. To work on the repository itself, read `AGENTS.md`. The authoritative design document is `DESIGN.md` in the repository.
 
-Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quorumfs. Everything below matches version 0.2.0, except items marked *after 0.2.0*, which are on `main` and ship in the next release.
+Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quorumfs. Everything below matches version 0.2.1.
 
 ---
 
@@ -43,7 +43,7 @@ bytes = "1" # only if you name Bytes yourself; the API takes `impl Into<Bytes>`
 | `kv` | `Cluster::kv/open_kv`, `Kv`, `KvConfig`, `Txn`, `Compare`, `Op`, watches. |
 | `volumes` | `Cluster::volume/open_volume`, `Volume`, `VolumeConfig`, `FsWatch`. |
 | `cache` | `Cluster::cache/open_cache/delete_cache`, `Cache`, `CacheConfig`, `NearCache`. |
-| `certs` | `ClusterCa` and `NodeCert`: a cluster CA that issues node certificates (*after 0.2.0*). |
+| `certs` | `ClusterCa` and `NodeCert`: a cluster CA that issues node certificates (since 0.2.1). |
 | `dev-insecure` | `TlsConfig::insecure_self_signed()`, for local development only. |
 | `k8s`, `mdns` | Reserved for Kubernetes API and LAN discovery. **They add nothing yet.** For Kubernetes, use `Discovery::Dns` on a headless service. |
 
@@ -129,7 +129,7 @@ pub enum Discovery {
 - `TlsConfig::insecure_self_signed() -> Result<TlsConfig, TransportError>`, with feature `dev-insecure` only. It does no peer verification, so anyone who can reach the port joins the data plane. Never use it in production.
 - `quorumfs-testkit::TestCa` (used by the repository's tests) is **not published to crates.io**, so code outside this repository cannot use it.
 
-### `ClusterCa` (feature `certs`, *after 0.2.0*)
+### `ClusterCa` (feature `certs`, since 0.2.1)
 
 For clusters without a PKI of their own. Make the CA once, keep its certificate and key in a secret store, and issue each node a certificate.
 

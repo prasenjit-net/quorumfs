@@ -10,6 +10,8 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-07
+
 ### Added
 
 - A deployment kit in `deploy/`: a Dockerfile, a Docker Compose file and a Kubernetes
@@ -82,5 +84,6 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
   node speaks it.
 
 <!-- next-url -->
+[0.2.1]: https://github.com/prasenjit-net/quorumfs/releases/tag/v0.2.1
 [0.2.0]: https://github.com/prasenjit-net/quorumfs/releases/tag/v0.2.0
 [0.1.1]: https://github.com/prasenjit-net/quorumfs/releases/tag/v0.1.1
