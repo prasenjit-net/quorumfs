@@ -8,9 +8,10 @@
 
 Embeddable clustering for Rust apps. Link one crate, and your app's instances find each
 other, elect leaders with fencing tokens, and, if you want, share replicated key-value
-data, files and a distributed cache. No external servers to run.
+data, files and a distributed cache, and send each other notifications. No external
+servers to run.
 
-> **Status: early release.** Every milestone of [`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) (M0–M11) is done.
+> **Status: early release.** Every milestone of [`DESIGN.md`](https://github.com/prasenjit-net/quorumfs/blob/main/DESIGN.md) (M0–M12) is done.
 > Until 1.0, expect the API to change between minor versions.
 
 ![The clustering core with three optional extensions](https://raw.githubusercontent.com/prasenjit-net/quorumfs/main/docs/diagrams/01-core-and-extensions.svg)
@@ -27,13 +28,15 @@ Every app gets the **core**:
   of `name`. Every grant carries a token higher than any before it, even across forced
   recovery, so external systems can turn away a stale leader.
 
-Cargo features add **extensions**, chosen per cluster at bootstrap:
+Cargo features add **extensions**, chosen per cluster at bootstrap, and notifications, turned
+on per node:
 
 | Feature | Adds |
 | --- | --- |
 | `kv` | Replicated key-value namespaces: versions, compare-and-set, transactions, ranges, watches, lease-fenced writes, three read modes. |
 | `volumes` | Replicated volumes with a small file API: write, read, append, rename, delete, list, watch, conditional and fenced writes. |
 | `cache` | A partitioned in-memory cache: per-cache replicas, TTLs, eviction, compare-and-set, and an optional near cache on every node. |
+| `notifications` | Best-effort notifications between nodes: one-to-one (work for one subscriber) or one-to-many, with a TTL and attribute filters. Per node, not part of the profile. |
 | `certs` | `ClusterCa`: a cluster CA that issues node certificates, for clusters without a PKI of their own. |
 | `dev-insecure` | Self-signed TLS, for local development only. |
 
@@ -114,6 +117,7 @@ cargo run -p quorumfs --example leader-job --features certs          # leases an
 cargo run -p quorumfs --example config-store --features kv,certs     # KV with watches, CAS, transactions
 cargo run -p quorumfs --example session-cache --features cache,certs # cache with near cache and TTLs
 cargo run -p quorumfs --example three-nodes --all-features           # KV, volumes and a cache together
+cargo run -p quorumfs --example work-hints --features notifications,certs # jobs and hints as notifications
 ```
 
 Every node needs a certificate from the cluster's CA. Without a PKI of your own, the

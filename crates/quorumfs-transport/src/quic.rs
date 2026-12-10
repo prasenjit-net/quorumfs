@@ -118,33 +118,49 @@ impl QuicTransport {
         Ok(conn)
     }
 
+    /// Send a request and read its response, setting `sent` once `finish()` returns.
+    /// Failures before that are `Unreachable`: the peer dispatches a request only once it
+    /// has read the whole body, up to the end of the stream, which `finish()` sends.
+    /// Failures after it are `Lost`.
     async fn request_once(
         &self,
         to: SocketAddr,
         service: ServiceId,
         body: Bytes,
+        sent: &mut bool,
     ) -> Result<Bytes, TransportError> {
         let conn = self.connection(to).await?;
         let unreachable = |e: &dyn std::fmt::Display| TransportError::Unreachable(e.to_string());
-        let (mut send, recv) = conn.open_bi().await.map_err(|e| unreachable(&e))?;
-        send.write_all(&[FRAME_V1, service.0])
+        let (send, recv) = conn.open_bi().await.map_err(|e| unreachable(&e))?;
+        let mut send = Unfinished(Some(send));
+        send.stream()
+            .write_all(&[FRAME_V1, service.0])
             .await
             .map_err(|e| unreachable(&e))?;
-        send.write_all(&body).await.map_err(|e| unreachable(&e))?;
+        send.stream()
+            .write_all(&body)
+            .await
+            .map_err(|e| unreachable(&e))?;
         send.finish().map_err(|e| unreachable(&e))?;
+        *sent = true;
         read_response(recv, service).await
     }
 
+    /// Send a stream and read its response, setting `sent` once `finish()` returns, as
+    /// [`request_once`](Self::request_once) does.
     async fn stream_once(
         &self,
         to: SocketAddr,
         service: ServiceId,
         mut frames: mpsc::Receiver<Bytes>,
+        sent: &mut bool,
     ) -> Result<Bytes, TransportError> {
         let conn = self.connection(to).await?;
         let unreachable = |e: &dyn std::fmt::Display| TransportError::Unreachable(e.to_string());
-        let (mut send, recv) = conn.open_bi().await.map_err(|e| unreachable(&e))?;
-        send.write_all(&[FRAME_STREAM, service.0])
+        let (send, recv) = conn.open_bi().await.map_err(|e| unreachable(&e))?;
+        let mut send = Unfinished(Some(send));
+        send.stream()
+            .write_all(&[FRAME_STREAM, service.0])
             .await
             .map_err(|e| unreachable(&e))?;
         while let Some(frame) = frames.recv().await {
@@ -152,17 +168,48 @@ impl QuicTransport {
                 .ok()
                 .filter(|len| *len as usize <= MAX_MESSAGE_BYTES)
                 .ok_or(TransportError::TooLarge)?;
-            send.write_all(&len.to_be_bytes())
+            send.stream()
+                .write_all(&len.to_be_bytes())
                 .await
                 .map_err(|e| unreachable(&e))?;
-            send.write_chunk(frame).await.map_err(|e| unreachable(&e))?;
+            send.stream()
+                .write_chunk(frame)
+                .await
+                .map_err(|e| unreachable(&e))?;
         }
         send.finish().map_err(|e| unreachable(&e))?;
+        *sent = true;
         read_response(recv, service).await
     }
 }
 
-/// Read a response: `[status, body…]`.
+/// A request's send stream until it is finished. Dropped before that (an error, or the
+/// deadline), it is reset: quinn finishes a dropped stream, which would hand the peer a
+/// request cut short as if it were whole, and break `Unreachable`'s promise that the
+/// peer never handled it.
+struct Unfinished(Option<quinn::SendStream>);
+
+impl Unfinished {
+    fn stream(&mut self) -> &mut quinn::SendStream {
+        self.0.as_mut().expect("not finished yet")
+    }
+
+    /// Finish the stream: the peer may handle the request from now on.
+    fn finish(mut self) -> Result<(), quinn::ClosedStream> {
+        self.0.take().expect("not finished yet").finish()
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(send) = &mut self.0 {
+            let _ = send.reset(0u32.into());
+        }
+    }
+}
+
+/// Read a response: `[status, body…]`. The request was fully sent, so a failure here is
+/// [`TransportError::Lost`]: the peer may have handled it.
 async fn read_response(
     mut recv: quinn::RecvStream,
     service: ServiceId,
@@ -170,7 +217,7 @@ async fn read_response(
     let response = recv
         .read_to_end(MAX_MESSAGE_BYTES + 1)
         .await
-        .map_err(|e| TransportError::Unreachable(e.to_string()))?;
+        .map_err(|e| TransportError::Lost(e.to_string()))?;
     let (&status, body) = response
         .split_first()
         .ok_or_else(|| TransportError::Protocol("empty response".into()))?;
@@ -180,6 +227,16 @@ async fn read_response(
         status::DROPPED => Err(TransportError::Dropped),
         status::OVERLOADED => Err(TransportError::Overloaded),
         other => Err(TransportError::Protocol(format!("unknown status {other}"))),
+    }
+}
+
+/// The error for a deadline that passed: [`TransportError::Timeout`] (outcome unknown) once
+/// the request was fully sent, else [`TransportError::Unreachable`] (never handled).
+fn timed_out(sent: bool) -> TransportError {
+    if sent {
+        TransportError::Timeout
+    } else {
+        TransportError::Unreachable("timed out before the request was sent".into())
     }
 }
 
@@ -216,10 +273,14 @@ impl Transport for QuicTransport {
         if body.len() > MAX_MESSAGE_BYTES {
             return Err(TransportError::TooLarge);
         }
-        let result = tokio::time::timeout(timeout, self.request_once(to, service, body))
+        let mut sent = false;
+        let result = tokio::time::timeout(timeout, self.request_once(to, service, body, &mut sent))
             .await
-            .unwrap_or(Err(TransportError::Timeout));
-        if matches!(result, Err(TransportError::Unreachable(_))) {
+            .unwrap_or_else(|_| Err(timed_out(sent)));
+        if matches!(
+            result,
+            Err(TransportError::Unreachable(_) | TransportError::Lost(_))
+        ) {
             // Forget a failed connection so the next request dials again.
             let mut pool = self.inner.connections.lock().expect("pool lock");
             if pool.get(&to).is_some_and(|c| c.close_reason().is_some()) {
@@ -240,10 +301,15 @@ impl Transport for QuicTransport {
         frames: mpsc::Receiver<Bytes>,
         timeout: Duration,
     ) -> Result<Bytes, TransportError> {
-        let result = tokio::time::timeout(timeout, self.stream_once(to, service, frames))
-            .await
-            .unwrap_or(Err(TransportError::Timeout));
-        if matches!(result, Err(TransportError::Unreachable(_))) {
+        let mut sent = false;
+        let result =
+            tokio::time::timeout(timeout, self.stream_once(to, service, frames, &mut sent))
+                .await
+                .unwrap_or_else(|_| Err(timed_out(sent)));
+        if matches!(
+            result,
+            Err(TransportError::Unreachable(_) | TransportError::Lost(_))
+        ) {
             let mut pool = self.inner.connections.lock().expect("pool lock");
             if pool.get(&to).is_some_and(|c| c.close_reason().is_some()) {
                 pool.remove(&to);

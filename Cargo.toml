@@ -23,6 +23,7 @@ quorumfs-store = { path = "crates/quorumfs-store", version = "=0.2.1" }
 quorumfs-kv = { path = "crates/quorumfs-kv", version = "=0.2.1" }
 quorumfs-volume = { path = "crates/quorumfs-volume", version = "=0.2.1" }
 quorumfs-cache = { path = "crates/quorumfs-cache", version = "=0.2.1" }
+quorumfs-notify = { path = "crates/quorumfs-notify", version = "=0.2.1" }
 
 # Pinned exactly (M0): the design depends on their trait and method names.
 foca = { version = "=2.0.0", default-features = false, features = ["std", "tracing", "postcard-codec"] }

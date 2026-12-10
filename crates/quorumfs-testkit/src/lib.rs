@@ -5,6 +5,7 @@
 //! - [`SimClock`]: per-host clocks with drift, wall-clock steps and process pauses.
 //! - [`History`]: a recorder of invocations and results for invariant checks.
 //! - [`SimCluster`]: N membership nodes on one simulated network.
+//! - [`NotifyLog`]: publishes and receipts of notifications, with their checkers.
 //! - [`TestCa`]: throwaway certificates for real-network QUIC tests.
 //! - [`seed`]: fixed seeds, or seeds varied by `QUORUMFS_SEED` for nightly runs.
 //!
@@ -16,6 +17,7 @@ mod cluster;
 mod history;
 mod metrics;
 mod net;
+mod notify;
 mod rng;
 mod seed;
 mod tls;
@@ -25,5 +27,6 @@ pub use cluster::{ClusterOptions, DATA_PORT, GOSSIP_PORT, SIM_GOSSIP_KEY, SimClu
 pub use history::{Call, Entry, History};
 pub use metrics::Metrics;
 pub use net::{Faults, SimNetwork, SimSocket, SimTransport};
+pub use notify::{NotifyLog, Published, Receipt};
 pub use seed::{SEED_VAR, seed};
 pub use tls::{NodePem, TestCa};

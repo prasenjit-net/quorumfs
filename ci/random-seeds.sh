@@ -11,7 +11,7 @@ if ! [[ $minutes =~ ^[0-9]+$ ]]; then
   echo "minutes must be a whole number, not '$minutes'" >&2
   exit 2
 fi
-tests=(-p quorumfs-testkit -p quorumfs-store -p quorumfs-volume)
+tests=(-p quorumfs-testkit -p quorumfs-store -p quorumfs-volume -p quorumfs-notify)
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT

@@ -8,6 +8,7 @@
 //! | `kv` | Replicated key-value namespaces. |
 //! | `volumes` | Replicated volumes with a file API. |
 //! | `cache` | A partitioned in-memory cache with an optional near cache. |
+//! | `notifications` | Small, best-effort notifications between nodes, one-to-one or one-to-many, to subscriptions that filter on attributes. Not part of the profile: each node turns them on with [`ClusterBuilder::notification_memory`]. |
 //! | `certs` | `ClusterCa`: a cluster CA that issues node certificates, for deployments without a PKI of their own. |
 //! | `dev-insecure` | Self-signed TLS for local development. |
 //! | `k8s`, `mdns` | Reserved for Kubernetes API and LAN discovery; they add nothing yet. Use [`Discovery::Dns`] with a headless service on Kubernetes. |
@@ -26,6 +27,8 @@
 //!   that external systems can check.
 //! - With the extensions: `Cluster::kv`, `Cluster::volume` and `Cluster::cache` create or
 //!   open a store, usable from any node.
+//! - With `notifications`: `Cluster::notifications` publishes to a name and subscribes to
+//!   it.
 //! - [`Cluster::health`] is a readiness probe and reports under-replicated namespaces and
 //!   partitions. [`Cluster::leave`] hands this node's duties to others before it stops.
 //! - [`guide::metrics`] lists the metrics quorumfs records through the `metrics` crate.
@@ -79,6 +82,8 @@ pub mod guide;
 #[cfg(feature = "kv")]
 mod kv;
 mod lease;
+#[cfg(feature = "notifications")]
+mod notify;
 mod observe;
 mod runtime;
 #[cfg(any(feature = "kv", feature = "volumes"))]
@@ -99,6 +104,10 @@ pub use kv::{
     Cmp, Compare, Kv, KvConfig, KvEntry, KvEvent, KvPage, KvWatch, Op, OpResult, Txn, TxnResult,
 };
 pub use lease::{FencingToken, Lease};
+#[cfg(feature = "notifications")]
+pub use notify::{
+    Delivery, Filter, Notification, NotificationId, Notifications, Received, Subscription,
+};
 pub use quorumfs_membership::{Discovery, Extension, Member, NodeId, NodeMeta, ProcessId, Profile};
 pub use quorumfs_transport::TlsConfig;
 #[cfg(feature = "certs")]

@@ -10,6 +10,29 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+### Added
+
+- `notifications` feature: best-effort notifications between nodes, through
+  `Cluster::notifications()`. A one-to-one notification goes to exactly one matching
+  subscription, for handing out work. A one-to-many notification goes to every matching
+  subscription, including later ones, until its TTL ends. Delivery is at most once, with
+  attribute filters (`Filter`), TTLs up to an hour and payloads up to 64 KiB. Each node
+  turns notifications on for itself with `ClusterBuilder::notification_memory`; they are
+  not part of the profile. New `Error::Overloaded`, metrics `quorumfs_notifications_*`,
+  and a `work-hints` example. The engine is the new `quorumfs-notify` crate.
+
+### Changed
+
+- The transport tells a request that was never fully sent (`TransportError::Unreachable`,
+  now also when the deadline passes before it is sent) from one whose response was lost
+  (the new `TransportError::Lost`), which notifications need. Both reach apps only inside
+  `Error::Transport`.
+
+### Fixed
+
+- A QUIC request whose deadline passed while it was still being written is reset instead
+  of finished, so the peer never handles a request cut short.
+
 ## [0.2.1] - 2026-12-07
 
 ### Added

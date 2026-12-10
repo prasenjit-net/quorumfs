@@ -11,9 +11,12 @@ cluster: every node of a cluster must run the same set, its **profile**.
 | Small, important state: config, feature flags, job queues, coordination | KV namespaces: [`Kv`](crate::Cluster::kv) | `kv` |
 | Files: uploads, reports, append-only logs, blobs up to a few MiB per write | volumes: [`Volume`](crate::Cluster::volume) | `volumes` |
 | Fast shared reads of data you can rebuild: sessions, computed results, rate limits | the cache: [`Cache`](crate::Cluster::cache) | `cache` |
+| Telling other nodes something now: work for one of them, hints for all | notifications: [`Notifications`](crate::Cluster::notifications) | `notifications` |
 
 A plain dependency builds the core only. A cluster can run any combination of the three
-extensions.
+extensions. Notifications aren't an extension: they hold no replicated state, and each
+node turns them on for itself with
+[`notification_memory`](crate::ClusterBuilder::notification_memory).
 
 # How they compare
 
@@ -40,6 +43,24 @@ Rules of thumb:
 - **Keys or files?** Both live in the same store and share its memory budget. Use a
   volume for byte content read and written whole or appended to, and KV for structured
   values with versions, transactions and range scans.
+
+# Watch or notification?
+
+A KV or volume watch and a notification both tell other nodes about something. They
+promise different things:
+
+| | Watch | Notification |
+| --- | --- | --- |
+| Lost when | Never silently, while the namespace keeps a majority: a watcher that falls behind gets a `Resync` and re-reads | Its publisher stops before delivering it, its subscriber stops with it buffered, a response is lost, or its TTL ends |
+| Delivered | To every watcher, in commit order | One-to-one: to exactly one matching subscription, at most once. One-to-many: to every matching subscription, at most once each, in publish order per publisher |
+| Costs | A Raft write per change, replicated and kept | One message per subscriber, held only in the publisher's memory |
+| Selects by | Key or path prefix | Name, and a filter on attributes |
+
+Use a watch when the change itself is the state: config, a job queue that must not lose
+a job. Use a notification when losing one now and then is fine and speed matters: cache
+warm-up hints, work that is retried anyway, a nudge to re-read a namespace. A common
+pattern keeps the state in a namespace and sends a notification to make others look
+sooner.
 
 # Switching them on
 

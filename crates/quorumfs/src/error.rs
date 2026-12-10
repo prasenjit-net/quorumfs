@@ -54,10 +54,18 @@ pub enum Error {
     #[cfg(feature = "cache")]
     #[error("not enough cache memory on the nodes")]
     NotEnoughCapacity,
-    /// The key plus value is larger than the cache's `max_entry_bytes`, or a write's data
-    /// is larger than the namespace's `max_write_bytes`.
-    #[cfg(any(feature = "cache", feature = "kv", feature = "volumes"))]
-    #[error("larger than the cache's max_entry_bytes or the namespace's max_write_bytes")]
+    /// The key plus value is larger than the cache's `max_entry_bytes`, a write's data is
+    /// larger than the namespace's `max_write_bytes`, or a notification's payload or
+    /// attributes are over their limits.
+    #[cfg(any(
+        feature = "cache",
+        feature = "kv",
+        feature = "volumes",
+        feature = "notifications"
+    ))]
+    #[error(
+        "larger than the cache's max_entry_bytes, the namespace's max_write_bytes or a notification's limits"
+    )]
     TooLarge,
     /// No cache or namespace by that name.
     #[cfg(any(feature = "cache", feature = "kv", feature = "volumes"))]
@@ -117,6 +125,25 @@ pub enum Error {
     /// A socket or runtime error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// This node's notification limits are full: `publish` found its
+    /// `notification_memory` full, or `subscribe` found it holding 256 subscriptions.
+    #[cfg(feature = "notifications")]
+    #[error("this node's notification memory or subscriptions are full")]
+    Overloaded,
+}
+
+#[cfg(feature = "notifications")]
+impl From<quorumfs_notify::NotifyError> for Error {
+    fn from(e: quorumfs_notify::NotifyError) -> Self {
+        use quorumfs_notify::NotifyError;
+        match e {
+            NotifyError::Config(msg) => Error::Config(msg),
+            NotifyError::TooLarge => Error::TooLarge,
+            NotifyError::Overloaded => Error::Overloaded,
+            // Shutdown, and anything newer.
+            _ => Error::Shutdown,
+        }
+    }
 }
 
 impl From<TransportError> for Error {
