@@ -13,5 +13,5 @@ description = "Upgrade test: the last release of quorumfs and this tree in one c
 
 [dev-dependencies]
 quorumfs = { path = "../crates/quorumfs", features = ["kv", "cache", "certs"] }
-quorumfs-previous = { package = "quorumfs", version = "=0.2.1", features = ["kv", "cache"] }
+quorumfs-previous = { package = "quorumfs", version = "=0.2.2", features = ["kv", "cache"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
