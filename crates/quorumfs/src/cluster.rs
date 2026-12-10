@@ -50,6 +50,8 @@ pub struct ClusterBuilder {
     snapshot_sink: Option<Arc<dyn quorumfs_store::SnapshotSink>>,
     #[cfg(any(feature = "kv", feature = "volumes"))]
     snapshot_every: Duration,
+    #[cfg(feature = "notifications")]
+    notification_memory: Option<u64>,
 }
 
 impl fmt::Debug for ClusterBuilder {
@@ -122,6 +124,8 @@ impl ClusterBuilder {
             snapshot_sink: None,
             #[cfg(any(feature = "kv", feature = "volumes"))]
             snapshot_every: Duration::from_secs(30),
+            #[cfg(feature = "notifications")]
+            notification_memory: None,
         }
     }
 
@@ -148,6 +152,19 @@ impl ClusterBuilder {
     #[cfg(any(feature = "kv", feature = "volumes"))]
     pub fn store_memory(mut self, bytes: u64) -> Self {
         self.store_memory = Some(bytes);
+        self
+    }
+
+    /// Turn notifications on for this node, holding up to `bytes` of the notifications it
+    /// publishes until they are delivered or expire: their payloads, attributes and
+    /// names, plus 256 bytes each. A publish past it fails with [`Error::Overloaded`].
+    ///
+    /// Notifications are per node, not part of the profile: nodes with and without them
+    /// share a cluster, and a node without them returns [`Error::NotEnabled`] from
+    /// [`Cluster::notifications`]. Unset by default.
+    #[cfg(feature = "notifications")]
+    pub fn notification_memory(mut self, bytes: u64) -> Self {
+        self.notification_memory = Some(bytes);
         self
     }
 
@@ -368,6 +385,16 @@ impl ClusterBuilder {
         } else {
             None
         };
+        #[cfg(feature = "notifications")]
+        let notify_settings = match self.notification_memory {
+            Some(0) => {
+                return Err(Error::Config(
+                    "notification_memory must be above zero".into(),
+                ));
+            }
+            Some(bytes) => Some(quorumfs_notify::NotifySettings::new(bytes)),
+            None => None,
+        };
         let handshake = Handshake {
             cluster_id: cluster_id.clone(),
             profile: profile.bits(),
@@ -430,6 +457,26 @@ impl ClusterBuilder {
                 .await
                 .inspect_err(|_| raft_server.abort())?;
                 let control = Arc::new(control);
+                #[cfg(feature = "notifications")]
+                let notify = match notify_settings {
+                    Some(settings) => {
+                        let node = quorumfs_notify::NotifyNode::start(
+                            membership.clone(),
+                            transport.clone(),
+                            clock.clone(),
+                            settings,
+                        );
+                        match node {
+                            Ok(node) => Some(Arc::new(node)),
+                            Err(e) => {
+                                control.abort();
+                                raft_server.abort();
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 #[cfg(any(feature = "kv", feature = "volumes"))]
                 let store = match store_settings {
                     Some(settings) => {
@@ -449,6 +496,10 @@ impl ClusterBuilder {
                                 Some(node)
                             }
                             Err(e) => {
+                                #[cfg(feature = "notifications")]
+                                if let Some(n) = &notify {
+                                    n.abort();
+                                }
                                 control.abort();
                                 raft_server.abort();
                                 return Err(crate::Error::from(e));
@@ -475,6 +526,10 @@ impl ClusterBuilder {
                                 Some(node)
                             }
                             Err(e) => {
+                                #[cfg(feature = "notifications")]
+                                if let Some(n) = &notify {
+                                    n.abort();
+                                }
                                 control.abort();
                                 raft_server.abort();
                                 return Err(e.into());
@@ -490,6 +545,8 @@ impl ClusterBuilder {
                     cache,
                     #[cfg(any(feature = "kv", feature = "volumes"))]
                     store,
+                    #[cfg(feature = "notifications")]
+                    notify,
                     control,
                     raft_server,
                     membership,
@@ -605,6 +662,8 @@ struct Inner {
     cache: Option<quorumfs_cache::CacheNode<QuicTransport>>,
     #[cfg(any(feature = "kv", feature = "volumes"))]
     store: Option<quorumfs_store::StoreNode<QuicTransport>>,
+    #[cfg(feature = "notifications")]
+    notify: Option<Arc<quorumfs_notify::NotifyNode<QuicTransport>>>,
     control: Arc<Control<QuicTransport>>,
     raft_server: AbortHandle,
     membership: Arc<Membership>,
@@ -684,12 +743,23 @@ impl Inner {
         });
         #[cfg(not(feature = "cache"))]
         let cache_memory = None;
+        #[cfg(feature = "notifications")]
+        let notifications = self.notify.as_ref().map(|n| {
+            let stats = n.stats();
+            crate::observe::NotifySample {
+                held_bytes: stats.held_bytes,
+                subscriptions: stats.subscriptions,
+            }
+        });
+        #[cfg(not(feature = "notifications"))]
+        let notifications = None;
         Sample {
             control_leader: self.control.status().is_leader,
             namespaces,
             partitions,
             store_memory,
             cache_memory,
+            notifications,
         }
     }
 }
@@ -712,6 +782,10 @@ async fn observe(inner: std::sync::Weak<Inner>) {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        #[cfg(feature = "notifications")]
+        if let Some(notify) = &self.notify {
+            notify.abort();
+        }
         #[cfg(feature = "cache")]
         if let Some(cache) = &self.cache {
             cache.abort();
@@ -855,6 +929,23 @@ impl Cluster {
     fn cache_node(&self) -> Result<Arc<Inner>, Error> {
         match self.inner.inner.cache {
             Some(_) => Ok(self.inner.inner.clone()),
+            None => Err(Error::NotEnabled),
+        }
+    }
+
+    /// Publish and subscribe to notifications on this node: small, best-effort messages
+    /// to a name, one-to-one or one-to-many, with a TTL. See [`Notifications`](crate::Notifications).
+    ///
+    /// Fails with [`Error::NotEnabled`] on a node built without
+    /// [`notification_memory`](ClusterBuilder::notification_memory), whatever the
+    /// cluster's profile: notifications are per node.
+    #[cfg(feature = "notifications")]
+    pub fn notifications(&self) -> Result<crate::Notifications, Error> {
+        match &self.inner.inner.notify {
+            Some(node) => Ok(crate::Notifications::new(
+                node.clone(),
+                self.inner.host.clone(),
+            )),
             None => Err(Error::NotEnabled),
         }
     }
@@ -1069,8 +1160,10 @@ impl Cluster {
 
     /// Leave the cluster. With the cache, this node's partition copies move to other nodes
     /// first; with the store, its namespace replicas do. If this node is a control voter, another node takes its place next (a leader
-    /// hands its leadership over before that); then the node lease ends, and the node tells
-    /// a few peers it is leaving and stops gossiping.
+    /// hands its leadership over before that); then the node lease ends. With
+    /// notifications, its subscriptions end with [`Error::Shutdown`] and every peer
+    /// forgets them, and the notifications it holds are dropped. Last, the node tells a
+    /// few peers it is leaving and stops gossiping.
     ///
     /// Fails with [`Error::NoReplacementTarget`] if no node takes over within the
     /// builder's `leave_timeout`; the node is still running then. See
@@ -1110,6 +1203,12 @@ impl Cluster {
                     }
                 }
                 inner.control.leave(options.shrink, timeout).await?;
+                // Tell every peer this node's subscriptions are gone, end them, and drop
+                // the notifications it holds: nothing is handed off.
+                #[cfg(feature = "notifications")]
+                if let Some(notify) = &inner.notify {
+                    notify.leave().await;
+                }
                 inner.membership.leave().await?;
                 #[cfg(feature = "cache")]
                 if let Some(cache) = &inner.cache {

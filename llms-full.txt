@@ -6,6 +6,7 @@
 > - **`kv` feature:** replicated key-value namespaces.
 > - **`volumes` feature:** replicated volumes with a file API.
 > - **`cache` feature:** a partitioned in-memory cache.
+> - **`notifications` feature:** best-effort notifications between nodes, one-to-one or one-to-many.
 >
 > This file covers the whole public API of the `quorumfs` crate, with defaults, errors, patterns and pitfalls. It is written for agents that generate code using the crate. To work on the repository itself, read `AGENTS.md`. The authoritative design document is `DESIGN.md` in the repository.
 
@@ -24,6 +25,7 @@ Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quo
   - **KV namespaces:** one Raft group per namespace, the whole namespace in memory on each replica.
   - **Volumes:** files, in the same store as KV.
   - **Cache:** hashed partitions, each a primary plus backups. No consensus per write.
+- **Notifications** are not an extension: no replicated state and no profile entry. Each node turns them on for itself. A notification lives only in its publisher's memory until delivered or expired.
 - **Profile.** The set of extensions a node enables. It is fixed per cluster, and a node with a different profile cannot join.
 - **Memory only.** Nothing is written to local disk. KV namespaces and volumes can survive a restart of the whole cluster only through a `SnapshotSink`. Caches never survive one.
 - **Runtime.** quorumfs runs its own tokio runtime on dedicated threads by default. Every public async method hands work to it, so you can call it from any runtime.
@@ -43,6 +45,7 @@ bytes = "1" # only if you name Bytes yourself; the API takes `impl Into<Bytes>`
 | `kv` | `Cluster::kv/open_kv`, `Kv`, `KvConfig`, `Txn`, `Compare`, `Op`, watches. |
 | `volumes` | `Cluster::volume/open_volume`, `Volume`, `VolumeConfig`, `FsWatch`. |
 | `cache` | `Cluster::cache/open_cache/delete_cache`, `Cache`, `CacheConfig`, `NearCache`. |
+| `notifications` | `Cluster::notifications`, `Notifications`, `Notification`, `Filter`, `Subscription`, `Received`, `NotificationId`, `Delivery`; builder `notification_memory`; `Error::Overloaded`. |
 | `certs` | `ClusterCa` and `NodeCert`: a cluster CA that issues node certificates (since 0.2.1). |
 | `dev-insecure` | `TlsConfig::insecure_self_signed()`, for local development only. |
 | `k8s`, `mdns` | Reserved for Kubernetes API and LAN discovery. **They add nothing yet.** For Kubernetes, use `Discovery::Dns` on a headless service. |
@@ -53,6 +56,7 @@ Builder methods that exist only with a feature:
 
 - `store_memory`, `snapshot_sink` and `snapshot_every` need `kv` or `volumes`.
 - `cache_memory` and `cache_partitions` need `cache`.
+- `notification_memory` needs `notifications`.
 
 ## 3. Starting a node
 
@@ -99,7 +103,7 @@ async fn start(seed_dns: &str, gossip_key: Vec<u8>) -> Result<Cluster, quorumfs:
 | `discovery(Discovery)` | `Discovery::None` | Seeds to announce to. |
 | `tag(key, value)` | none | Node metadata. `zone` drives replica spreading. |
 | `with(Extension)` | core only | `Extension::{Kv, Volumes, Cache}`. The cargo feature must also be on. |
-| `runtime(Runtime)` | `Runtime::Dedicated { threads: 2 }` | See §12. |
+| `runtime(Runtime)` | `Runtime::Dedicated { threads: 2 }` | See §13. |
 | `node_lease_ttl(Duration)` | 10 s | Renewed every third of it. |
 | `lease_margin(Duration)` | 2 s | A holder treats a lease as lost this long before the leader could regrant it. Must cover `2 × ttl × clock drift` plus the longest pause, and be shorter than `node_lease_ttl`. |
 | `leave_timeout(Duration)` | 5 min | How long `leave()` waits for takeover. |
@@ -108,6 +112,7 @@ async fn start(seed_dns: &str, gossip_key: Vec<u8>) -> Result<Cluster, quorumfs:
 | `snapshot_every(Duration)` | 30 s | How often a namespace leader copies a changed snapshot to the sink. |
 | `cache_memory(u64)` | required with `cache` | Byte budget for cache partition copies and near caches on this node. |
 | `cache_partitions(u32)` | 256 | Fixed by the first node of the cluster; ignored on the others. |
+| `notification_memory(u64)` | unset: notifications off | Turns notifications on for this node. Bytes of published notifications it holds until delivered or expired (payload, attributes and name, plus 256 bytes each). `0` fails with `Config`. Per node, not part of the profile. |
 | `join() -> Result<Cluster, Error>` | | Needs a `discovery` other than `None` (else `Config`). Waits until a peer knows this node and the control group gave it a Raft id. **Waits indefinitely while no seed answers**, so wrap it in `tokio::time::timeout` if that matters. Fails with `ProfileMismatch` if the seeds run another profile. |
 | `bootstrap() -> Result<Cluster, Error>` | | Starts a new cluster. Call it on exactly one node. It first listens to gossip for a few seconds and joins an existing cluster with this profile instead, so a restarted bootstrap node rejoins. With discovery set, it also announces itself to the seeds. With a snapshot sink, a new cluster restores every namespace in the sink before returning. |
 
@@ -161,10 +166,10 @@ fn node_tls(ca_cert: &str, ca_key: &str) -> Result<TlsConfig, quorumfs::Error> {
 | `local_node()` | `NodeId` | `{ addr: SocketAddr, incarnation: u64, renewal: u32 }`. `.process()` gives the `ProcessId { addr, incarnation }`. |
 | `data_addr()` | `SocketAddr` | Advertised QUIC address. |
 | `members()` | `Vec<Member>` | Live peers. Each has `Member { id: NodeId, meta: Option<NodeMeta> }`, and `NodeMeta` has `data_addr`, `tags`, `profile`, `raft_id`, …, plus `zone()`. |
-| `events()` | `Events` | Membership events from now on (§10). |
+| `events()` | `Events` | Membership events from now on (§11). |
 | `has_node_lease()` | `bool` | |
 | `is_control_leader()` | `bool` | |
-| `async health()` | `Health` | §11. |
+| `async health()` | `Health` | §12. |
 | `async lead(&str)` | `Result<Lease, Error>` | Waits until this process holds the lease, with TTL `DEFAULT_LEASE_TTL` (10 s). |
 | `async lead_with(&str, Duration)` | `Result<Lease, Error>` | Same, with your TTL. |
 | `async cache(&str, CacheConfig)` | `Result<Cache, Error>` | Create or open (`cache`). |
@@ -174,13 +179,14 @@ fn node_tls(ca_cert: &str, ca_key: &str) -> Result<TlsConfig, quorumfs::Error> {
 | `async open_kv(&str)` | `Result<Kv, Error>` | |
 | `async volume(&str, VolumeConfig)` | `Result<Volume, Error>` | Create or open (`volumes`). |
 | `async open_volume(&str)` | `Result<Volume, Error>` | |
+| `notifications()` | `Result<Notifications, Error>` | `NotEnabled` unless this node set `notification_memory` (§9). Not async. |
 | `async delete_namespace(&str)` | `Result<(), Error>` | Deletes a KV namespace or a volume and its data. Memory is released at once. |
-| `async force_recover(&str)` | `Result<Recovery, Error>` | Operator call after a namespace lost its majority (§13). |
+| `async force_recover(&str)` | `Result<Recovery, Error>` | Operator call after a namespace lost its majority (§14). |
 | `async restore_namespace(&str)` | `Result<(), Error>` | Recreates a namespace from the snapshot sink. |
 | `async restore_all()` | `Result<Vec<String>, Error>` | Restores every namespace in the sink that the cluster lacks. |
-| `async force_recover_control(&[NodeId])` | `Result<ControlRecovery, Error>` | Operator call after the control group lost its majority for good (§13). |
+| `async force_recover_control(&[NodeId])` | `Result<ControlRecovery, Error>` | Operator call after the control group lost its majority for good (§14). |
 | `active_proto()` | `u16` | The wire protocol the cluster currently speaks. |
-| `async leave()` | `Result<(), Error>` | Hands off duties, then stops (§11). |
+| `async leave()` | `Result<(), Error>` | Hands off duties, then stops (§12). |
 | `async leave_with(LeaveOptions)` | `Result<(), Error>` | `LeaveOptions { shrink: bool }`, which derives `Default`. |
 
 `create or open` semantics:
@@ -457,7 +463,53 @@ async fn cache_demo(cluster: &Cluster) -> Result<(), Error> {
   - `NotEnoughReplicas` if fewer nodes run the cache than `replicas`;
   - `NotEnoughCapacity` if the nodes' `cache_memory` can't hold `max_bytes × replicas` on top of the existing caches.
 
-## 9. Snapshots and full-cluster restarts (`kv`/`volumes`)
+## 9. Notifications (feature `notifications`)
+
+```rust
+use std::time::Duration;
+use quorumfs::{Cluster, Delivery, Error, Filter, Notification};
+
+async fn notify_demo(cluster: &Cluster) -> Result<(), Error> {
+    let n = cluster.notifications()?;                         // NotEnabled without notification_memory
+    // A worker: receives one-to-one jobs for tenant 42, from every node.
+    let mut jobs = n.subscribe("jobs", Filter::all().eq("tenant", "42")).await?;
+    let id = n
+        .publish(
+            "jobs",
+            Notification::one_to_one("resize 7.png")          // exactly one subscription gets it
+                .attr("tenant", "42")
+                .ttl(Duration::from_secs(30)),                // default 30 s, at most 1 h
+        )
+        .await?;                                              // returns once held, not delivered
+    let job = jobs.recv().await?;                             // cancel-safe; Err(Shutdown) after leave
+    assert_eq!(job.delivery, Delivery::OneToOne);
+    println!("{} from {} ({id})", String::from_utf8_lossy(&job.payload), job.id.publisher());
+    // A hint for every matching subscription, until its TTL ends.
+    let mut hints = n.subscribe("hints", Filter::all().exists("cache")).await?;
+    n.publish("hints", Notification::one_to_many("load /catalog").attr("cache", "catalog"))
+        .await?;
+    while let Some(hint) = hints.try_recv()? {                // without waiting
+        let _ = hint.attrs.get("cache");
+    }
+    Ok(())
+}
+```
+
+- **Turning them on.** `ClusterBuilder::notification_memory(bytes)` on each node that publishes or subscribes. Not part of the profile: nodes with and without notifications share a cluster, and a node without them gets `NotEnabled` from `Cluster::notifications()`.
+- **Guarantees.** Best-effort, in memory, **at most once**: never a duplicate, but a notification can be lost. It is lost if its publisher stops before delivering it, if its subscriber stops or drops the `Subscription` with it buffered, or if a delivery response is lost. `recv` never returns one whose TTL has ended.
+- **One-to-one** (`Notification::one_to_one`): goes to exactly one matching subscription on any node. If none matches yet, it waits on the publisher for one until its TTL ends. If a subscriber's buffer is full, another subscription is offered it.
+- **One-to-many** (`Notification::one_to_many`): goes to every matching subscription, once each, until its TTL ends, including subscriptions made after the publish. Kept in publish order per publisher and subscription. When a buffer is full, it replaces the oldest one-to-many notification there.
+- **Names:** 1–255 bytes, compared exactly. Publishers and subscribers meet by name; there are no wildcards.
+- **`Notification`:** `one_to_one(payload)`, `one_to_many(payload)` (payload `impl Into<Bytes>`, at most 64 KiB), `.attr(key, value)` (at most 32 attributes, 4 KiB of keys and values), `.ttl(Duration)` (more than zero, at most 1 h, default 30 s).
+- **`Filter`:** `Filter::all()` matches everything; `.eq(key, value)`, `.contains(key, substring)` and `.exists(key)` add conditions, all of which must hold. At most 16 conditions and 4 KiB, else `Config`.
+- **`Notifications`** (`Clone`, cheap):
+  - `async publish(name, Notification) -> Result<NotificationId, Error>`: `Config` (name, TTL), `TooLarge`, `Overloaded` (memory full), `Shutdown`.
+  - `async subscribe(name, Filter) -> Result<Subscription, Error>`: `Config`, `Overloaded` (256 subscriptions on this node), `Shutdown`.
+- **`Subscription`:** `async recv() -> Result<Received, Error>`, `try_recv() -> Result<Option<Received>, Error>`, `name()`, `filter()`. Its buffer holds 1,024 notifications or 4 MiB. Dropping it ends it.
+- **`Received`** (`#[non_exhaustive]`): `id: NotificationId`, `delivery: Delivery`, `attrs: BTreeMap<String, String>`, `payload: Bytes`. `NotificationId` has `publisher() -> ProcessId` and `seq() -> u64`, and is unique across the cluster. `Delivery` is `OneToOne` or `OneToMany` (`#[non_exhaustive]`).
+- **Leaving.** `leave()` ends this node's subscriptions (`recv` returns `Shutdown`) and drops the notifications it still holds as a publisher.
+
+## 10. Snapshots and full-cluster restarts (`kv`/`volumes`)
 
 ```rust
 use quorumfs::{Cluster, DirSink, Extension};
@@ -476,7 +528,7 @@ let cluster = b
 - To implement your own sink (for example an object store), implement `SnapshotSink: Send + Sync + Debug + 'static` with `put(&self, name, blob) -> io::Result<()>`, `get(&self, name) -> io::Result<Option<Vec<u8>>>`, `remove(&self, name) -> io::Result<()>` and `list(&self) -> io::Result<Vec<String>>`. The calls are blocking; quorumfs makes them off the async runtime. `put` must replace the blob atomically.
 - After a full restart, writes made after the last copy are lost. Versions continue from the snapshot.
 
-## 10. Membership events
+## 11. Membership events
 
 ```rust
 use quorumfs::{Cluster, ClusterEvent};
@@ -509,7 +561,7 @@ async fn watch_members(cluster: Cluster) {
 
 `Events::next()` returns `None` after shutdown.
 
-## 11. Health, readiness, leaving
+## 12. Health, readiness, leaving
 
 - `health().await -> Health` (`#[non_exhaustive]`, so read its fields and never construct it). Fields:
   - `joined`, `node_lease`, `control_leader`, `control_voter`;
@@ -519,19 +571,20 @@ async fn watch_members(cluster: Cluster) {
   `Health::is_ready()` is `node_lease`. Use it as the readiness probe.
 - `leave().await` takes these steps in order:
   1. Moves this node's cache partition copies and namespace replicas to other nodes.
-  2. Hands over a control voter seat (and leadership).
-  3. Ends the node lease and stops gossiping.
+  2. Hands over a control voter seat (and leadership), then ends the node lease.
+  3. Ends this node's notification subscriptions and drops the notifications it holds as a publisher.
+  4. Stops gossiping.
 
   It fails with `NoReplacementTarget` if nobody takes over within `leave_timeout`, and the node keeps running. **With exactly `replicas` nodes there is nowhere to move a replica to**, so call `leave_with(LeaveOptions { shrink: true })` to go anyway. The stores then run one copy short until a node returns.
 - For a rolling restart: run `leave()`, start the new process, wait for `is_ready()`, then move to the next node. Upgrades are rolling. The cluster speaks the newest protocol version every node supports (`active_proto()`).
 
-## 12. Runtime
+## 13. Runtime
 
 - `Runtime::Dedicated { threads }` (default 2) is quorumfs's own multi-thread tokio runtime. It keeps heartbeats alive when the app's runtime is saturated.
 - `Runtime::Shared(tokio::runtime::Handle)` runs on the app's runtime. Use it only if that runtime is never blocked, because a stalled executor causes elections and lost leases.
 - Public futures can be awaited from any runtime. Dropping one cancels the call. A write cancelled or timed out may or may not have happened.
 
-## 13. Failure handling and operator calls
+## 14. Failure handling and operator calls
 
 - **Ambiguous writes.** `Error::Timeout` on a write means it may or may not have applied. Make retries safe: use `put_if`, `write_if` or `delete_if` with the version you read, or transactions with `Compare`.
 - **Namespace majority lost at once** (writes stall): `force_recover(name)` restarts the namespace from its most up-to-date survivor under a new epoch.
@@ -547,7 +600,7 @@ async fn watch_members(cluster: Cluster) {
   - Ids and tokens are never reused afterwards. Cache partitions start empty.
 - **Repair is automatic.** A replica whose node has had no node lease for `replace_after` is replaced. A restarted process's replicas are replaced at once. `Health` and the `quorumfs_under_replicated*` metrics show progress.
 
-## 14. `Error` (`#[non_exhaustive]`, implements `std::error::Error`)
+## 15. `Error` (`#[non_exhaustive]`, implements `std::error::Error`)
 
 | Variant | When |
 | --- | --- |
@@ -557,11 +610,12 @@ async fn watch_members(cluster: Cluster) {
 | `NoReplacementTarget` | `leave()` found no taker within `leave_timeout`. |
 | `Control(String)` | The control group refused, or no leader is reachable. |
 | `Transport(TransportError)` / `Membership(MembershipError)` / `Io(std::io::Error)` | Startup, socket and runtime errors. |
-| `NotEnabled` | The extension isn't in the cluster's profile. |
+| `NotEnabled` | The extension isn't in the cluster's profile, or this node has no `notification_memory`. |
 | `Timeout` | The call didn't finish. A write may or may not have happened. |
 | `NotEnoughReplicas` | Too few nodes with room for `replicas` copies. |
 | `NotEnoughCapacity` | Cache memory can't hold `max_bytes × replicas`. |
-| `TooLarge` | Over `max_entry_bytes` (cache) or `max_write_bytes` (namespace). |
+| `TooLarge` | Over `max_entry_bytes` (cache) or `max_write_bytes` (namespace); a notification payload over 64 KiB or attributes over 32 or 4 KiB. |
+| `Overloaded` | `notifications` only: `publish` found `notification_memory` full, or `subscribe` found 256 subscriptions on this node. Nothing held was dropped; retry later. |
 | `NotFound` | No such cache or namespace (or no file at `rename`'s `from`). |
 | `ConfigMismatch` | It exists with other settings, or as another kind. |
 | `VersionMismatch { current: Option<CacheVersion> }` | Cache `put_if` failed. |
@@ -573,7 +627,7 @@ async fn watch_members(cluster: Cluster) {
 | `RecoveryRefused(String)` / `ControlRecoveryRefused(String)` | Forced recovery refused. |
 | `NamespaceExists` | `restore_namespace` found the namespace exists. |
 
-## 15. Metrics
+## 16. Metrics
 
 - quorumfs records through the `metrics` crate. Install a recorder (for example `metrics-exporter-prometheus`) **before** starting the cluster.
 - Counters:
@@ -586,22 +640,28 @@ async fn watch_members(cluster: Cluster) {
   - `quorumfs_cache_evictions_total{cache}`
   - `quorumfs_cache_failovers_total`
   - `quorumfs_cache_in_sync_shrinks_total`
+  - `quorumfs_notifications_published_total{delivery}`
+  - `quorumfs_notifications_delivered_total{delivery,result}`: `result` is `accepted`, `refused`, `not_sent` or `unknown`
+  - `quorumfs_notifications_expired_total{delivery}`
+  - `quorumfs_notifications_dropped_total{reason}`: `reason` is `full`, `ended` or `expired`
 - Sampled every second:
   - gauges `quorumfs_memory_bytes{pool,kind}`, `quorumfs_under_replicated{kind}` and `quorumfs_under_replicated_seconds{kind}`;
+  - gauges `quorumfs_notifications_held_bytes` and `quorumfs_notifications_subscriptions` (nodes with notifications);
   - histogram `quorumfs_repair_duration_seconds{kind}`.
 - Only the control leader reports the under-replication metrics. Aggregate with sum or max over nodes.
 - Full table: https://docs.rs/quorumfs/latest/quorumfs/guide/metrics/index.html
 
-## 16. Choosing a store
+## 17. Choosing a store
 
 - **If losing the data would be an incident**, use a KV namespace or a volume (Raft, a majority keeps it, automatic repair). Add a `SnapshotSink` for full-restart survival.
 - **If it can be rebuilt**, use the cache: cheaper writes, eviction instead of refusal, an optional near cache.
 - **KV vs volumes:**
   - KV suits structured values with versions, transactions, ranges and watches.
   - Volumes suit byte content written whole or appended, up to 8 MiB per write.
+- **Notification or watch?** A KV or volume watch never loses a change silently (a lagging watcher gets `Resync`). A notification is best-effort and at most once: use it for hints, nudges and retried work, and keep state that must not be lost in a namespace.
 - **Size.** A whole namespace lives in memory on each of its replicas. A three-replica 64 MiB namespace reserves `64 + 16` MiB on each of 3 nodes, plus snapshot headroom.
 
-## 17. Pitfalls checklist
+## 18. Pitfalls checklist
 
 1. Feature on, but no `.with(Extension::X)`: calls fail with `NotEnabled`. With `.with` but the feature off, or no `store_memory`/`cache_memory`: `bootstrap()`/`join()` fail with `Config`.
 2. Different extension sets on different nodes: `ProfileMismatch`. There is one profile per cluster, and it can't change in place.
@@ -611,7 +671,7 @@ async fn watch_members(cluster: Cluster) {
 6. Acting on membership events as if they were authority: use leases and fencing tokens.
 7. Doing work after a lease is lost: check `is_held()` before each unit of work, or `select!` on `lost()`, and fence every write.
 8. Treating `Error::Timeout` on a write as "not written": use conditional writes for idempotence.
-9. Matching `Error`, `ClusterEvent`, `KvEvent`, `FsEvent`, `CacheRead` or `Extension` exhaustively: this won't compile. Add `_ =>`.
+9. Matching `Error`, `ClusterEvent`, `KvEvent`, `FsEvent`, `CacheRead`, `Delivery` or `Extension` exhaustively: this won't compile. Add `_ =>`.
 10. Confusing the cache's `VersionMismatch` (`CacheVersion`) with the namespaces' `NamespaceVersionMismatch` (`Version`).
 11. Ignoring `KvEvent::Resync`/`FsEvent::Resync`: you silently miss changes. Re-read the prefix.
 12. Expecting the cache or the store to survive a full restart without a sink: the store survives only with a sink, and the cache never does.
@@ -621,3 +681,6 @@ async fn watch_members(cluster: Cluster) {
 16. Blocking the app's runtime with `Runtime::Shared`: elections and lost leases. Keep the default dedicated runtime.
 17. `join()` with `Discovery::None`: `Config`. Only `bootstrap()` works without seeds.
 18. `leave()` on a cluster with exactly `replicas` nodes: `NoReplacementTarget`. Use `leave_with(LeaveOptions { shrink: true })`.
+19. Treating notifications as a queue: they are best-effort, in memory and at most once. A notification is lost if its publisher stops first, if its subscriber stops with it buffered, or when a response is lost. Store work that must not be lost in a KV namespace.
+20. Expecting `.with(Extension::...)` for notifications: there is none. Set `notification_memory` on each node that publishes or subscribes; nodes without it share the cluster and get `NotEnabled`.
+21. Expecting one-to-one notifications in publish order: only one-to-many keeps publish order (per publisher and subscription). A one-to-one notification offered again after a refusal may arrive after newer ones.

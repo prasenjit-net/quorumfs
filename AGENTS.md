@@ -10,6 +10,7 @@ quorumfs is an embeddable clustering library for Rust:
   - node leases;
   - named leases with fencing tokens.
 - **Optional extensions:** replicated KV namespaces, volumes, and a partitioned cache.
+- **Notifications** (feature `notifications`): best-effort, per node, not part of the profile.
 
 Everything is in memory, nodes talk over QUIC with mutual TLS, and the async API runs on tokio. The project uses Rust 2024 with MSRV 1.88. It is licensed MIT OR Apache-2.0.
 
@@ -32,6 +33,7 @@ Everything is in memory, nodes talk over QUIC with mutual TLS, and the async API
 | `quorumfs-kv` | KV API over store namespaces. | store |
 | `quorumfs-volume` | File API over store namespaces: path rules, `FileContent`, `FsEvent`. | store |
 | `quorumfs-cache` | The cache: `Cache` control extension, partition table, primaries and backups, near cache. | control |
+| `quorumfs-notify` | Notifications: `NotifyNode`, soft-state registrations, per-subscriber sending tasks, `Subscription` buffers, `Filter`. No control group or Raft. | membership, transport |
 | `quorumfs-testkit` | **Unpublished** (`publish = false`). It provides `SimCluster`, `SimNetwork`, `SimClock`, `History` (linearizability), `TestCa` (a panicking wrapper over `ClusterCa`), `Metrics`. Simulation tests live in `crates/quorumfs-testkit/tests/`. | all |
 
 Other places:
@@ -45,7 +47,7 @@ Other places:
 
 ## Hard rules
 
-1. **Extensions never depend on each other**, and the core never depends on an extension. `ci/check-deps.sh` enforces this per feature set. The store, KV, volume and cache crates each depend only on the core (and KV and volume on the store).
+1. **Extensions never depend on each other**, and the core never depends on an extension. `ci/check-deps.sh` enforces this per feature set. The store, KV, volume and cache crates each depend only on the core (and KV and volume on the store). `quorumfs-notify` depends only on membership and the transport, and nothing but the facade depends on it.
 2. **Encodings are append-only.** Log entries, RPCs and snapshots use postcard, which is not self-describing.
    - Never reorder, change or remove a variant or field.
    - To change an encoding, add a new variant, and gate anything older nodes can't decode on the cluster's active protocol version (`active_proto`; see DESIGN.md "Compatibility and upgrades").
@@ -63,8 +65,8 @@ Run these before pushing. CI runs them all and every job is required.
 
 ```sh
 cargo fmt --all --check
-# Five feature sets: core, cache, kv, volumes, all.
-for f in "" quorumfs/cache quorumfs/kv quorumfs/volumes; do
+# Six feature sets: core, cache, kv, volumes, notifications, all.
+for f in "" quorumfs/cache quorumfs/kv quorumfs/volumes quorumfs/notifications; do
   cargo clippy --workspace --all-targets --locked --features "$f" -- -D warnings
   cargo test --workspace --locked --features "$f"
 done
@@ -88,6 +90,7 @@ cargo run -p quorumfs --example leader-job --features certs
 cargo run -p quorumfs --example session-cache --features cache,certs
 cargo run -p quorumfs --example config-store --features kv,certs
 cargo run -p quorumfs --example three-nodes --all-features
+cargo run -p quorumfs --example work-hints --features notifications,certs
 cargo run -p quorumfs --example gen-certs --features certs -- <dir> [nodes]
 ```
 
@@ -148,7 +151,7 @@ When you change the public API, update in the same PR:
 - `main` is protected. Every change lands through a pull request, with all required CI checks passing and the branch up to date with `main`. This applies to admins too. Never push to `main`; never force-push to someone else's branch (Dependabot's included). If a Dependabot PR needs changes, open a replacement PR from a new branch.
 - Required checks:
   - rustfmt;
-  - clippy + test for core, cache, kv, volumes and all;
+  - clippy + test for core, cache, kv, volumes, notifications and all;
   - dependency layering;
   - rustdoc;
   - package;

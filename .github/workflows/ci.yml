@@ -45,6 +45,8 @@ jobs:
             flags: --features quorumfs/kv
           - name: volumes
             flags: --features quorumfs/volumes
+          - name: notifications
+            flags: --features quorumfs/notifications
           - name: all
             flags: --all-features
     steps:
@@ -77,6 +79,9 @@ jobs:
         timeout-minutes: 10
       # M11 exit: the three-nodes example runs every extension together.
       - run: cargo run -p quorumfs --example three-nodes --all-features --locked
+        timeout-minutes: 10
+      # M12 exit: the work-hints example runs with the notifications feature.
+      - run: cargo run -p quorumfs --example work-hints --features notifications,certs --locked
         timeout-minutes: 10
       # A CA made by gen-certs loads back and issues more certificates.
       - run: |

@@ -18,6 +18,16 @@ pub(crate) struct Sample {
     pub(crate) partitions: Option<Vec<u32>>,
     pub(crate) store_memory: Option<Memory>,
     pub(crate) cache_memory: Option<Memory>,
+    pub(crate) notifications: Option<NotifySample>,
+}
+
+/// What this node's notifications hold.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NotifySample {
+    /// Bytes of published notifications held, against `notification_memory`.
+    pub(crate) held_bytes: u64,
+    /// This node's subscriptions.
+    pub(crate) subscriptions: usize,
 }
 
 /// A memory pool, in bytes.
@@ -46,6 +56,10 @@ impl Observer {
         }
         if let Some(memory) = sample.cache_memory {
             record_memory("cache", memory);
+        }
+        if let Some(n) = sample.notifications {
+            metrics::gauge!("quorumfs_notifications_held_bytes").set(n.held_bytes as f64);
+            metrics::gauge!("quorumfs_notifications_subscriptions").set(n.subscriptions as f64);
         }
         let leader = sample.control_leader;
         if let Some(names) = sample.namespaces {
@@ -176,6 +190,10 @@ mod tests {
                 used: 7,
             }),
             cache_memory: None,
+            notifications: Some(NotifySample {
+                held_bytes: 300,
+                subscriptions: 2,
+            }),
         }
     }
 
@@ -208,6 +226,8 @@ mod tests {
             r.histogram("quorumfs_repair_duration_seconds", &ns)
                 .is_empty()
         );
+        assert_close(r.gauge("quorumfs_notifications_held_bytes", &[]), 300.0);
+        assert_close(r.gauge("quorumfs_notifications_subscriptions", &[]), 2.0);
 
         // `a` is repaired after 8 s.
         let r = recorded(&recorder, || observer.record(sample(true, &["b"]), at(8)));

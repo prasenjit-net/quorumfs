@@ -19,6 +19,7 @@ quorumfs-store = { workspace = true, optional = true }
 quorumfs-kv = { workspace = true, optional = true }
 quorumfs-volume = { workspace = true, optional = true }
 quorumfs-cache = { workspace = true, optional = true }
+quorumfs-notify = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 metrics.workspace = true
 thiserror.workspace = true
@@ -36,6 +37,8 @@ default = []
 kv = ["dep:quorumfs-store", "dep:quorumfs-kv", "dep:bytes"]
 volumes = ["dep:quorumfs-store", "dep:quorumfs-volume", "dep:bytes"]
 cache = ["dep:quorumfs-cache", "dep:bytes"]
+# Not a profile extension: turned on per node with notification_memory (DESIGN.md, Notifications).
+notifications = ["dep:quorumfs-notify"]
 k8s = ["quorumfs-membership/k8s"]
 mdns = ["quorumfs-membership/mdns"]
 certs = ["quorumfs-transport/certs"]
@@ -74,3 +77,7 @@ required-features = ["kv", "volumes", "cache", "certs"]
 [[example]]
 name = "gen-certs"
 required-features = ["certs"]
+
+[[example]]
+name = "work-hints"
+required-features = ["notifications", "certs"]

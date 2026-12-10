@@ -30,6 +30,10 @@ exact.
 | `quorumfs_cache_evictions_total` | counter | `cache` | Entries a primary evicted to make room for a write. |
 | `quorumfs_cache_failovers_total` | counter | | Partitions whose primary died, handed to an in-sync backup. |
 | `quorumfs_cache_in_sync_shrinks_total` | counter | | Backups a primary dropped from a partition's in-sync set for falling behind (`backup_timeout`). |
+| `quorumfs_notifications_published_total` | counter | `delivery`: `one_to_one` or `one_to_many` | Notifications published on this node. |
+| `quorumfs_notifications_delivered_total` | counter | `delivery`; `result`: `accepted`, `refused`, `not_sent` or `unknown` | Offers of a notification to a subscription, by the publisher: taken into its buffer, refused (full, ended, or out of order), never sent, or sent with no answer (a lost response or a timeout). An `unknown` one-to-one notification is never offered again, so it may be lost. |
+| `quorumfs_notifications_expired_total` | counter | `delivery` | Notifications whose TTL ended on their publisher: a one-to-one one that no subscription took, or a one-to-many one at the end of its life. |
+| `quorumfs_notifications_dropped_total` | counter | `reason`: `full`, `ended` or `expired` | Notifications a subscriber's buffer dropped: the oldest one-to-many notification, for a newer one when full; everything buffered, when the subscription ended; or one whose TTL ended before `recv`. |
 
 # Sampled every second
 
@@ -39,6 +43,8 @@ exact.
 | `quorumfs_under_replicated` | gauge | `kind`: `namespace` or `partition` | Namespaces (KV and volumes) and cache partitions with fewer healthy copies than they need. |
 | `quorumfs_under_replicated_seconds` | gauge | `kind` | How long the longest-standing one has been under-replicated. Alert when this stays up: repair isn't happening. |
 | `quorumfs_repair_duration_seconds` | histogram | `kind` | How long each one was under-replicated, recorded when it is whole again. |
+| `quorumfs_notifications_held_bytes` | gauge | | Bytes of notifications this node holds as a publisher, against its `notification_memory`. Publishing fails with `Overloaded` when it is full. |
+| `quorumfs_notifications_subscriptions` | gauge | | Subscriptions open on this node. |
 
 Only the control leader reports the under-replication metrics: every node sees the same
 tables, so the others report zero. Sum or max over nodes; both work. After the control
@@ -52,4 +58,4 @@ partitions by name, on every node.
 # Labels
 
 Label values are bounded: extension and pool names, results, and cache names. Namespace
-names don't appear in labels.
+names and notification names don't appear in labels.
