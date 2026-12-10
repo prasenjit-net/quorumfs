@@ -883,6 +883,8 @@ dependencies = [
 [[package]]
 name = "quorumfs"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce7aae1a71e39c9f8163456f28f071162124f5466c657d3d266423cdefbde4c8"
 dependencies = [
  "bytes",
  "metrics",
@@ -899,19 +901,17 @@ dependencies = [
 
 [[package]]
 name = "quorumfs"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce7aae1a71e39c9f8163456f28f071162124f5466c657d3d266423cdefbde4c8"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
- "quorumfs-cache 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-control 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-kv 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-membership 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-raft 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-store 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-transport 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs-cache 0.2.2",
+ "quorumfs-control 0.2.2",
+ "quorumfs-kv 0.2.2",
+ "quorumfs-membership 0.2.2",
+ "quorumfs-raft 0.2.2",
+ "quorumfs-store 0.2.2",
+ "quorumfs-transport 0.2.2",
  "thiserror",
  "tokio",
 ]
@@ -919,6 +919,8 @@ dependencies = [
 [[package]]
 name = "quorumfs-cache"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04492f328f697dd072364a0d7cc9935e8926d7b26c8dc7bab5ab1c1ea36661a8"
 dependencies = [
  "bytes",
  "metrics",
@@ -936,17 +938,15 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-cache"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04492f328f697dd072364a0d7cc9935e8926d7b26c8dc7bab5ab1c1ea36661a8"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
  "postcard",
- "quorumfs-control 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-membership 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-raft 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-transport 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs-control 0.2.2",
+ "quorumfs-membership 0.2.2",
+ "quorumfs-raft 0.2.2",
+ "quorumfs-transport 0.2.2",
  "serde",
  "thiserror",
  "tokio",
@@ -959,13 +959,15 @@ name = "quorumfs-compat"
 version = "0.0.0"
 dependencies = [
  "quorumfs 0.2.1",
- "quorumfs 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs 0.2.2",
  "tokio",
 ]
 
 [[package]]
 name = "quorumfs-control"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "741cb9403766618618ce228206074c6a2d6cda11641a996f93e70a4c0d2362e6"
 dependencies = [
  "bytes",
  "metrics",
@@ -981,29 +983,18 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-control"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "741cb9403766618618ce228206074c6a2d6cda11641a996f93e70a4c0d2362e6"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
  "postcard",
- "quorumfs-membership 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-raft 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-transport 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs-membership 0.2.2",
+ "quorumfs-raft 0.2.2",
+ "quorumfs-transport 0.2.2",
  "serde",
  "thiserror",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "quorumfs-kv"
-version = "0.2.1"
-dependencies = [
- "bytes",
- "quorumfs-store 0.2.1",
- "quorumfs-transport 0.2.1",
 ]
 
 [[package]]
@@ -1013,26 +1004,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66a53272897424e12a1d631ed014a829cc1c0aa8d7d04cc9322621310151c720"
 dependencies = [
  "bytes",
- "quorumfs-store 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-transport 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs-store 0.2.1",
+ "quorumfs-transport 0.2.1",
 ]
 
 [[package]]
-name = "quorumfs-membership"
-version = "0.2.1"
+name = "quorumfs-kv"
+version = "0.2.2"
 dependencies = [
  "bytes",
- "foca",
- "hmac",
- "postcard",
- "quorumfs-transport 0.2.1",
- "rand",
- "serde",
- "sha2 0.11.3",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
+ "quorumfs-store 0.2.2",
+ "quorumfs-transport 0.2.2",
 ]
 
 [[package]]
@@ -1045,7 +1027,7 @@ dependencies = [
  "foca",
  "hmac",
  "postcard",
- "quorumfs-transport 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs-transport 0.2.1",
  "rand",
  "serde",
  "sha2 0.11.3",
@@ -1056,18 +1038,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "quorumfs-raft"
-version = "0.2.1"
+name = "quorumfs-membership"
+version = "0.2.2"
 dependencies = [
  "bytes",
- "futures-util",
- "metrics",
- "openraft",
+ "foca",
+ "hmac",
  "postcard",
- "quorumfs-transport 0.2.1",
+ "quorumfs-transport 0.2.2",
+ "rand",
  "serde",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1082,7 +1066,7 @@ dependencies = [
  "metrics",
  "openraft",
  "postcard",
- "quorumfs-transport 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs-transport 0.2.1",
  "serde",
  "thiserror",
  "tokio",
@@ -1090,17 +1074,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "quorumfs-store"
-version = "0.2.1"
+name = "quorumfs-raft"
+version = "0.2.2"
 dependencies = [
  "bytes",
- "imbl",
+ "futures-util",
  "metrics",
+ "openraft",
  "postcard",
- "quorumfs-control 0.2.1",
- "quorumfs-membership 0.2.1",
- "quorumfs-raft 0.2.1",
- "quorumfs-transport 0.2.1",
+ "quorumfs-transport 0.2.2",
  "serde",
  "thiserror",
  "tokio",
@@ -1117,10 +1099,10 @@ dependencies = [
  "imbl",
  "metrics",
  "postcard",
- "quorumfs-control 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-membership 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-raft 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "quorumfs-transport 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "quorumfs-control 0.2.1",
+ "quorumfs-membership 0.2.1",
+ "quorumfs-raft 0.2.1",
+ "quorumfs-transport 0.2.1",
  "serde",
  "thiserror",
  "tokio",
@@ -1128,15 +1110,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "quorumfs-transport"
-version = "0.2.1"
+name = "quorumfs-store"
+version = "0.2.2"
 dependencies = [
  "bytes",
- "quinn",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "sha2 0.11.3",
+ "imbl",
+ "metrics",
+ "postcard",
+ "quorumfs-control 0.2.2",
+ "quorumfs-membership 0.2.2",
+ "quorumfs-raft 0.2.2",
+ "quorumfs-transport 0.2.2",
+ "serde",
  "thiserror",
  "tokio",
  "tracing",
@@ -1150,6 +1135,21 @@ checksum = "a4ecf467d15702b6966c221593bf948a21bc3171cb0ef115dc3b77c78b01ea9b"
 dependencies = [
  "bytes",
  "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "quorumfs-transport"
+version = "0.2.2"
+dependencies = [
+ "bytes",
+ "quinn",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "sha2 0.11.3",
@@ -1334,9 +1334,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -1344,18 +1344,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
