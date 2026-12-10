@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900">
+  <title>quorumfs — notifications: one-to-one and one-to-many</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1f2328}
+    .h1{font-size:26px;font-weight:700}
+    .sub{font-size:14px;fill:#57606a}
+    .h{font-size:16px;font-weight:600}
+    .bb{font-size:13px;font-weight:600}
+    .b{font-size:13px}
+    .s{font-size:12px;fill:#424a53}
+    .xs{font-size:11px;fill:#57606a}
+    .m{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+    .mx{font-family:SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:11.5px}
+    .c{text-anchor:middle}.e{text-anchor:end}
+    .badge{font-size:12px;font-weight:700;fill:#ffffff;text-anchor:middle}
+    .ntf{fill:#116329}.red{fill:#a40e26}
+    .halo{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/></marker>
+    <marker id="ahn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1a7f37"/></marker>
+    <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+  </defs>
+  <rect width="1200" height="900" fill="#ffffff"/>
+
+  <text x="40" y="48" class="h1">Notifications: one-to-one and one-to-many</text>
+  <text x="40" y="74" class="sub">Every subscription here is to the name events. A notification is held in its publisher's memory until delivered or expired.</text>
+
+  <!-- heads -->
+  <rect x="50" y="100" width="240" height="56" rx="10" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="170" y="124" class="bb c">Node P · publisher</text><text x="170" y="143" class="xs c">holds what it published</text>
+  <rect x="360" y="100" width="240" height="56" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="480" y="124" class="bb c">Node A</text><text x="480" y="143" class="xs c">sub 7: eq(tenant, 42)</text>
+  <rect x="640" y="100" width="280" height="56" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="780" y="124" class="bb c">Node B</text><text x="780" y="143" class="xs c">sub 3: eq(tenant, 42) · sub 4: all()</text>
+
+  <g stroke="#aeb6bf" stroke-width="1.2" stroke-dasharray="5 5">
+    <line x1="170" y1="156" x2="170" y2="760"/>
+    <line x1="480" y1="156" x2="480" y2="760"/>
+    <line x1="780" y1="156" x2="780" y2="760"/>
+    <line x1="1060" y1="576" x2="1060" y2="760"/>
+  </g>
+
+  <!-- 1 register -->
+  <circle cx="250" cy="188" r="11" fill="#1f2328"/><text x="250" y="192" class="badge">1</text>
+  <text x="335" y="193" class="m c halo">Register [sub 7]</text>
+  <line x1="480" y1="204" x2="172" y2="204" stroke="#1f2328" stroke-width="1.5" marker-end="url(#ah)"/>
+  <text x="475" y="227" class="m c halo">Register [sub 3, sub 4]</text>
+  <line x1="780" y1="238" x2="172" y2="238" stroke="#1f2328" stroke-width="1.5" marker-end="url(#ah)"/>
+  <text x="475" y="258" class="xs c halo">the whole set, at once on change and every 2 s · dropped after 3 missed renewals or MemberDown</text>
+
+  <!-- 2 one-to-one -->
+  <rect x="40" y="276" width="260" height="70" rx="10" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
+  <circle cx="60" cy="296" r="11" fill="#1f2328"/><text x="60" y="300" class="badge">2</text>
+  <text x="80" y="301" class="bb">publish one-to-one</text>
+  <text x="58" y="322" class="mx">tenant=42 · TTL 30 s</text>
+  <text x="58" y="339" class="s">matches sub 7 and sub 3</text>
+
+  <text x="325" y="372" class="m c halo ntf">offer → sub 7</text>
+  <line x1="172" y1="382" x2="478" y2="382" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#ahn)"/>
+  <line x1="480" y1="402" x2="172" y2="402" stroke="#cf222e" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#ahr)"/>
+  <text x="325" y="420" class="xs c halo red">Refused (buffer full) → next subscription</text>
+
+  <text x="475" y="444" class="m c halo ntf">offer → sub 3</text>
+  <line x1="172" y1="454" x2="778" y2="454" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#ahn)"/>
+  <line x1="780" y1="474" x2="172" y2="474" stroke="#1a7f37" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#ahn)"/>
+  <text x="475" y="492" class="xs c halo ntf">Accepted → gone from P; no other subscription gets it</text>
+
+  <!-- outcomes note -->
+  <rect x="870" y="276" width="300" height="150" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="888" y="300" class="bb">Outcome of a one-to-one offer</text>
+  <text x="888" y="324" class="s"><tspan class="bb">Accepted</tspan> · the notification is gone</text>
+  <text x="888" y="345" class="s"><tspan class="bb">Not sent</tspan> · offer the next subscription</text>
+  <text x="888" y="366" class="s"><tspan class="bb">Refused</tspan> · offer the next subscription</text>
+  <text x="888" y="387" class="s"><tspan class="bb">Unknown</tspan> · counted as delivered</text>
+  <text x="888" y="412" class="xs">at most one receipt: sometimes none, never two</text>
+
+  <!-- 3 one-to-many -->
+  <rect x="40" y="516" width="260" height="70" rx="10" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
+  <circle cx="60" cy="536" r="11" fill="#1f2328"/><text x="60" y="540" class="badge">3</text>
+  <text x="80" y="541" class="bb">publish one-to-many</text>
+  <text x="58" y="562" class="mx">kind=warmup · TTL 5 s</text>
+  <text x="58" y="579" class="s">held until the TTL ends</text>
+
+  <rect x="950" y="520" width="220" height="56" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 3"/>
+  <text x="1060" y="544" class="bb c">Node C, later</text><text x="1060" y="563" class="xs c">sub 8: contains(kind, warm)</text>
+
+  <text x="475" y="612" class="m c halo ntf">copy → sub 4</text>
+  <line x1="172" y1="622" x2="778" y2="622" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#ahn)"/>
+  <text x="325" y="640" class="xs c halo">sub 7 and sub 3 don't match: no copy</text>
+
+  <circle cx="525" cy="660" r="11" fill="#1f2328"/><text x="525" y="664" class="badge">4</text>
+  <text x="615" y="665" class="m c halo">Register [sub 8]</text>
+  <line x1="1060" y1="676" x2="172" y2="676" stroke="#1f2328" stroke-width="1.5" marker-end="url(#ah)"/>
+  <text x="615" y="702" class="m c halo ntf">copy → sub 8, still within the TTL</text>
+  <line x1="172" y1="712" x2="1058" y2="712" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#ahn)"/>
+  <text x="615" y="740" class="xs c halo">after 5 s it is gone from P: a subscription made later never receives it · each subscription gets it at most once</text>
+
+  <!-- notes -->
+  <g transform="translate(40,786)">
+    <rect width="360" height="96" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="18" y="26" class="bb">Registrations are soft state</text>
+    <text x="18" y="48" class="s">Keyed by ProcessId: a restarted process starts</text>
+    <text x="18" y="66" class="s">with none, and deliveries meant for its previous</text>
+    <text x="18" y="84" class="s">life are refused.</text>
+  </g>
+  <g transform="translate(420,786)">
+    <rect width="360" height="96" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="18" y="26" class="bb">Order and memory</text>
+    <text x="18" y="48" class="s">One ordered sender per subscriber node, so each</text>
+    <text x="18" y="66" class="s">subscription sees P's notifications in order. A full</text>
+    <text x="18" y="84" class="s">notification_memory makes publish return Overloaded.</text>
+  </g>
+  <g transform="translate(800,786)">
+    <rect width="360" height="96" rx="10" fill="#fdecec" stroke="#e7b3b8"/>
+    <text x="18" y="26" class="bb">Lost, by design</text>
+    <text x="18" y="48" class="s">Everything P holds if P crashes or leaves; a</text>
+    <text x="18" y="66" class="s">one-to-one offer with an unknown outcome; buffered</text>
+    <text x="18" y="84" class="s">notifications when a subscription ends.</text>
+  </g>
+</svg>

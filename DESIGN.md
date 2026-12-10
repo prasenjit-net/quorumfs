@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 7, 2026 · @PP · Revision 22 (see [Revision history](#revision-history))
+Dec 9, 2026 · @PP · Revision 23 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -10,6 +10,7 @@ quorumfs is an embeddable Rust library built as a clustering core with optional 
 - **Key-value store (`kv`):** replicated, RAM-backed key-value namespaces, with versions, compare-and-set, transactions, watches and fenced writes.
 - **File system (`volumes`):** replicated, RAM-backed volumes with a small async file API.
 - **Cache (`cache`):** distributed in-memory caches, partitioned across nodes, with configurable replicas, TTLs, eviction and an optional near cache on every node.
+- **Notifications (`notifications`, planned for M12):** small, best-effort notifications sent to a name, one-to-one or one-to-many with a TTL, to subscriptions that filter on attributes. Unlike the three extensions, notifications are not part of the profile (see [Notifications](#notifications)).
 
 The key-value store and the file system share one internal engine, the **store**: replicated namespaces, each one Raft group held whole on each of its replicas. A volume is a namespace with file semantics on top. The cache doesn't use the store: it splits keys into partitions spread across the cluster, and copies each write from a partition's primary to its backups without consensus per write.
 
@@ -23,6 +24,7 @@ Nothing touches disk unless a snapshot sink is configured, and caches never do. 
   - **Repair window:** after a failure, the namespace runs one replica short until repair finishes. Repair takes `replace_after` plus the time to stream a snapshot to the new replica, and a second failure inside that window can stall a 3-replica namespace.
   - **Total loss:** losing every replica at once, for example in a full cluster restart, loses the data unless a snapshot sink is configured.
 - **Caches** keep an acknowledged write as long as one in-sync copy of its partition stays alive, until the entry is overwritten, deleted, expired or evicted. A partition whose every copy is lost comes back empty.
+- **Notifications** are not durable at all: each one lives only in its publisher's memory until it is delivered or its TTL ends, and is delivered at most once.
 
 **Goals**
 
@@ -33,6 +35,7 @@ Nothing touches disk unless a snapshot sink is configured, and caches never do. 
 - Key-value store: get, put, delete, ordered scans, compare-and-set, multi-key transactions, watches and lease-fenced writes, per namespace.
 - File system: write, read, append, rename, delete, list, watch and conditional writes, per volume.
 - Cache: get, put with TTL, compare-and-set and delete on caches partitioned across nodes, with per-cache replica count and an optional per-cache near cache.
+- Notifications: publish to a name, one-to-one or one-to-many with a TTL; subscribe to a name with a filter on string attributes. Nodes with and without notifications share a cluster.
 - Replicated namespaces: per-namespace replica count, write-availability floor, memory cap and read consistency, callable from any node.
 - Recovery: a restarted node rejoins as a new member and receives snapshots from its peers. An operator can recover a namespace after majority loss without two copies of it accepting writes.
 - Rolling upgrades between adjacent versions.
@@ -50,6 +53,7 @@ Nothing touches disk unless a snapshot sink is configured, and caches never do. 
 - Read-through and write-through caching (see [Open questions](#open-questions)).
 - Transactions across namespaces, or between namespaces and caches.
 - Large objects: one write is at most `max_write_bytes`, and one cache entry at most `max_entry_bytes`.
+- A message queue: notifications are never stored durably, acknowledged by the app or redelivered. A change feed that must not lose events is a KV or volume watch.
 - Untrusted or Byzantine nodes.
 
 **Assumptions**
@@ -93,6 +97,8 @@ Profiles must match exactly, not just overlap, for two reasons:
 - Every node can serve every API its cluster offers.
 - Every control voter applies every extension's control entries.
 
+**Outside the profile: notifications.** Notifications are the one optional part that is not an extension, on purpose. They add nothing to the control group, and a node receives a notification only when it has registered a subscription, so a node without them never has a call it can't serve. Nodes with and without notifications therefore share a cluster: a node without them answers the notification service with `NoService`, and its peers ignore that. They can be turned on in a running cluster node by node, and `Extension::ALL` doesn't change. See [Notifications](#notifications).
+
 **Feature flags** on the `quorumfs` facade crate:
 
 | Feature | Default | Adds |
@@ -100,6 +106,7 @@ Profiles must match exactly, not just overlap, for two reasons:
 | `kv` | off | `quorumfs-store` and `quorumfs-kv`: replicated namespaces, the KV API, snapshot sinks. |
 | `volumes` | off | `quorumfs-store` and `quorumfs-volume`: replicated namespaces, the file API, snapshot sinks. |
 | `cache` | off | `quorumfs-cache`: partitioned caches, near caches, the cache API. |
+| `notifications` | off | Planned (M12). `quorumfs-notify`: publish and subscribe. Not a profile extension: turned on per node with `notification_memory`. |
 | `k8s` | off | Reserved: Kubernetes API discovery (`kube`). Not implemented yet; adds nothing. |
 | `mdns` | off | Reserved: LAN discovery (`mdns-sd`). Not implemented yet; adds nothing. |
 | `certs` | off | `ClusterCa`: a cluster CA that issues node certificates (`rcgen`). |
@@ -126,6 +133,8 @@ The boundary between the core and each extension is one internal trait, `Control
 
 An extension adds its own state and entry types to the control state machine, receives membership notifications, and runs coordination duties on the control leader. The core never depends on extension code, and no extension depends on another.
 
+**Notifications (`notifications`, planned)** sit outside this boundary. The notification service uses only membership, to know which peers are alive, and the transport. It adds no control state, no Raft group and no `ControlExtension`.
+
 **Write path** (KV namespaces and volumes)
 
 1. The app calls a write, such as `kv.put(key, value)` or `vol.write(path, bytes)`, on any node. The handle turns it into a `Command { client, seq, acked, fence, op }` with a fresh sequence number.
@@ -148,6 +157,7 @@ The app sees these handles:
 - With `kv`: `Kv` (key-value namespace).
 - With `volumes`: `Volume` (files).
 - With `cache`: `Cache` (partitioned cache).
+- With `notifications` (planned): `Notifications` (publish and subscribe) and `Subscription`.
 
 Everything is async on tokio, and handles can be used from any runtime. Names below are a starting point, not final.
 
@@ -270,6 +280,31 @@ cache.delete("session/42").await?;
 let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip the near cache
 ```
 
+**Notifications** (feature `notifications`, planned)
+
+```rust
+use std::time::Duration;
+use quorumfs::{Filter, Notification};
+
+let cluster = Cluster::builder()
+    // ... core options, and any extensions ...
+    .notification_memory(64 << 20)                 // turns notifications on for this node
+    .join().await?;
+
+let n = cluster.notifications()?;                  // Err(NotEnabled) without notification_memory
+n.publish("events", Notification::one_to_one(job)              // exactly one subscription gets it
+    .attr("tenant", "42")
+    .ttl(Duration::from_secs(30))).await?;                     // -> NotificationId, once held here
+n.publish("events", Notification::one_to_many(hint)            // every matching subscription gets a copy
+    .attr("kind", "warmup")
+    .ttl(Duration::from_secs(5))).await?;
+
+let mut work = n.subscribe("events", Filter::all().eq("tenant", "42")).await?;
+let mut hints = n.subscribe("events", Filter::all().contains("kind", "warm").exists("region")).await?;
+let r = work.recv().await?;                        // Received { id, delivery, attrs, payload }
+drop(hints);                                       // dropping a subscription ends it
+```
+
 **Operator calls** (not part of normal app flow):
 
 - Always: `cluster.force_recover_control(assert_dead)`.
@@ -285,6 +320,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
 - KV namespaces and volumes share one name space per cluster, and caches have their own. Opening a name as the wrong kind, or with a different config, fails with `ConfigMismatch`. `cluster.volume()`, `cluster.kv()` and `cluster.cache()` open or create; `open_volume()`, `open_kv()` and `open_cache()` only open.
 - Every namespace operation works from any node. A node that holds no replica forwards writes and `Linearizable`/`Lease` reads to the leader, sends `Local` reads to the closest replica (same zone first), and subscribes watches to a replica's stream.
 - Every cache operation works from any node: the handle sends each key to its partition's primary (see [Cache](#cache)).
+- Notifications are per node, not per cluster: `cluster.notifications()` returns `NotEnabled` on a node built without `notification_memory`, whatever the cluster's profile. `publish` returns once the notification is held on this node, not once it is delivered (see [Notifications](#notifications)).
 - `ReadMode`: `Linearizable` (leader confirms with a quorum), `Lease` (leader lease, no round trip; relies on the timing assumptions), `Local` (this replica, or the closest one if this node holds none; may be stale). Each namespace has a `default_read`, and `*_with` methods override it per call.
 - `CacheRead`: `Primary` (the partition's primary; never older than a completed write) and `Nearest` (the closest copy; may be stale). With a near cache, a plain `get` reads the near cache first.
 - Errors are typed:
@@ -293,6 +329,7 @@ let fresh = cache.get_with("session/42", CacheRead::Primary).await?;  // skip th
   - Store: also `QuotaExceeded`, `Fenced`.
   - Volumes: also `InvalidPath`.
   - Cache: also `NotEnoughCapacity`.
+  - Notifications: `Config` (an invalid name, TTL or filter), `TooLarge` (its `cfg` gate gains `notifications`), and a new `Overloaded`: `publish` found this node's `notification_memory` full.
   - `Timeout` on a write means the outcome is unknown.
 
 ## Membership with Foca
@@ -872,6 +909,128 @@ The control leader runs these. Every table change is a control-group entry whose
 | Control group loses its majority | Caches keep serving until node leases expire, then stop cluster-wide until `force_recover_control`. No failover or rebalancing meanwhile. |
 | Full cluster restart | Every cache is lost with the control group. Bootstrap a new cluster; `cluster.cache()` recreates each cache, empty. |
 
+## Notifications
+
+Feature `notifications`, planned for [M12](#milestones). Nodes send each other small, unimportant notifications: cache warm-ups, nudges, work hints. Delivery is best-effort, in memory and at most once. This is not a message queue: nothing is stored durably, acknowledged by the app or redelivered, and a notification can be lost.
+
+| Need | Use |
+| --- | --- |
+| A change feed that must not lose events: ordered, resumable from a revision | A KV or volume watch (`kv.watch`, `vol.watch`) |
+| A hint to whichever nodes are listening now, where losing one is fine | Notifications |
+
+![Notifications: a subscriber registers its subscriptions with every peer; a one-to-one notification goes to one matching subscription and is gone, a one-to-many notification is held until its TTL ends and reaches late subscribers too](docs/diagrams/12-notifications.svg)
+
+### The model
+
+- **There are no queues to create.** A notification is sent to a name, such as `events`. The name is only an address: nothing is created, configured, owned or deleted, and nothing about it is in the control group.
+- **Each notification carries its own rules:** its delivery (one-to-one or one-to-many), its TTL, string attributes and an opaque payload. Notifications with different deliveries and TTLs can share a name.
+- **Any node can subscribe to a name, with a filter on the attributes.** A notification goes only to subscriptions whose name matches and whose filter matches its attributes. One node can hold several subscriptions, to the same name or to others.
+- **One-to-one:** exactly one matching subscription receives the notification, at most once. Once received, it is gone. If no subscription matches, it waits until one does or until its TTL ends.
+- **One-to-many:** every matching subscription receives its own copy, at most once, until the TTL ends. This includes subscriptions made after the notification was published. Once the TTL ends the notification is gone, and a subscription made later never receives it.
+
+### Names, attributes and filters
+
+- **Names:** 1 to 255 bytes of UTF-8, compared exactly and case-sensitively. There are no wildcards.
+- **Attributes:** string keys and values; at most 32 per notification, 4 KiB in all.
+- **Filters:** a conjunction of at most 16 conditions. An empty filter (`Filter::all()`) matches every notification.
+  - `eq(k, v)`: the attribute `k` is present and equal to `v`.
+  - `contains(k, s)`: the attribute `k` is present and its value contains the substring `s`.
+  - `exists(k)`: the attribute `k` is present, with any value.
+- **Matching** is case-sensitive and byte-wise. There are no numeric comparisons and no regular expressions.
+
+**Limits.** These are fixed constants, the same on every node, so publishers and receivers agree on them:
+
+| Limit | Value |
+| --- | --- |
+| Payload | 64 KiB |
+| Attributes | 32, 4 KiB in all |
+| TTL | more than zero, at most 1 hour; default 30 s |
+| Subscriptions per node | 256 |
+| Buffer per subscription | 1,024 notifications or 4 MiB, whichever comes first |
+
+An invalid name, TTL or filter fails with `Config`; a payload or attributes over their limits fail with `TooLarge`.
+
+### Delivery
+
+**One-to-one.**
+
+- The publisher offers the notification to one matching subscription at a time, rotating among them.
+- The outcome of an offer decides what happens next:
+
+  | Outcome of the offer | Next step |
+  | --- | --- |
+  | Accepted | The notification is gone. |
+  | Not sent (the connection failed before the request was fully written) | Offer it to the next subscription. |
+  | Refused (the buffer is full, or the subscription has ended) | Offer it to the next subscription. |
+  | Unknown (the reply was lost, or the deadline passed after sending) | Count it as delivered. The notification is gone. |
+
+- So a one-to-one notification reaches at most one subscription: sometimes none, never two.
+- If no subscription matches, or every one refuses, the notification waits. It is offered again when a matching subscription registers, or after a short backoff, until its TTL ends.
+
+**One-to-many.**
+
+- The publisher sends a copy to each matching subscription. When several subscriptions on one node match, one request carries the notification and each subscription gets its own copy.
+- The publisher remembers which subscriptions already have the notification, and an unknown outcome counts as delivered, so each subscription receives it at most once.
+- A subscription whose registration reaches the publisher before the TTL ends receives the notification then.
+- A full buffer drops its oldest notification to make room: one-to-many is for the latest news.
+
+**Order.** One publisher's notifications reach one subscription in the order they were published, with gaps where some were lost. There is no order between publishers.
+
+**Clocks.** A TTL runs on the publisher's monotonic clock, from the moment of publishing. Other nodes' clocks never matter, and no wall clock is read.
+
+### How it works
+
+Each notification stays in the memory of the node that published it until it is delivered or expires. There is no owner node, no catalog and no Raft: only membership (who is alive) and the transport.
+
+**Registrations are soft state.**
+
+- Each node sends its whole set of subscriptions, each with its id, name and filter, to every live peer: at once when the set changes, and every 2 s as a renewal.
+- A publisher keeps a node's registration until it misses three renewals, SWIM reports the node down, or a newer set replaces it.
+- A node's own subscriptions are registered locally too, so a publisher delivers to itself without the network.
+- Registrations are keyed by `ProcessId`. A process restarted at the same address starts with no subscriptions, and a receiver refuses a delivery addressed to another process, so nothing meant for the old process reaches the new one.
+
+**Sending.**
+
+- Each publisher keeps one ordered sending task per subscriber node, which is what keeps per-publisher order.
+- A `Deliver` request names its target process, the subscription ids, and the notification's id, delivery, attributes and payload.
+- The receiver checks the target process and that each subscription is still live, puts the notification in each subscription's buffer, and answers per subscription with `Accepted` or `Refused(reason)`.
+- **Telling "not sent" from "unknown".** One-to-one must know whether a failed request may have reached the receiver. Today `TransportError::Unreachable` covers both. The transport splits it: `Unreachable` stays for failures before the request is fully written (before `send.finish()` returns), and a new `Lost` covers failures after it. `TransportError` is `#[non_exhaustive]`, and every existing caller (control calls, the store, the cache) handles `Lost` as it handles `Unreachable`. The simulated transport makes the same distinction: a dropped request is `Unreachable`, a dropped reply `Lost`.
+
+**Routing.** The notification service runs on transport service 6. A node without notifications has no handler there and answers `NoService`. A subscriber ignores that answer to a registration, and a publisher never sends to a node that hasn't registered.
+
+**Partitions.** A subscriber cut off from a publisher stops renewing its registration, and the publisher drops it. A one-to-one notification then goes to another matching subscription. A one-to-many notification is still held: if the partition heals before its TTL ends, the subscriber registers again and receives its copy then.
+
+**Memory.**
+
+- `notification_memory` bounds what a node has published and still holds: payloads, attributes and the per-entry overhead. A publish that wouldn't fit returns `Overloaded`; nothing already held is dropped for it.
+- Receive buffers are bounded by the per-subscription limits and the subscriptions-per-node limit.
+- Registrations from peers are bounded by the same limits, which the receiver enforces.
+
+**Leaving.** `leave()` sends an empty registration to every peer, ends local subscriptions with `Shutdown`, and drops held notifications.
+
+### Notification guarantees and losses
+
+**Guarantees.**
+
+- **At most once:** a one-to-one notification is received by at most one subscription; a one-to-many notification is received at most once by each subscription.
+- **Expiry:** no subscription receives a notification after its TTL ends, measured on the publisher's clock.
+- **Order:** per publisher and per subscription, in publish order, with gaps.
+- **Identity:** a restarted process never receives what was meant for its previous life.
+- **Not provided:** durability, acknowledgement by the app, redelivery, order across publishers, and delivery to nodes that aren't subscribed when the TTL ends.
+
+**What is lost, by design**
+
+| Event | Outcome |
+| --- | --- |
+| The publisher crashes, restarts or leaves | Every notification it still holds is lost. |
+| A one-to-one offer's outcome is unknown | The notification counts as delivered, and may have reached no one. |
+| A subscription ends, or its process stops | The notifications in its buffer are lost. |
+| A subscription's buffer is full | One-to-many drops its oldest notification; one-to-one is refused and offered elsewhere. |
+| The TTL ends before delivery | The notification is gone, for every subscription. |
+| The app crashes after `recv()` returns | The notification is gone; nothing redelivers it. |
+| A network partition | Subscribers out of reach are dropped after three missed renewals. One-to-one goes to another subscription; one-to-many reaches them if the partition heals before the TTL ends. |
+| Control group loses its majority, or `force_recover_control` | No effect: notifications don't use the control group. |
+
 ## Cluster config and operations
 
 | Field | Applies | Default | Meaning |
@@ -884,6 +1043,7 @@ The control leader runs these. Every table change is a control-group entry whose
 | `store_memory` | `kv` or `volumes` | required | Bytes this node may reserve for namespace replicas. |
 | `cache_memory` | `cache` | required | Bytes this node may reserve for cache partitions and near caches. |
 | `cache_partitions` | `cache` | 256 | Partitions shared by every cache. Fixed at bootstrap. |
+| `notification_memory` | `notifications` | unset | Bytes this node may hold for notifications it has published and not yet delivered. Setting it turns notifications on for this node; unset, `cluster.notifications()` returns `NotEnabled`. Per node, not per cluster. |
 
 **`cluster.leave()`** runs these steps:
 
@@ -893,7 +1053,8 @@ The control leader runs these. Every table change is a control-group entry whose
    2. Ask the control leader for a replacement. The namespace leader adds it as a learner, then promotes it and removes this node.
    3. Wait until the full replica count is restored.
 3. With the cache, for each partition copy this node holds: the control leader assigns a replacement, which copies the partition and joins the in-sync set; then a table change removes this node, moving the primary role first if this node holds it.
-4. Release held leases and the node lease, then leave Foca.
+4. With notifications, send an empty registration to every peer, end local subscriptions and drop held notifications. Nothing is handed off.
+5. Release held leases and the node lease, then leave Foca.
 
 Each wait is bounded by `leave_timeout`, after which `leave()` fails with `NoReplacementTarget` unless `LeaveOptions { shrink: true }` is set. With shrink, namespaces and partitions run one copy short until the node returns.
 
@@ -925,11 +1086,13 @@ quorumfs records through the `metrics` facade and exports nothing itself: the ap
   - Node-lease and lease renewals (succeeded or failed), and leases lost.
   - Fenced writes refused, by the node that wrote.
   - Cache reads and near-cache reads (hit or miss), evictions on the primary, failovers by the control leader (applied table changes that replace a dead primary), and in-sync shrinks by the primary.
+  - Notifications (planned), by the publisher: published (`quorumfs_notifications_published_total{delivery}`), offers by result (`quorumfs_notifications_delivered_total{delivery, result}`, where `result` is `accepted`, `refused`, `not_sent` or `unknown`) and expiries (`quorumfs_notifications_expired_total{delivery}`). By the receiver: notifications dropped from a buffer (`quorumfs_notifications_dropped_total{reason}`: buffer full or subscription ended).
 - **Samples** are taken every second on each node's runtime:
   - Memory per pool (`store`, `cache`): budget, reserved and used.
+  - Notifications (planned): bytes held against `notification_memory` (`quorumfs_notifications_held_bytes`) and local subscriptions (`quorumfs_notifications_subscriptions`).
   - Under-replication: the number of namespaces and partitions short of copies, how long the oldest has been short, and a histogram of repair durations. Only the control leader reports these, so a repair isn't counted once per node; a new leader times from its first sample.
 - **Under-replicated** means, from the tables every node holds and the processes gossip sees: a namespace with fewer voters on live processes than `replicas`; a partition with fewer in-sync copies on live processes than its caches' largest `replicas`. `health()` uses the same test, on every node.
-- Labels are bounded: group kinds, pools, results and cache names. Namespace names aren't labels.
+- Labels are bounded: group kinds, pools, results, deliveries, reasons and cache names. Namespace names, notification names, attributes and payloads aren't labels.
 
 ## Compatibility and upgrades
 
@@ -945,6 +1108,8 @@ Wire and log encodings use postcard, which is not self-describing, so compatibil
 
 As built (M10): protocol 2 is the first raise. It brings forced control recovery, sink restores (`Restore` and `Adopt` store entries), store deletion tombstones, control snapshot format 2 (the core records recoveries) and store section format 2. The control leader raises `active_proto` to the highest version every gossip member speaks, and refuses a Raft id to a node whose range doesn't include the active version. A new cluster starts at the newest version its bootstrap node speaks, so a cluster that must admit older nodes is bootstrapped by one of them. `ApplyContext` carries `active_proto`, so apply behavior that older nodes lack (tombstones) waits for it; `ControlExtension::snapshot_format(proto)` and `snapshot(proto)` write a section every node speaking `proto` can read. Sink blobs start with a magic and a format version (1).
 
+**Notifications (planned).** They need no `active_proto` raise to start: they add nothing to the control group, its log or its snapshots, and a node without them answers transport service 6 with `NoService`, which its peers ignore. So they can be turned on in a running cluster node by node, and can ship in a patch release. Their requests and replies are new postcard enums, append-only like every other encoding; a later change that older nodes can't decode is gated on `active_proto`, as for other services.
+
 **Changing profile.** A cluster's profile can't change in place. To add or remove an extension, bootstrap a new cluster with the new profile, a new `cluster_id` and new ports, and move the app over. Lease tokens start over there, so external systems that check tokens must accept the new cluster's tokens; resetting their high-water mark is the app's decision. To keep KV data or volumes, export them with a snapshot sink and restore them into the new cluster with `restore_namespace`. Caches start empty in the new cluster.
 
 ## Security
@@ -952,7 +1117,7 @@ As built (M10): protocol 2 is the first raise. It brings forced control recovery
 - **Transport:** QUIC uses mutual TLS 1.3 (rustls with aws-lc-rs). Each node presents a certificate signed by the cluster CA from `TlsConfig`, and peers reject anything else. Peers are dialled by IP address, so certificates are checked against one shared DNS name, `quorumfs` by default (`TlsConfig::server_name` changes it): every node certificate carries it as a subject alternative name. A self-signed mode exists only behind the `dev-insecure` feature. For clusters without a PKI, the `certs` feature adds `ClusterCa`: a CA whose certificate and key the operator keeps, which issues node certificates with the shared name. Its subject is fixed, so a CA loaded back from PEM signs exactly as the one generated; loading checks that a probe certificate verifies against the CA certificate.
 - **Gossip:** authenticated with HMAC and replay protection, as described under Foca. `cluster_id` and profile keep clusters that share a network apart.
 - **Operator calls:** `force_recover*`, `restore_namespace`, `delete_namespace` and `delete_cache` are Rust calls inside the app. quorumfs exposes no remote admin endpoint, so access control is the app's job.
-- **Data access:** any node in the cluster can read and write every namespace and every cache; there is no per-namespace or per-cache access control in v1.
+- **Data access:** any node in the cluster can read and write every namespace and every cache; there is no per-namespace or per-cache access control in v1. Likewise, any node can publish to and subscribe to any notification name.
 
 ## Crate layout and dependencies
 
@@ -961,8 +1126,9 @@ A Cargo workspace with one public facade crate and internal crates per part, so 
 - `quorumfs-kv` → `quorumfs-store` → `quorumfs-control`
 - `quorumfs-volume` → `quorumfs-store` → `quorumfs-control`
 - `quorumfs-cache` → `quorumfs-control`
+- `quorumfs-notify` → `quorumfs-membership` and `quorumfs-transport` (planned; no control group)
 
-Nothing depends on a crate above it, and the facade pulls in each extension crate only with its feature.
+Nothing depends on a crate above it, and the facade pulls in each extension crate, and `quorumfs-notify`, only with its feature.
 
 ```text
 quorumfs/
@@ -981,6 +1147,7 @@ quorumfs/
 │   ├── quorumfs-volume/       # file API over store namespaces: path rules, FileContent, FsEvent
 │   ├── quorumfs-cache/        # Cache extension, partition table, partition manager, in-sync replication,
 │   │                          #   failover, rebalancing, eviction, near cache, Cache API
+│   ├── quorumfs-notify/       # planned: registrations, filters, held notifications, delivery tasks
 │   └── quorumfs-testkit/      # simulated cluster, network and clocks, fault injection, history checkers
 └── examples/
     ├── leader-job.rs          # core only (default features)
@@ -1017,12 +1184,13 @@ The workspace uses edition 2024 and an MSRV of Rust 1.88, the minimum both foca 
 
 ## Milestones
 
-Twelve phases, each ending in a test that proves it before the next one starts. Each part is complete before work on the next begins:
+Thirteen phases, each ending in a test that proves it before the next one starts. Each part is complete before work on the next begins:
 
 - the core after M3;
 - the cache after M5;
 - the key-value store after M8;
-- volumes after M9.
+- volumes after M9;
+- notifications after M12, planned after the 0.2 releases.
 
 Hand Claude Code one milestone at a time, with this doc in the repo.
 
@@ -1170,6 +1338,23 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 * Exit: chaos suite green in every tested profile; publish 0.1.0.
 
+**M12 — Notifications (planned)**
+
+- [ ] Transport first, as its own pull request: split `TransportError::Unreachable` (failure before the request is fully written) from a new `Lost` (failure after), in QUIC and in the simulated transport; existing callers handle `Lost` as `Unreachable`.
+- [ ] `quorumfs-notify` on membership and transport only: names, attributes, filters and limits; registrations keyed by `ProcessId` with renewal and expiry; held notifications bounded by `notification_memory`; one ordered sending task per subscriber node; one-to-one offers with rotation and outcomes; one-to-many copies with per-subscription tracking; receive buffers; transport service 6.
+- [ ] Facade: the `notifications` feature, `ClusterBuilder::notification_memory`, `Cluster::notifications`, `Notifications`, `Notification`, `Filter`, `Subscription`, `Received`, `Delivery`, `NotificationId`; `Error::Overloaded`; `TooLarge` gated on `notifications` too; the part of `leave()` for notifications; metrics.
+- [ ] Testkit: `ClusterOptions { notifications: Some(..) }` and a history of publishes and receipts with its checkers.
+- [ ] CI: a sixth feature set (`notifications`) in the clippy and test matrix and in `ci/check-deps.sh`.
+- [ ] Docs: CHANGELOG, `llms-full.txt`, `llms.txt`, README, the metrics guide, a "watch or notification?" section in the choosing-extensions guide, and a runnable example.
+
+* Exit:
+  - Under lost replies, pauses, partitions and restarts, each one-to-one notification is received at most once across all subscriptions, and each one-to-many notification at most once per subscription.
+  - With no faults, every matching subscription that registers before the TTL ends receives a one-to-many notification, including subscriptions made after it was published and subscribers back from a healed partition.
+  - With clock drift on, no subscription receives a notification after its TTL ends on the publisher's clock.
+  - A restarted process receives nothing meant for its previous life, and a crashed publisher's notifications are never delivered later.
+  - A cluster mixing nodes with and without notifications works, over real QUIC.
+  - A `--features notifications` build contains no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`, and a core build no `quorumfs-notify`.
+
 ## Testing strategy
 
 Correctness is proven by invariants checked over recorded histories in a simulated, fault-injected cluster, not by happy-path tests alone. With three independent extensions there are eight profiles; the **tested profiles** are the core alone, each extension alone, and all three together. Every part is tested in every tested profile that includes it.
@@ -1182,6 +1367,7 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - The extension registry: each extension's entries round-trip, and adding an extension leaves the core's and other extensions' encodings unchanged.
   - `NamespaceTree::apply` against a model ordered map with proptest, covering every `StoreOp`, transactions, fences, quotas, resent commands, and key and path rules.
   - A cache partition copy against a model map with proptest, covering every cache command, TTLs, eviction, resent commands and version order.
+  - The notification filter matcher against a model with proptest (planned).
   - The key-to-partition hash against pinned test vectors.
 - Storage conformance: openraft's storage test suite on `MemLogStore` with `ControlState` holding no extension, `Store`, `Cache`, and both, and with `NamespaceTree`.
 - Determinism: control and namespace state hashes are compared at equal applied indexes throughout every simulation run.
@@ -1191,7 +1377,8 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - Lease histories are checked for token order and overlap.
   - Namespace histories, both KV and volumes, are checked for linearizability over the whole namespace as one map, covering every operation, transactions included. The model applies each resent command once.
   - Cache histories are checked per key: primary reads and acknowledged writes for linearizability, and near-cache reads for staleness of at most `max_staleness`. The model allows entries to disappear only through expiry, eviction, or the loss of every copy of their partition.
-- Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `imbl`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`.
+  - Notification histories (planned) record each publish and each receipt, and are checked for at-most-once delivery, expiry on the publisher's clock, and per-publisher order.
+- Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `imbl`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`. With M12, the notifications build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`, and the core build no `quorumfs-notify`.
 
 **Fault scenarios**
 
@@ -1224,6 +1411,13 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - Fill a cache past `max_bytes` (expect eviction, never `QuotaExceeded`); TTLs across a failover.
   - Drop invalidation messages (expect near reads still within `max_staleness`).
   - Kill the control leader mid-rebalance.
+- With notifications (planned):
+  - Drop replies to one-to-one offers (expect at most one receipt, and sometimes none).
+  - Restart a subscriber on the same address while notifications are in flight (expect nothing for the old process to reach the new one).
+  - Partition subscribers away and heal before and after a one-to-many TTL ends.
+  - Kill a publisher holding notifications (expect none delivered later).
+  - Fill `notification_memory` (expect `Overloaded`) and a subscription's buffer (expect one-to-one moved elsewhere, one-to-many oldest dropped).
+  - Mix one-to-one and one-to-many notifications on one name, and nodes with and without notifications in one cluster.
 
 **Invariants**
 
@@ -1246,6 +1440,12 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - A key's versions strictly increase, and a resent cache command takes effect at most once.
   - A node's cache reservations never exceed its cache budget, and no copy holds more than its share of `max_bytes`.
   - A near read is never older than `max_staleness`.
+- With notifications (planned):
+  - A one-to-one notification is received by at most one subscription.
+  - A one-to-many notification is received at most once by each subscription.
+  - No notification is received after its TTL ends on the publisher's clock.
+  - One publisher's notifications reach a subscription in publish order.
+  - No notification addressed to a process reaches a later process at the same address.
 
 ## Open questions
 
@@ -1271,8 +1471,19 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] Automatic bootstrap (for example `bootstrap_expect(n)`) as a convenience over explicit `.bootstrap()`, and how to make it partition-safe.
 - [ ] Snapshot sink targets beyond a local directory (S3 and others) and their format.
 - [ ] FUSE adapter: worth it, and which subset of POSIX it would promise.
+- [ ] Notifications: when `notification_memory` is full, refuse the new notification (the plan) or drop the oldest held one?
+- [ ] Notifications: one-to-one fairness by subscription (the plan) or by node first, so a node with many subscriptions doesn't take most of the work?
+- [ ] Notifications: a `publish_and_wait` that reports a one-to-one outcome (accepted, unknown or expired)?
+- [ ] Notifications: are 2 s renewals and three misses right for clusters of tens of nodes, or should a version counter in `NodeMeta` replace the periodic full renewal?
 
 ## Revision history
+
+**Revision 23: notifications (planned)**
+
+- **New part:** best-effort, in-memory notifications sent to a name, one-to-one or one-to-many with a TTL, to subscriptions that filter on string attributes (see [Notifications](#notifications)). Planned as M12; nothing is built yet.
+- **Outside the profile:** notifications are not an extension and add nothing to the control group, so nodes with and without them share a cluster and `Extension::ALL` doesn't change (see [Profiles and extensions](#profiles-and-extensions)).
+- **Transport:** `TransportError::Lost` will separate a request lost after it was fully written from one never sent, so one-to-one delivery stays at most once.
+- **Plan:** feature `notifications`, crate `quorumfs-notify` on membership and transport, transport service 6, the `notification_memory` setting, `Error::Overloaded`, and notification metrics, tests and open questions.
 
 **Revision 22: namespace groups form without their first voter**
 
