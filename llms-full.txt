@@ -10,7 +10,7 @@
 >
 > This file covers the whole public API of the `quorumfs` crate, with defaults, errors, patterns and pitfalls. It is written for agents that generate code using the crate. To work on the repository itself, read `AGENTS.md`. The authoritative design document is `DESIGN.md` in the repository.
 
-Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quorumfs. Everything below matches version 0.2.1.
+Source: https://github.com/prasenjit-net/quorumfs. API docs: https://docs.rs/quorumfs. Everything below matches version 0.2.2.
 
 ---
 
@@ -45,7 +45,7 @@ bytes = "1" # only if you name Bytes yourself; the API takes `impl Into<Bytes>`
 | `kv` | `Cluster::kv/open_kv`, `Kv`, `KvConfig`, `Txn`, `Compare`, `Op`, watches. |
 | `volumes` | `Cluster::volume/open_volume`, `Volume`, `VolumeConfig`, `FsWatch`. |
 | `cache` | `Cluster::cache/open_cache/delete_cache`, `Cache`, `CacheConfig`, `NearCache`. |
-| `notifications` | `Cluster::notifications`, `Notifications`, `Notification`, `Filter`, `Subscription`, `Received`, `NotificationId`, `Delivery`; builder `notification_memory`; `Error::Overloaded`. |
+| `notifications` | Since 0.2.2. `Cluster::notifications`, `Notifications`, `Notification`, `Filter`, `Subscription`, `Received`, `NotificationId`, `Delivery`; builder `notification_memory`; `Error::Overloaded`. |
 | `certs` | `ClusterCa` and `NodeCert`: a cluster CA that issues node certificates (since 0.2.1). |
 | `dev-insecure` | `TlsConfig::insecure_self_signed()`, for local development only. |
 | `k8s`, `mdns` | Reserved for Kubernetes API and LAN discovery. **They add nothing yet.** For Kubernetes, use `Discovery::Dns` on a headless service. |
@@ -463,7 +463,7 @@ async fn cache_demo(cluster: &Cluster) -> Result<(), Error> {
   - `NotEnoughReplicas` if fewer nodes run the cache than `replicas`;
   - `NotEnoughCapacity` if the nodes' `cache_memory` can't hold `max_bytes × replicas` on top of the existing caches.
 
-## 9. Notifications (feature `notifications`)
+## 9. Notifications (feature `notifications`, since 0.2.2)
 
 ```rust
 use std::time::Duration;

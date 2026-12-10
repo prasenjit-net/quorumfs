@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-cache"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-control"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-kv"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "quorumfs-store",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-membership"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "foca",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-notify"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-raft"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "imbl",
@@ -1162,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-testkit"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "metrics",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-transport"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "quinn",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "quorumfs-volume"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "proptest",

@@ -1,6 +1,6 @@
 # quorumfs
 
-> Embeddable clustering for Rust apps. A library, not a server: each app process runs a quorumfs node. The core adds SWIM membership (Foca), a Raft control group (openraft), node leases, and named leases with fencing tokens for leader election. Optional cargo features add replicated KV namespaces (`kv`), replicated volumes with a file API (`volumes`) a partitioned in-memory cache with a near cache (`cache`), and best-effort notifications between nodes (`notifications`). Everything is in memory, nodes talk over QUIC with mutual TLS, and the async API runs on tokio. Rust 2024, MSRV 1.88, dual MIT/Apache-2.0.
+> Embeddable clustering for Rust apps. A library, not a server: each app process runs a quorumfs node. The core adds SWIM membership (Foca), a Raft control group (openraft), node leases, and named leases with fencing tokens for leader election. Optional cargo features add replicated KV namespaces (`kv`), replicated volumes with a file API (`volumes`) a partitioned in-memory cache with a near cache (`cache`), and best-effort notifications between nodes (`notifications`, since 0.2.2). Everything is in memory, nodes talk over QUIC with mutual TLS, and the async API runs on tokio. Rust 2024, MSRV 1.88, dual MIT/Apache-2.0.
 
 Facts an agent needs first:
 
