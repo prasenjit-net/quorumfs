@@ -48,10 +48,13 @@ pub struct ServiceId(pub u8);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransportError {
-    /// No response arrived before the deadline. The request may or may not have been handled.
+    /// No response arrived before the deadline, after the whole request was sent. The
+    /// request may or may not have been handled. A deadline that passes before then is
+    /// [`Unreachable`](Self::Unreachable).
     #[error("request timed out")]
     Timeout,
-    /// The peer could not be reached, or the connection failed.
+    /// The request was never fully sent: the peer could not be reached, or the connection
+    /// failed before the whole request was written. The peer did not handle it.
     #[error("peer unreachable: {0}")]
     Unreachable(String),
     /// The peer has no handler for this service.
@@ -82,6 +85,10 @@ pub enum TransportError {
     /// A socket error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The whole request was sent, then the connection failed before the response
+    /// arrived. The peer may or may not have handled it.
+    #[error("response lost: {0}")]
+    Lost(String),
 }
 
 /// Request/response messaging between nodes.
@@ -93,7 +100,9 @@ pub trait Transport: Clone + Send + Sync + 'static {
 
     /// Send `body` to `service` on the node at `to` and wait for its response.
     ///
-    /// On [`TransportError::Timeout`] the outcome is unknown: the handler may have run.
+    /// On [`TransportError::Timeout`] and [`TransportError::Lost`] the outcome is unknown:
+    /// the handler may have run. On [`TransportError::Unreachable`] it did not: the request
+    /// was never fully sent.
     fn request(
         &self,
         to: SocketAddr,
@@ -110,8 +119,9 @@ pub trait Transport: Clone + Send + Sync + 'static {
     /// closes. Frames flow with backpressure, so a large transfer is never held whole in
     /// memory on either side; each is at most [`MAX_MESSAGE_BYTES`].
     ///
-    /// `timeout` covers the whole stream. On [`TransportError::Timeout`] the outcome is
-    /// unknown.
+    /// `timeout` covers the whole stream. On [`TransportError::Timeout`] and
+    /// [`TransportError::Lost`] the outcome is unknown; on [`TransportError::Unreachable`]
+    /// the handler never saw the end of the stream.
     fn stream(
         &self,
         to: SocketAddr,

@@ -315,15 +315,36 @@ impl SimNetwork {
         result
     }
 
-    /// Wait out one leg of a request. Never returns if the message is lost: the requester's
-    /// timeout fires instead, as on a real network.
-    async fn leg(&self, from: IpAddr, to: IpAddr) {
+    /// Wait out one leg of a request: `false` if the message is lost. The requester then
+    /// waits for its timeout, as on a real network.
+    async fn leg(&self, from: IpAddr, to: IpAddr) -> bool {
         let Some(delays) = self.plan(from, to) else {
-            return pending().await;
+            return false;
         };
         tokio::time::sleep(delays[0]).await;
-        if !self.arrives(from, to) {
-            pending::<()>().await;
+        self.arrives(from, to)
+    }
+}
+
+/// How far a request got, which decides the error when its deadline passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// No copy of it can reach a handler: lost, refused, or still in flight (and dropped with
+    /// the request). [`TransportError::Unreachable`].
+    NotSent,
+    /// A copy may be with a handler, which hasn't answered.
+    /// [`TransportError::Timeout`].
+    Sent,
+    /// A handler answered and the answer was lost. [`TransportError::Lost`].
+    ReplyLost,
+}
+
+impl Fate {
+    fn timeout_error(self) -> TransportError {
+        match self {
+            Fate::NotSent => TransportError::Unreachable("the request was lost".into()),
+            Fate::Sent => TransportError::Timeout,
+            Fate::ReplyLost => TransportError::Lost("the response was lost".into()),
         }
     }
 }
@@ -400,17 +421,25 @@ impl Drop for TransportInner {
 
 /// A [`Transport`] on the [`SimNetwork`]. Each request and each response is one message,
 /// subject to the network's faults; a duplicated request reaches the handler twice.
+///
+/// A lost message fails the request when its deadline passes, as on a real network, with
+/// the error QUIC would give: [`TransportError::Unreachable`] if no copy of the request
+/// reached a handler, [`TransportError::Lost`] if the response was lost, and
+/// [`TransportError::Timeout`] if the handler didn't answer in time.
 #[derive(Clone)]
 pub struct SimTransport {
     inner: Arc<TransportInner>,
 }
 
 impl SimTransport {
+    /// One request and its response. A lost message never returns: the caller's deadline
+    /// fires, and `fate` says how far the request got.
     async fn exchange(
         &self,
         to: SocketAddr,
         service: ServiceId,
         body: Bytes,
+        fate: &mut Fate,
     ) -> Result<Bytes, TransportError> {
         let net = &self.inner.net;
         let from = self.inner.addr;
@@ -421,7 +450,11 @@ impl SimTransport {
         let Some(delays) = net.plan(from.ip(), to.ip()) else {
             return pending().await;
         };
-        // Extra copies reach the handler too; their responses go nowhere.
+        // Extra copies reach the handler too; their responses go nowhere. With one in
+        // flight, the request may be handled whatever happens to the first copy.
+        if delays.len() > 1 {
+            *fate = Fate::Sent;
+        }
         for delay in delays.iter().skip(1).copied() {
             let net = net.clone();
             let body = body.clone();
@@ -443,27 +476,39 @@ impl SimTransport {
             return pending().await;
         };
         if !self.inner.accepts(&handshake) {
-            net.leg(to.ip(), from.ip()).await;
+            if !net.leg(to.ip(), from.ip()).await {
+                return pending().await;
+            }
             return Err(TransportError::Refused(
                 "no common cluster, profile and protocol version".into(),
             ));
         }
         let result = match net.dispatch(&router, from, to, service, body) {
-            Ok(reply) => reply.await.map_err(|_| TransportError::Dropped),
+            Ok(reply) => {
+                *fate = Fate::Sent;
+                reply.await.map_err(|_| TransportError::Dropped)
+            }
             Err(e) => Err(e),
         };
-        net.leg(to.ip(), from.ip()).await;
+        if !net.leg(to.ip(), from.ip()).await {
+            if *fate == Fate::Sent {
+                *fate = Fate::ReplyLost;
+            }
+            return pending().await;
+        }
         result
     }
 
     /// A stream: its opening crosses the network like a request, then frames flow in order
     /// with nothing lost or duplicated, as on a QUIC stream, but stall for good if the hosts
-    /// are cut off from each other meanwhile.
+    /// are cut off from each other meanwhile. `fate` as for [`exchange`](Self::exchange):
+    /// the handler has the stream once its last frame is through.
     async fn stream_exchange(
         &self,
         to: SocketAddr,
         service: ServiceId,
         mut frames: mpsc::Receiver<Bytes>,
+        fate: &mut Fate,
     ) -> Result<Bytes, TransportError> {
         let net = &self.inner.net;
         let from = self.inner.addr;
@@ -471,12 +516,16 @@ impl SimTransport {
             net.state().dropped += 1;
             return pending().await;
         }
-        net.leg(from.ip(), to.ip()).await;
+        if !net.leg(from.ip(), to.ip()).await {
+            return pending().await;
+        }
         let Some((router, handshake)) = net.endpoint(to) else {
             return pending().await;
         };
         if !self.inner.accepts(&handshake) {
-            net.leg(to.ip(), from.ip()).await;
+            if !net.leg(to.ip(), from.ip()).await {
+                return pending().await;
+            }
             return Err(TransportError::Refused(
                 "no common cluster, profile and protocol version".into(),
             ));
@@ -484,7 +533,9 @@ impl SimTransport {
         let sink = match router.dispatch_stream(from, service) {
             Ok(sink) => sink,
             Err(e) => {
-                net.leg(to.ip(), from.ip()).await;
+                if !net.leg(to.ip(), from.ip()).await {
+                    return pending().await;
+                }
                 return Err(e);
             }
         };
@@ -501,8 +552,12 @@ impl SimTransport {
             }
         }
         sink.finish().await;
+        *fate = Fate::Sent;
         let result = sink.reply.await.map_err(|_| TransportError::Dropped);
-        net.leg(to.ip(), from.ip()).await;
+        if !net.leg(to.ip(), from.ip()).await {
+            *fate = Fate::ReplyLost;
+            return pending().await;
+        }
         result
     }
 }
@@ -522,9 +577,10 @@ impl Transport for SimTransport {
         if body.len() > quorumfs_transport::MAX_MESSAGE_BYTES {
             return Err(TransportError::TooLarge);
         }
-        tokio::time::timeout(timeout, self.exchange(to, service, body))
+        let mut fate = Fate::NotSent;
+        tokio::time::timeout(timeout, self.exchange(to, service, body, &mut fate))
             .await
-            .unwrap_or(Err(TransportError::Timeout))
+            .unwrap_or_else(|_| Err(fate.timeout_error()))
     }
 
     fn serve(&self, service: ServiceId) -> Result<mpsc::Receiver<Incoming>, TransportError> {
@@ -538,9 +594,13 @@ impl Transport for SimTransport {
         frames: mpsc::Receiver<Bytes>,
         timeout: Duration,
     ) -> Result<Bytes, TransportError> {
-        tokio::time::timeout(timeout, self.stream_exchange(to, service, frames))
-            .await
-            .unwrap_or(Err(TransportError::Timeout))
+        let mut fate = Fate::NotSent;
+        tokio::time::timeout(
+            timeout,
+            self.stream_exchange(to, service, frames, &mut fate),
+        )
+        .await
+        .unwrap_or_else(|_| Err(fate.timeout_error()))
     }
 
     fn serve_streams(
@@ -654,16 +714,84 @@ mod tests {
             Err(TransportError::NoService(_))
         ));
         net.partition(&[addr(1, 2).ip()], &[addr(2, 2).ip()]);
+        let start = tokio::time::Instant::now();
         assert!(matches!(
             a.request(b.local_addr(), ServiceId(1), "x".into(), t).await,
-            Err(TransportError::Timeout)
+            Err(TransportError::Unreachable(_))
         ));
+        assert_eq!(start.elapsed(), t, "a lost request fails at its deadline");
         net.heal();
         drop(b);
         assert!(matches!(
             a.request(addr(2, 2), ServiceId(1), "x".into(), t).await,
-            Err(TransportError::Timeout)
+            Err(TransportError::Unreachable(_))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_requests_lost_replies_and_slow_handlers_are_told_apart() {
+        let net = SimNetwork::new(5);
+        let a = net.bind_transport(addr(1, 2));
+        let b = net.bind_transport(addr(2, 2));
+        let mut rx = b.serve(ServiceId(1)).unwrap();
+        let t = Duration::from_secs(1);
+        let (handled_tx, mut handled) = mpsc::unbounded_channel();
+        let (answer_tx, mut answer) = mpsc::unbounded_channel::<bool>();
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            while let Some(req) = rx.recv().await {
+                handled_tx.send(()).unwrap();
+                // Answer when told to, or hold the request unanswered.
+                if answer.recv().await == Some(true) {
+                    req.respond(Bytes::new());
+                } else {
+                    unanswered.push(req);
+                }
+            }
+        });
+
+        // The response is lost: the handler ran.
+        let request = tokio::spawn({
+            let a = a.clone();
+            async move { a.request(addr(2, 2), ServiceId(1), Bytes::new(), t).await }
+        });
+        handled.recv().await.unwrap();
+        net.partition(&[addr(1, 2).ip()], &[addr(2, 2).ip()]);
+        answer_tx.send(true).unwrap();
+        let result = request.await.unwrap();
+        assert!(matches!(result, Err(TransportError::Lost(_))), "{result:?}");
+        net.heal();
+
+        // The handler never answers.
+        let request = tokio::spawn({
+            let a = a.clone();
+            async move { a.request(addr(2, 2), ServiceId(1), Bytes::new(), t).await }
+        });
+        handled.recv().await.unwrap();
+        answer_tx.send(false).unwrap();
+        let result = request.await.unwrap();
+        assert!(matches!(result, Err(TransportError::Timeout)), "{result:?}");
+
+        // Every request is lost: no handler ever sees it.
+        net.mute_service(ServiceId(1), true);
+        let result = a.request(addr(2, 2), ServiceId(1), Bytes::new(), t).await;
+        assert!(
+            matches!(result, Err(TransportError::Unreachable(_))),
+            "{result:?}"
+        );
+        assert!(handled.try_recv().is_err());
+
+        // A duplicate may reach the handler even when the first copy is lost, so a lost
+        // duplicated request is not `Unreachable`.
+        net.mute_service(ServiceId(1), false);
+        net.set_faults(Faults {
+            drop: 0.0,
+            duplicate: 1.0,
+            ..Faults::default()
+        });
+        net.pause(addr(2, 2).ip());
+        let result = a.request(addr(2, 2), ServiceId(1), Bytes::new(), t).await;
+        assert!(matches!(result, Err(TransportError::Timeout)), "{result:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -770,7 +898,8 @@ mod tests {
             .unwrap();
         assert_eq!(reply, Bytes::from_static(b"abcde"));
 
-        // A stream whose frames can't arrive times out.
+        // A stream whose frames can't arrive fails at its deadline; its handler never saw
+        // the end of it.
         let (tx, rx) = mpsc::channel(1);
         let pending = tokio::spawn({
             let a = a.clone();
@@ -783,7 +912,7 @@ mod tests {
         drop(tx);
         assert!(matches!(
             pending.await.unwrap(),
-            Err(TransportError::Timeout)
+            Err(TransportError::Unreachable(_))
         ));
     }
 }

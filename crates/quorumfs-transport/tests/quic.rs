@@ -295,3 +295,40 @@ async fn streams_carry_ordered_frames_with_backpressure() {
         Err(TransportError::NoService(ServiceId(9)))
     ));
 }
+
+#[tokio::test]
+async fn a_peer_that_stops_after_the_request_arrived_loses_the_response() {
+    let ca = Ca::new();
+    let a = node(&ca.node_tls("quorumfs")).await;
+    let b = node(&ca.node_tls("quorumfs")).await;
+    let to = b.local_addr();
+    let mut rx = b.serve(ServiceId(1)).unwrap();
+    let request = tokio::spawn({
+        let a = a.clone();
+        async move { a.request(to, ServiceId(1), Bytes::new(), TIMEOUT).await }
+    });
+    // The whole request arrived; the peer stops before it answers.
+    let incoming = rx.recv().await.unwrap();
+    drop(b);
+    let result = request.await.unwrap();
+    assert!(matches!(result, Err(TransportError::Lost(_))), "{result:?}");
+    drop(incoming);
+}
+
+#[tokio::test]
+async fn a_deadline_before_the_request_is_sent_is_unreachable() {
+    let ca = Ca::new();
+    let a = node(&ca.node_tls("quorumfs")).await;
+    // Nothing listens there, so the handshake never completes.
+    let free = std::net::UdpSocket::bind(localhost())
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let result = a
+        .request(free, ECHO, Bytes::new(), Duration::from_millis(200))
+        .await;
+    assert!(
+        matches!(result, Err(TransportError::Unreachable(_))),
+        "{result:?}"
+    );
+}

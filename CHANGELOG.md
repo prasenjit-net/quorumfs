@@ -10,6 +10,18 @@ public API. The release process (`RELEASING.md`) turns the heading into the vers
 
 ## [Unreleased]
 
+### Changed
+
+- The transport tells a request that was never fully sent (`TransportError::Unreachable`,
+  now also when the deadline passes before it is sent) from one whose response was lost
+  (the new `TransportError::Lost`), which notifications need. Both reach apps only inside
+  `Error::Transport`.
+
+### Fixed
+
+- A QUIC request whose deadline passed while it was still being written is reset instead
+  of finished, so the peer never handles a request cut short.
+
 ## [0.2.1] - 2026-12-07
 
 ### Added

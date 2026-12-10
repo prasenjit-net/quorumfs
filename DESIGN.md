@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 9, 2026 · @PP · Revision 23 (see [Revision history](#revision-history))
+Dec 9, 2026 · @PP · Revision 24 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -994,7 +994,12 @@ Each notification stays in the memory of the node that published it until it is 
 - Each publisher keeps one ordered sending task per subscriber node, which is what keeps per-publisher order.
 - A `Deliver` request names its target process, the subscription ids, and the notification's id, delivery, attributes and payload.
 - The receiver checks the target process and that each subscription is still live, puts the notification in each subscription's buffer, and answers per subscription with `Accepted` or `Refused(reason)`.
-- **Telling "not sent" from "unknown".** One-to-one must know whether a failed request may have reached the receiver. Today `TransportError::Unreachable` covers both. The transport splits it: `Unreachable` stays for failures before the request is fully written (before `send.finish()` returns), and a new `Lost` covers failures after it. `TransportError` is `#[non_exhaustive]`, and every existing caller (control calls, the store, the cache) handles `Lost` as it handles `Unreachable`. The simulated transport makes the same distinction: a dropped request is `Unreachable`, a dropped reply `Lost`.
+- **Telling "not sent" from "unknown".** One-to-one must know whether a failed request may have reached the receiver, so the transport splits its failures:
+  - `Unreachable`: the request was never fully written (`send.finish()` hadn't returned), including a deadline that passed before then. A QUIC receiver dispatches a request only once it has read it to the end of its stream, so the handler never saw it.
+  - `Lost`: the request was fully written, then the connection failed before the response arrived. The handler may have run.
+  - `Timeout`: the deadline passed after the request was fully written. The handler may have run.
+
+  `TransportError` is `#[non_exhaustive]`, and every existing caller (control calls, Raft, the store, the cache) handles `Lost` as it handles `Unreachable`. The simulated transport makes the same distinction when a request's deadline passes: `Unreachable` if no copy of the request reached a handler, `Lost` if the response was lost, `Timeout` if the handler hadn't answered. A duplicated request may reach a handler even when its first copy is lost, so it is never `Unreachable`.
 
 **Routing.** The notification service runs on transport service 6. A node without notifications has no handler there and answers `NoService`. A subscriber ignores that answer to a registration, and a publisher never sends to a node that hasn't registered.
 
@@ -1340,7 +1345,7 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 
 **M12 — Notifications (planned)**
 
-- [ ] Transport first, as its own pull request: split `TransportError::Unreachable` (failure before the request is fully written) from a new `Lost` (failure after), in QUIC and in the simulated transport; existing callers handle `Lost` as `Unreachable`.
+- [x] Transport first, as its own pull request: split `TransportError::Unreachable` (failure before the request is fully written) from a new `Lost` (failure after), in QUIC and in the simulated transport; existing callers handle `Lost` as `Unreachable`.
 - [ ] `quorumfs-notify` on membership and transport only: names, attributes, filters and limits; registrations keyed by `ProcessId` with renewal and expiry; held notifications bounded by `notification_memory`; one ordered sending task per subscriber node; one-to-one offers with rotation and outcomes; one-to-many copies with per-subscription tracking; receive buffers; transport service 6.
 - [ ] Facade: the `notifications` feature, `ClusterBuilder::notification_memory`, `Cluster::notifications`, `Notifications`, `Notification`, `Filter`, `Subscription`, `Received`, `Delivery`, `NotificationId`; `Error::Overloaded`; `TooLarge` gated on `notifications` too; the part of `leave()` for notifications; metrics.
 - [ ] Testkit: `ClusterOptions { notifications: Some(..) }` and a history of publishes and receipts with its checkers.
@@ -1477,6 +1482,11 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] Notifications: are 2 s renewals and three misses right for clusters of tens of nodes, or should a version counter in `NodeMeta` replace the periodic full renewal?
 
 ## Revision history
+
+**Revision 24: the transport tells lost requests from lost responses**
+
+- **Transport:** `TransportError::Lost` is built, in QUIC and the simulated transport (see [How it works](#how-it-works)): a failure after the request was fully written is `Lost`, one before it `Unreachable`. A deadline that passes before the request is fully written is `Unreachable` too, not `Timeout`, since the handler can't have seen it. In simulations, a request whose deadline passes now fails with the error QUIC would give instead of always `Timeout`. Callers treat every transport error alike, so nothing else changes.
+- **Fix:** a QUIC request dropped before it was fully written (its deadline passed mid-write) is now reset. quinn finishes a dropped stream, so the peer could have handled a request cut short as if it were whole.
 
 **Revision 23: notifications (planned)**
 
