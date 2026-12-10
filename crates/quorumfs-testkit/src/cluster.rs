@@ -9,6 +9,7 @@ use quorumfs_membership::{
     Discovery, Extension, Membership, MembershipConfig, MembershipEvent, NodeId, NodeMeta, Profile,
     ProtoRange,
 };
+use quorumfs_notify::{NotifyNode, NotifySettings};
 use quorumfs_raft::GroupRouter;
 use quorumfs_store::{NamespaceKind, StoreNode, StoreNodeSettings, StoreState};
 use quorumfs_transport::Handshake;
@@ -53,6 +54,11 @@ pub struct ClusterOptions {
     /// other versions; [`ProtoRange::CURRENT`] for the others. Change it between restarts
     /// with [`SimCluster::set_proto`].
     pub protos: BTreeMap<usize, ProtoRange>,
+    /// Run notifications on every node with these settings, except those in
+    /// [`notifications_off`](Self::notifications_off). Needs no control group.
+    pub notifications: Option<NotifySettings>,
+    /// Nodes that run without notifications, in a cluster where the others run them.
+    pub notifications_off: BTreeSet<usize>,
 }
 
 impl Default for ClusterOptions {
@@ -68,6 +74,8 @@ impl Default for ClusterOptions {
             cache: None,
             store: None,
             protos: BTreeMap::new(),
+            notifications: None,
+            notifications_off: BTreeSet::new(),
         }
     }
 }
@@ -87,6 +95,7 @@ pub struct SimNode {
     control: Option<Arc<Control<SimTransport>>>,
     cache: Option<Arc<CacheNode<SimTransport>>>,
     store: Option<Arc<StoreNode<SimTransport>>>,
+    notify: Option<Arc<NotifyNode<SimTransport>>>,
     raft_server: Option<AbortHandle>,
     starts: u64,
 }
@@ -131,6 +140,7 @@ impl SimCluster {
                     control: None,
                     cache: None,
                     store: None,
+                    notify: None,
                     raft_server: None,
                     starts: 0,
                 }
@@ -202,14 +212,29 @@ impl SimCluster {
         let membership = Arc::new(membership);
         node.membership = Some(membership.clone());
 
-        if let Some(template) = &self.options.control {
+        let notify = self
+            .options
+            .notifications
+            .clone()
+            .filter(|_| !self.options.notifications_off.contains(&i));
+        let transport = (self.options.control.is_some() || notify.is_some()).then(|| {
             let handshake = Handshake {
                 cluster_id: self.options.cluster_id.clone(),
                 profile: self.options.profile.bits(),
                 proto_min: proto.min,
                 proto_max: proto.max,
             };
-            let transport = self.net.bind_transport_with(node.data, Some(handshake));
+            self.net.bind_transport_with(node.data, Some(handshake))
+        });
+        if let Some(settings) = notify {
+            let transport = transport.clone().expect("bound above");
+            let service =
+                NotifyNode::start(membership.clone(), transport, node.clock.clone(), settings)
+                    .expect("notifications start");
+            node.notify = Some(Arc::new(service));
+        }
+        if let Some(template) = &self.options.control {
+            let transport = transport.expect("bound above");
             let router = GroupRouter::new();
             node.raft_server = Some(router.serve(&transport).expect("serve Raft").abort_handle());
             let settings = ControlSettings {
@@ -308,6 +333,20 @@ impl SimCluster {
         self.nodes[i].store.as_ref().expect("node runs the store")
     }
 
+    /// Host `i`'s notification service. Panics if it was killed or runs without
+    /// notifications.
+    pub fn notify(&self, i: usize) -> &Arc<NotifyNode<SimTransport>> {
+        self.nodes[i]
+            .notify
+            .as_ref()
+            .expect("node runs notifications")
+    }
+
+    /// Whether host `i`'s process runs notifications.
+    pub fn runs_notifications(&self, i: usize) -> bool {
+        self.nodes[i].notify.is_some()
+    }
+
     /// Whether host `i`'s process is paused.
     pub fn is_paused(&self, i: usize) -> bool {
         self.nodes[i].clock.is_paused()
@@ -353,6 +392,9 @@ impl SimCluster {
     /// Crash host `i`'s process: no leave, no goodbye.
     pub fn kill(&mut self, i: usize) {
         let node = &mut self.nodes[i];
+        if let Some(n) = node.notify.take() {
+            n.abort();
+        }
         if let Some(c) = node.cache.take() {
             c.abort();
         }

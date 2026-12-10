@@ -15,6 +15,7 @@ metrics-util.workspace = true
 quorumfs-cache.workspace = true
 quorumfs-control.workspace = true
 quorumfs-membership.workspace = true
+quorumfs-notify.workspace = true
 quorumfs-raft.workspace = true
 quorumfs-store.workspace = true
 quorumfs-transport = { workspace = true, features = ["certs"] }

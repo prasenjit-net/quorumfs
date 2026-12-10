@@ -1,6 +1,6 @@
 # quorumfs — Design Doc
 
-Dec 9, 2026 · @PP · Revision 24 (see [Revision history](#revision-history))
+Dec 9, 2026 · @PP · Revision 25 (see [Revision history](#revision-history))
 
 ## Overview
 
@@ -329,7 +329,7 @@ drop(hints);                                       // dropping a subscription en
   - Store: also `QuotaExceeded`, `Fenced`.
   - Volumes: also `InvalidPath`.
   - Cache: also `NotEnoughCapacity`.
-  - Notifications: `Config` (an invalid name, TTL or filter), `TooLarge` (its `cfg` gate gains `notifications`), and a new `Overloaded`: `publish` found this node's `notification_memory` full.
+  - Notifications: `Config` (an invalid name, TTL or filter), `TooLarge` (its `cfg` gate gains `notifications`), and a new `Overloaded`: `publish` found this node's `notification_memory` full, or `subscribe` found it holding 256 subscriptions.
   - `Timeout` on a write means the outcome is unknown.
 
 ## Membership with Foca
@@ -932,7 +932,7 @@ Feature `notifications`, planned for [M12](#milestones). Nodes send each other s
 
 - **Names:** 1 to 255 bytes of UTF-8, compared exactly and case-sensitively. There are no wildcards.
 - **Attributes:** string keys and values; at most 32 per notification, 4 KiB in all.
-- **Filters:** a conjunction of at most 16 conditions. An empty filter (`Filter::all()`) matches every notification.
+- **Filters:** a conjunction of at most 16 conditions, with at most 4 KiB of keys and values in all, so a registration stays small. An empty filter (`Filter::all()`) matches every notification.
   - `eq(k, v)`: the attribute `k` is present and equal to `v`.
   - `contains(k, s)`: the attribute `k` is present and its value contains the substring `s`.
   - `exists(k)`: the attribute `k` is present, with any value.
@@ -948,7 +948,7 @@ Feature `notifications`, planned for [M12](#milestones). Nodes send each other s
 | Subscriptions per node | 256 |
 | Buffer per subscription | 1,024 notifications or 4 MiB, whichever comes first |
 
-An invalid name, TTL or filter fails with `Config`; a payload or attributes over their limits fail with `TooLarge`.
+An invalid name, TTL or filter fails with `Config`; a payload or attributes over their limits fail with `TooLarge`; a subscription past the 256th on a node fails with `Overloaded`.
 
 ### Delivery
 
@@ -961,7 +961,7 @@ An invalid name, TTL or filter fails with `Config`; a payload or attributes over
   | --- | --- |
   | Accepted | The notification is gone. |
   | Not sent (the connection failed before the request was fully written) | Offer it to the next subscription. |
-  | Refused (the buffer is full, or the subscription has ended) | Offer it to the next subscription. |
+  | Refused (the buffer is full, the subscription has ended, or the request came late; see [How it works](#how-it-works)) | Offer it to the next subscription. |
   | Unknown (the reply was lost, or the deadline passed after sending) | Count it as delivered. The notification is gone. |
 
 - So a one-to-one notification reaches at most one subscription: sometimes none, never two.
@@ -972,11 +972,16 @@ An invalid name, TTL or filter fails with `Config`; a payload or attributes over
 - The publisher sends a copy to each matching subscription. When several subscriptions on one node match, one request carries the notification and each subscription gets its own copy.
 - The publisher remembers which subscriptions already have the notification, and an unknown outcome counts as delivered, so each subscription receives it at most once.
 - A subscription whose registration reaches the publisher before the TTL ends receives the notification then.
-- A full buffer drops its oldest notification to make room: one-to-many is for the latest news.
+- A full buffer drops its oldest one-to-many notification to make room: one-to-many is for the latest news. One-to-one notifications in the buffer were promised to it alone, so they stay; a buffer full of them refuses the new copy.
 
-**Order.** One publisher's notifications reach one subscription in the order they were published, with gaps where some were lost. There is no order between publishers.
+**Order.** One publisher's one-to-many notifications reach one subscription in the order they were published, with gaps where some were lost: a subscription refuses one older than the newest it took. One-to-one notifications follow publish order too, except one offered again: after a refusal or an offer that wasn't sent, it may reach a subscription after newer ones. Holding it to order would make it useless to every subscription that took a newer one, so a full buffer could never pass its notifications on. There is no order between publishers.
 
-**Clocks.** A TTL runs on the publisher's monotonic clock, from the moment of publishing. Other nodes' clocks never matter, and no wall clock is read.
+**Clocks.** A TTL runs on the publisher's monotonic clock, from the moment of publishing. No wall clock is read. The receiver still has to know when a notification expires, without reading the publisher's clock:
+
+- The publisher sends a notification only with at least 10 ms left, and gives the request a deadline of at most half the time left (and at most the RPC timeout, 1 s). A request that wasn't fully written by its deadline is never handled (QUIC resets it), and the simulated transport drops any request at its deadline. Over QUIC, a request fully written can still arrive after its deadline if the network holds it longer, as a retransmission might: the bound below assumes it doesn't, like the other timing assumptions, and a notification in such a request may be received up to that delay late.
+- Each notification in the request carries its *window*: the time it has left less the request's deadline. On arrival, the receiver shrinks the window by three times `max_clock_drift` (its clock may run slow, the publisher's fast, and the deadline ran on the publisher's runtime) and keeps the notification until then, on its own clock.
+- `recv()` skips a buffered notification past that point. So, within the timing assumptions, no subscription receives a notification after its TTL ends on the publisher's clock.
+- A notification near its expiry gets a short deadline, so it travels in a request of its own rather than shortening the deadline of others.
 
 ### How it works
 
@@ -985,15 +990,17 @@ Each notification stays in the memory of the node that published it until it is 
 **Registrations are soft state.**
 
 - Each node sends its whole set of subscriptions, each with its id, name and filter, to every live peer: at once when the set changes, and every 2 s as a renewal.
-- A publisher keeps a node's registration until it misses three renewals, SWIM reports the node down, or a newer set replaces it.
+- A publisher keeps a node's registration until it misses three renewals (7 s without one), SWIM reports the node down, or a newer set replaces it. Each set carries a version that grows with every change, so a set that arrives late never replaces a newer one, and an empty set takes the registration back.
 - A node's own subscriptions are registered locally too, so a publisher delivers to itself without the network.
 - Registrations are keyed by `ProcessId`. A process restarted at the same address starts with no subscriptions, and a receiver refuses a delivery addressed to another process, so nothing meant for the old process reaches the new one.
 
 **Sending.**
 
-- Each publisher keeps one ordered sending task per subscriber node, which is what keeps per-publisher order.
-- A `Deliver` request names its target process, the subscription ids, and the notification's id, delivery, attributes and payload.
-- The receiver checks the target process and that each subscription is still live, puts the notification in each subscription's buffer, and answers per subscription with `Accepted` or `Refused(reason)`.
+- Each publisher keeps one ordered sending task per subscriber process, which is what keeps per-publisher order. The task batches what queued up behind a request: up to 64 notifications or 4 MiB in one request.
+- A `Deliver` request names its target process, its own number, and per notification: the notification's sequence number, delivery, window, attributes, payload, and the subscription ids it is for.
+- The receiver checks the target process and that each subscription is still live, puts the notification in each subscription's buffer, and answers per subscription: `Accepted`, `Repeat` (it took this one-to-many notification already), or `Refused(reason)`.
+- **Requests are numbered.** A publisher numbers its delivery requests in the order it sends them, and a receiver remembers the last request it took from each publisher and its answer. A repeat of that request (a duplicate on the network) gets the same answer and takes nothing twice; an older request (a late copy, sent before one already taken) is refused whole as `Late`, so nothing in it was taken and its notifications may be offered again. This is what keeps one-to-one at most once when the network duplicates a request.
+- One-to-one notifications that no subscription took wait 250 ms before they are offered again to the subscriptions that refused them, unless a matching subscription registers first.
 - **Telling "not sent" from "unknown".** One-to-one must know whether a failed request may have reached the receiver, so the transport splits its failures:
   - `Unreachable`: the request was never fully written (`send.finish()` hadn't returned), including a deadline that passed before then. A QUIC receiver dispatches a request only once it has read it to the end of its stream, so the handler never saw it.
   - `Lost`: the request was fully written, then the connection failed before the response arrived. The handler may have run.
@@ -1007,7 +1014,7 @@ Each notification stays in the memory of the node that published it until it is 
 
 **Memory.**
 
-- `notification_memory` bounds what a node has published and still holds: payloads, attributes and the per-entry overhead. A publish that wouldn't fit returns `Overloaded`; nothing already held is dropped for it.
+- `notification_memory` bounds what a node has published and still holds: payloads, attributes, the name and a per-entry overhead of 256 bytes. A publish that wouldn't fit returns `Overloaded`; nothing already held is dropped for it.
 - Receive buffers are bounded by the per-subscription limits and the subscriptions-per-node limit.
 - Registrations from peers are bounded by the same limits, which the receiver enforces.
 
@@ -1019,7 +1026,7 @@ Each notification stays in the memory of the node that published it until it is 
 
 - **At most once:** a one-to-one notification is received by at most one subscription; a one-to-many notification is received at most once by each subscription.
 - **Expiry:** no subscription receives a notification after its TTL ends, measured on the publisher's clock.
-- **Order:** per publisher and per subscription, in publish order, with gaps.
+- **Order:** per publisher and per subscription, in publish order, with gaps, for one-to-many; one-to-one too, except a notification offered again after a failed offer (see [Delivery](#delivery)).
 - **Identity:** a restarted process never receives what was meant for its previous life.
 - **Not provided:** durability, acknowledgement by the app, redelivery, order across publishers, and delivery to nodes that aren't subscribed when the TTL ends.
 
@@ -1091,7 +1098,7 @@ quorumfs records through the `metrics` facade and exports nothing itself: the ap
   - Node-lease and lease renewals (succeeded or failed), and leases lost.
   - Fenced writes refused, by the node that wrote.
   - Cache reads and near-cache reads (hit or miss), evictions on the primary, failovers by the control leader (applied table changes that replace a dead primary), and in-sync shrinks by the primary.
-  - Notifications (planned), by the publisher: published (`quorumfs_notifications_published_total{delivery}`), offers by result (`quorumfs_notifications_delivered_total{delivery, result}`, where `result` is `accepted`, `refused`, `not_sent` or `unknown`) and expiries (`quorumfs_notifications_expired_total{delivery}`). By the receiver: notifications dropped from a buffer (`quorumfs_notifications_dropped_total{reason}`: buffer full or subscription ended).
+  - Notifications (planned), by the publisher: published (`quorumfs_notifications_published_total{delivery}`), offers by result (`quorumfs_notifications_delivered_total{delivery, result}`, where `result` is `accepted`, `refused`, `not_sent` or `unknown`) and expiries (`quorumfs_notifications_expired_total{delivery}`). By the receiver: notifications dropped from a buffer (`quorumfs_notifications_dropped_total{reason}`: `full`, `ended` or `expired`).
 - **Samples** are taken every second on each node's runtime:
   - Memory per pool (`store`, `cache`): budget, reserved and used.
   - Notifications (planned): bytes held against `notification_memory` (`quorumfs_notifications_held_bytes`) and local subscriptions (`quorumfs_notifications_subscriptions`).
@@ -1346,9 +1353,9 @@ Hand Claude Code one milestone at a time, with this doc in the repo.
 **M12 — Notifications (planned)**
 
 - [x] Transport first, as its own pull request: split `TransportError::Unreachable` (failure before the request is fully written) from a new `Lost` (failure after), in QUIC and in the simulated transport; existing callers handle `Lost` as `Unreachable`.
-- [ ] `quorumfs-notify` on membership and transport only: names, attributes, filters and limits; registrations keyed by `ProcessId` with renewal and expiry; held notifications bounded by `notification_memory`; one ordered sending task per subscriber node; one-to-one offers with rotation and outcomes; one-to-many copies with per-subscription tracking; receive buffers; transport service 6.
+- [x] `quorumfs-notify` on membership and transport only: names, attributes, filters and limits; registrations keyed by `ProcessId` with renewal and expiry; held notifications bounded by `notification_memory`; one ordered sending task per subscriber node; one-to-one offers with rotation and outcomes; one-to-many copies with per-subscription tracking; receive buffers; transport service 6.
 - [ ] Facade: the `notifications` feature, `ClusterBuilder::notification_memory`, `Cluster::notifications`, `Notifications`, `Notification`, `Filter`, `Subscription`, `Received`, `Delivery`, `NotificationId`; `Error::Overloaded`; `TooLarge` gated on `notifications` too; the part of `leave()` for notifications; metrics.
-- [ ] Testkit: `ClusterOptions { notifications: Some(..) }` and a history of publishes and receipts with its checkers.
+- [x] Testkit: `ClusterOptions { notifications: Some(..), notifications_off }` and a history of publishes and receipts (`NotifyLog`) with its checkers.
 - [ ] CI: a sixth feature set (`notifications`) in the clippy and test matrix and in `ci/check-deps.sh`.
 - [ ] Docs: CHANGELOG, `llms-full.txt`, `llms.txt`, README, the metrics guide, a "watch or notification?" section in the choosing-extensions guide, and a runnable example.
 
@@ -1372,7 +1379,7 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - The extension registry: each extension's entries round-trip, and adding an extension leaves the core's and other extensions' encodings unchanged.
   - `NamespaceTree::apply` against a model ordered map with proptest, covering every `StoreOp`, transactions, fences, quotas, resent commands, and key and path rules.
   - A cache partition copy against a model map with proptest, covering every cache command, TTLs, eviction, resent commands and version order.
-  - The notification filter matcher against a model with proptest (planned).
+  - The notification filter matcher against a model with proptest.
   - The key-to-partition hash against pinned test vectors.
 - Storage conformance: openraft's storage test suite on `MemLogStore` with `ControlState` holding no extension, `Store`, `Cache`, and both, and with `NamespaceTree`.
 - Determinism: control and namespace state hashes are compared at equal applied indexes throughout every simulation run.
@@ -1382,7 +1389,7 @@ Correctness is proven by invariants checked over recorded histories in a simulat
   - Lease histories are checked for token order and overlap.
   - Namespace histories, both KV and volumes, are checked for linearizability over the whole namespace as one map, covering every operation, transactions included. The model applies each resent command once.
   - Cache histories are checked per key: primary reads and acknowledged writes for linearizability, and near-cache reads for staleness of at most `max_staleness`. The model allows entries to disappear only through expiry, eviction, or the loss of every copy of their partition.
-  - Notification histories (planned) record each publish and each receipt, and are checked for at-most-once delivery, expiry on the publisher's clock, and per-publisher order.
+  - Notification histories record each publish and each receipt, with the publisher's clock at the moment of receipt, and are checked for at-most-once delivery, expiry on the publisher's clock, and per-publisher order of one-to-many notifications.
 - Build checks: CI asserts that the core build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`; the cache build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume` or `imbl`; the KV build has no `quorumfs-volume` or `quorumfs-cache`; and the volumes build has no `quorumfs-kv` or `quorumfs-cache`. With M12, the notifications build has no `quorumfs-store`, `quorumfs-kv`, `quorumfs-volume`, `quorumfs-cache` or `imbl`, and the core build no `quorumfs-notify`.
 
 **Fault scenarios**
@@ -1482,6 +1489,15 @@ Correctness is proven by invariants checked over recorded histories in a simulat
 - [ ] Notifications: are 2 s renewals and three misses right for clusters of tens of nodes, or should a version counter in `NodeMeta` replace the periodic full renewal?
 
 ## Revision history
+
+**Revision 25: `quorumfs-notify` built**
+
+- **Crate:** `quorumfs-notify` on membership and transport, with testkit support (`ClusterOptions::notifications`, `NotifyLog`) and the M12 simulations; the facade comes next. As built, it settles what the plan left open (see [Notifications](#notifications)):
+  - **Duplicates:** delivery requests are numbered per publisher, and a receiver answers a repeat of the last one as before and refuses an older one whole. A simulation found the need: with a duplicated request, the copy took a one-to-one notification first, the original was refused as already taken, and the publisher offered it to a second subscription.
+  - **Order:** a one-to-one notification offered again after a refusal may arrive after newer ones. Strict order made every subscription that took a newer one refuse it, so a full buffer's notifications waited out their TTL instead of moving on.
+  - **TTL across clocks:** each delivery carries a window, the time left less the request's deadline, which the receiver shrinks by three times the drift bound.
+  - **Buffers:** a full buffer drops its oldest one-to-many notification and keeps one-to-one ones.
+  - **Limits:** a filter's keys and values are at most 4 KiB in all; a 257th subscription fails with `Overloaded`; `dropped_total` also counts notifications that expired in a buffer.
 
 **Revision 24: the transport tells lost requests from lost responses**
 

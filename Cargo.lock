@@ -1109,6 +1109,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "quorumfs-notify"
+version = "0.2.1"
+dependencies = [
+ "bytes",
+ "metrics",
+ "postcard",
+ "proptest",
+ "quorumfs-membership",
+ "quorumfs-transport",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "quorumfs-raft"
 version = "0.2.1"
 dependencies = [
@@ -1155,6 +1171,7 @@ dependencies = [
  "quorumfs-control",
  "quorumfs-kv",
  "quorumfs-membership",
+ "quorumfs-notify",
  "quorumfs-raft",
  "quorumfs-store",
  "quorumfs-transport",

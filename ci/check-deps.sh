@@ -32,6 +32,8 @@ check() {
 }
 
 extensions="quorumfs-store quorumfs-kv quorumfs-volume quorumfs-cache imbl xxhash-rust"
+# Notifications use membership and the transport only: no control group, no Raft.
+control="quorumfs-control quorumfs-raft openraft"
 
 # Facade, per feature set.
 check "core"    "quorumfs-control quorumfs-raft quorumfs-membership quorumfs-transport" \
@@ -48,10 +50,11 @@ check "crate quorumfs-cache"  "quorumfs-control" "quorumfs-store quorumfs-kv quo
 check "crate quorumfs-kv"     "quorumfs-store"   "quorumfs-volume quorumfs-cache"              -p quorumfs-kv
 check "crate quorumfs-volume" "quorumfs-store"   "quorumfs-kv quorumfs-cache"                  -p quorumfs-volume
 check "crate quorumfs-store"  "quorumfs-control" "quorumfs-kv quorumfs-volume quorumfs-cache"  -p quorumfs-store
+check "crate quorumfs-notify" "quorumfs-membership quorumfs-transport" "$extensions $control" -p quorumfs-notify
 
-# The core never depends on an extension.
+# The core never depends on an extension, nor on notifications.
 for core in quorumfs-control quorumfs-raft quorumfs-membership quorumfs-transport; do
-  check "crate $core" "" "$extensions" -p "$core"
+  check "crate $core" "" "$extensions quorumfs-notify" -p "$core"
 done
 
 exit $failed
