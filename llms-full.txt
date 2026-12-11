@@ -500,14 +500,15 @@ async fn notify_demo(cluster: &Cluster) -> Result<(), Error> {
 - **One-to-one** (`Notification::one_to_one`): goes to exactly one matching subscription on any node. If none matches yet, it waits on the publisher for one until its TTL ends. If a subscriber's buffer is full, another subscription is offered it.
 - **One-to-many** (`Notification::one_to_many`): goes to every matching subscription, once each, until its TTL ends, including subscriptions made after the publish. Kept in publish order per publisher and subscription. When a buffer is full, it replaces the oldest one-to-many notification there.
 - **Names:** 1–255 bytes, compared exactly. Publishers and subscribers meet by name; there are no wildcards.
-- **`Notification`:** `one_to_one(payload)`, `one_to_many(payload)` (payload `impl Into<Bytes>`, at most 64 KiB), `.attr(key, value)` (at most 32 attributes, 4 KiB of keys and values), `.ttl(Duration)` (more than zero, at most 1 h, default 30 s).
-- **`Filter`:** `Filter::all()` matches everything; `.eq(key, value)`, `.contains(key, substring)` and `.exists(key)` add conditions, all of which must hold. At most 16 conditions and 4 KiB, else `Config`.
+- **`Notification`:** `one_to_one(payload)`, `one_to_many(payload)` (payload `impl Into<Bytes>`, at most 64 KiB), `.attr(key, value)` (at most 32 attributes, 4 KiB of keys and values), `.ttl(Duration)` (more than zero, at most 1 h, default 30 s). Read it back with `delivery() -> Delivery`, `attrs() -> &BTreeMap<String, String>`, `payload() -> &Bytes` and `time_to_live() -> Duration`.
+- **`Filter`:** `Filter::all()` matches everything; `.eq(key, value)`, `.contains(key, substring)` and `.exists(key)` add conditions, all of which must hold. At most 16 conditions and 4 KiB, else `Config`. `matches(&BTreeMap<String, String>) -> bool` tests attributes against it locally, for example in a unit test.
 - **`Notifications`** (`Clone`, cheap):
   - `async publish(name, Notification) -> Result<NotificationId, Error>`: `Config` (name, TTL), `TooLarge`, `Overloaded` (memory full), `Shutdown`.
   - `async subscribe(name, Filter) -> Result<Subscription, Error>`: `Config`, `Overloaded` (256 subscriptions on this node), `Shutdown`.
 - **`Subscription`:** `async recv() -> Result<Received, Error>`, `try_recv() -> Result<Option<Received>, Error>`, `name()`, `filter()`. Its buffer holds 1,024 notifications or 4 MiB. Dropping it ends it.
-- **`Received`** (`#[non_exhaustive]`): `id: NotificationId`, `delivery: Delivery`, `attrs: BTreeMap<String, String>`, `payload: Bytes`. `NotificationId` has `publisher() -> ProcessId` and `seq() -> u64`, and is unique across the cluster. `Delivery` is `OneToOne` or `OneToMany` (`#[non_exhaustive]`).
+- **`Received`** (`#[non_exhaustive]`): `id: NotificationId`, `delivery: Delivery`, `attrs: BTreeMap<String, String>`, `payload: Bytes`. `NotificationId` (`Copy`, `Eq`, `Hash`, `Ord`) has `publisher() -> ProcessId` and `seq() -> u64`, is unique across the cluster, and displays as `<publisher>/<seq>`. `Delivery` is `OneToOne` or `OneToMany` (`#[non_exhaustive]`); `label()` gives `"one_to_one"` or `"one_to_many"`, the values of the metrics' `delivery` label.
 - **Leaving.** `leave()` ends this node's subscriptions (`recv` returns `Shutdown`) and drops the notifications it still holds as a publisher.
+- The `work-hints` example runs workers on one-to-one jobs, a one-to-many hint with a late subscriber, and a node without notifications: `cargo run -p quorumfs --example work-hints --features notifications,certs`.
 
 ## 10. Snapshots and full-cluster restarts (`kv`/`volumes`)
 
